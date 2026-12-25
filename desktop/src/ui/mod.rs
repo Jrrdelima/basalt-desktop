@@ -525,7 +525,7 @@ impl Desktop {
         for (index, clock) in self.thought_clocks.iter_mut().enumerate() {
             clock.observe(&mut self.s, index == 1);
         }
-        self.sync_zoom(w, cx);
+        self.sync_zoom(w);
         self.sync_file(zoom::density(w), cx);
         self.sync_writing(zoom::density(w), cx);
         self.sync_toast(cx);
@@ -745,6 +745,8 @@ impl Render for Desktop {
         #[cfg(any(test, debug_assertions))]
         let started = Instant::now();
         tally("draws", 1);
+        // a resized window can have room for another zoom
+        self.sync_zoom(w);
         #[cfg(target_os = "macos")]
         self.reconcile_preview();
         if self.s.modal.is_some() && self.s.picks.opening.is_some_and(|t| t.elapsed().as_millis() < 200) {
