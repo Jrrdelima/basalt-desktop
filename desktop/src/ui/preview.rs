@@ -8,6 +8,8 @@ use wry::{
 pub struct Preview {
     view: Option<WebView>,
     key: Option<u64>,
+    /// The zoom the page is shown at.
+    zoom: f32,
 }
 pub type Slot = Rc<RefCell<Preview>>;
 fn active(s: &State) -> bool {
@@ -66,6 +68,13 @@ impl Desktop {
                     } else {
                         return;
                     };
+                    // the page is a system view and does not follow the app's own lengths
+                    let zoom = zoom::factor();
+                    let result = result.and_then(|()| match &state.view {
+                        Some(view) if state.zoom != zoom => view.zoom(f64::from(zoom)),
+                        _ => Ok(()),
+                    });
+                    state.zoom = zoom;
                     if let Err(e) = result {
                         window.defer(app, move |w, app| {
                             let _ = weak.update(app, |ui, cx| {

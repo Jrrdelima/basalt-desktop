@@ -3,14 +3,14 @@ use super::*;
 use std::borrow::Cow;
 
 pub(crate) fn default_window_size() -> Size<Pixels> {
-    size(px(1280.), px(800.))
+    size(gpui::px(1280.), gpui::px(800.))
 }
 pub(super) fn main_titlebar() -> TitlebarOptions {
     TitlebarOptions {
         title: Some("Basalt".into()),
         // On Windows the transparent title bar also hides the native caption buttons: `caption` draws them.
         appears_transparent: true,
-        traffic_light_position: Some(point(px(18.), px(20.))),
+        traffic_light_position: Some(zoom::window_buttons()),
     }
 }
 pub(crate) fn run(raises: Option<async_channel::Receiver<basalt_desktop::host::Raise>>) {
@@ -76,7 +76,7 @@ pub(crate) fn launch(
         let window = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(960.), px(640.))),
+                window_min_size: Some(size(gpui::px(960.), gpui::px(640.))),
                 titlebar: Some(main_titlebar()),
                 // Battery saving modes would otherwise halve the frame rate; the display's own rate is the limit.
                 low_power_frame_interval: None,
