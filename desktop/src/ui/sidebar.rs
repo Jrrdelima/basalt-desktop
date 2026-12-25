@@ -174,7 +174,7 @@ impl Desktop {
         let header = drag()
             // Windows moves and maximizes the window itself, where this says so; the button occludes it
             .when(cfg!(windows), |d| d.window_control_area(WindowControlArea::Drag))
-            .pl(px(if show_logo { 6. } else { 88. }))
+            .pl(if show_logo { px(6.) } else { zoom::beside_buttons(88.) })
             .gap(px(10.))
             .when(show_logo, |d| d.child(img(self.logo.clone()).size(px(20.))))
             .child(
