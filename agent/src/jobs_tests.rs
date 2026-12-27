@@ -134,7 +134,8 @@ async fn a_command_over_the_time_goes_to_the_background_and_its_end_starts_the_n
     let text = r.result(1);
     assert!(text.starts_with("Still running after 1 s, so it goes on in the background as run-1."), "{text}");
     assert!(
-        text.contains("do not wait or poll") && text.contains("stopped after 10 min; start a server with background")
+        text.contains("do not wait or poll")
+            && text.contains("Its time limit is 10 min; start a server with background.")
     );
     assert!(text.trim_end().ends_with("Output so far:\nearly"), "{text}");
     let v = r.finish().await;
@@ -202,7 +203,7 @@ async fn time_limits_hold_in_the_background_but_the_users_spares_a_server() {
     // the limit of the call, after the command moved
     let r = Rig::running(LONG, json!({"timeout": 2})).await;
     r.replying(2).await;
-    assert!(r.result(1).contains("It is stopped after 2 s."), "{}", r.result(1));
+    assert!(r.result(1).contains("Its time limit is 2 s."), "{}", r.result(1));
     r.finish().await;
     let v = r.until("the limit", |v| !v["due"].is_null()).await;
     assert_eq!((&step(&v)["note"], &step(&v)["exit"]), (&json!("stopped at the time limit"), &Value::Null));

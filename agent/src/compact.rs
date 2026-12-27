@@ -45,9 +45,10 @@ const WAIT: Duration = Duration::from_secs(300);
 const INSTRUCTIONS: &str = "You compress the start of a long conversation between a user and an AI assistant that works \
 in the user's files, so the assistant can carry on with only your summary. Write plain text under these headings: Goal, \
 Decisions, Files (each file read or changed, and its state now), Commands and results that still matter, Open questions \
-and next steps; under next steps say which steps are already done, so they are not done again. Keep exact file paths, names, numbers, error messages and what the user asked for or ruled out. Leave out \
-greetings and anything that no longer matters. If the text starts with an earlier summary, fold what still matters of it \
-in. Answer with the summary alone.";
+and next steps; under next steps say which steps are already done, so they are not done again. What has \
+no answer yet is named as open: do not answer it, and report only what was said. Keep exact file paths, names, numbers, \
+error messages and what the user asked for or ruled out. Leave out greetings and anything that no longer matters. If the \
+text starts with an earlier summary, fold what still matters of it in. Answer with the summary alone.";
 
 pub fn is_marker(t: &Value) -> bool {
     t["role"] == "summary"
@@ -74,9 +75,9 @@ pub const ACKNOWLEDGED: &str = "Understood. I will carry on from this summary.";
 const ASK: &str = "Stop here and write a summary of this conversation so far, so that you can carry on with only \
 the summary. Use plain text under these headings: Goal, Decisions, Files (each file read or changed, and its state \
 now), Commands and results that still matter, Open questions and next steps. Under next steps say which steps are \
-already done, so they are not done again. Keep exact file paths, names, numbers, error messages and what the user asked \
-for or ruled out. The latest messages stay in the chat word for word, so be brief about them. Do not call tools. \
-Answer with the summary alone.";
+already done, so they are not done again. What has no answer yet is named as open: do not answer it here, and report \
+only what was said. Keep exact file paths, names, numbers, error messages and what the user asked for or ruled out. The latest \
+messages stay in the chat word for word, so be brief about them. Do not call tools. Answer with the summary alone.";
 
 /// A summary as the model reads it, as the first exchange after the system prompt.
 pub fn carried(summary: &str) -> String {

@@ -683,7 +683,7 @@ fn went_aside(job: &Job, why: &Aside, max: usize) -> String {
     }
     s.push_str(" A message comes when it ends: do not wait or poll for it.");
     if let Some(l) = job.limit() {
-        s.push_str(&format!(" It is stopped after {}", spoken(l.after)));
+        s.push_str(&format!(" Its time limit is {}", spoken(l.after)));
         s.push_str(if l.default { "; start a server with background." } else { "." });
     }
     let out = job.printed(max);
