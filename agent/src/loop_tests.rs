@@ -227,6 +227,21 @@ async fn a_tool_round_then_an_answer() {
     assert_eq!((m[3]["tool_call_id"].as_str(), m[4]["tool_call_id"].as_str()), (Some("c1"), Some("c2")));
 }
 
+/// The engine sends a tool call in one go, so the time between its pieces says nothing about how fast it was written.
+#[tokio::test]
+async fn a_reply_that_starts_with_a_tool_call_shows_no_speed() {
+    let call = call_reply(&[("c1", "list", "{}")]);
+    let only_call = call.split_once("\n\n").unwrap().1;
+    let r = rig(vec![&call, only_call, &text_reply("done")]).await;
+    let agent = work_agent(&r);
+    assert_eq!(run(&r.ctx, &r.turns, Some(&agent), true).await, Outcome::Done);
+    let t = r.turns.snapshot();
+    let stats: Vec<&str> =
+        t.iter().filter(|x| x["role"] == "assistant").map(|x| x["stats"].as_str().unwrap()).collect();
+    assert_eq!(stats.iter().map(|s| s.contains("tok/s")).collect::<Vec<_>>(), [true, false, true], "{stats:?}");
+    assert!(stats[1].contains("to first token") && stats[1].ends_with("3 tokens"), "{stats:?}");
+}
+
 #[tokio::test]
 async fn thinking_off_is_asked_for_in_both_fields() {
     let mut r = rig(vec![&text_reply("hi")]).await;
@@ -380,6 +395,43 @@ async fn a_stream_without_done_is_a_cut_off_reply() {
     assert_eq!(run(&r.ctx, &r.turns, None, true).await, Outcome::Stopped);
     let t = r.turns.snapshot();
     assert_eq!((t[1]["content"].as_str(), t[1]["error"].as_str()), (Some("par"), Some(CUT_OFF)));
+}
+
+/// The engine reports a failure after the stream began as an error frame, and ends the stream as usual after it.
+#[tokio::test]
+async fn an_error_in_the_middle_of_a_reply_is_shown_and_the_text_before_it_stays() {
+    let died = "the engine stopped (exit code -9); the next request restarts it";
+    let error = frame(json!({"error": {"type": "server_error", "message": died}})) + "data: [DONE]\n\n";
+    let text = frame(json!({"choices": [{"delta": {"content": "Half a sent"}}]}));
+    let call = json!([{"index": 0, "id": "w1", "function": {"name": "run", "arguments": "{\"command\":\"echo hi > ran.txt\"}"}}]);
+    let call = frame(json!({"choices": [{"delta": {"tool_calls": call}}]}));
+    for (before, content, said) in [
+        (text, "Half a sent", format!("The reply was cut off: {died}.")),
+        (String::new(), "", format!("The engine could not answer: {died}.")),
+        (call, "", format!("The engine could not answer: {died}.")),
+    ] {
+        let r = rig(vec![&(before + &error)]).await;
+        let agent = work_agent(&r);
+        assert_eq!(run(&r.ctx, &r.turns, Some(&agent), true).await, Outcome::Stopped);
+        let t = r.turns.snapshot();
+        assert_eq!((t[1]["content"].as_str(), t[1]["error"].as_str()), (Some(content), Some(said.as_str())));
+        assert_eq!(t.len(), 2, "no tool runs from a reply that failed");
+        assert!(!r.dir.path().join("ran.txt").exists());
+    }
+}
+
+/// Half an answer of a subagent reaches the main agent with the reason it is only half.
+#[tokio::test]
+async fn a_subagent_that_was_cut_off_says_so_to_the_agent_that_asked() {
+    let ask = call_reply(&[("t1", "task", r#"{"task":"find old"}"#)]);
+    let half = frame(json!({"choices": [{"delta": {"content": "Found it in"}}]}))
+        + &frame(json!({"error": {"message": "the engine stopped"}}))
+        + "data: [DONE]\n\n";
+    let r = rig(vec![&ask, &half, &text_reply("final")]).await;
+    let agent = work_agent(&r);
+    assert_eq!(run(&r.ctx, &r.turns, Some(&agent), true).await, Outcome::Done);
+    let result = r.turns.snapshot().into_iter().find(|t| t["role"] == "tool").unwrap()["content"].clone();
+    assert_eq!(result, "Found it in\n\n[The subagent did not finish. The reply was cut off: the engine stopped.]");
 }
 
 #[tokio::test]

@@ -150,15 +150,22 @@ impl State {
     /// Show a chat. The one that was open keeps running (and keeps its queued message) in the Agent: only Stop, deleting
     /// it, or quitting ends a reply.
     pub fn open_chat(&mut self, id: String) {
-        self.go(Page::Chat);
-        if id.is_empty() || self.chat.id == id {
-            self.opening = None;
-            if id.is_empty() {
-                self.new_chat();
-            }
+        let read = !id.is_empty() && self.chat.id != id;
+        if read && self.page != Page::Chat {
+            // the page before stays until the chat is read: the chat open so far would show for a moment
+            self.menu = false;
+            self.modal = None;
+        } else {
+            self.go(Page::Chat);
+        }
+        if read {
+            self.read_chat(id, true);
             return;
         }
-        self.read_chat(id, true);
+        self.opening = None;
+        if id.is_empty() {
+            self.new_chat();
+        }
     }
     /// The open chat is left: a message that waits for its reply to end goes on waiting there.
     pub(crate) fn leave(&mut self) {
@@ -179,6 +186,7 @@ impl State {
         let ticket = self.opened;
         self.opening = Some(Opening { id: id.clone(), fresh, ticket, events: vec![] });
         let route = format!("/a/v1/chats/{}", encode(&id));
+        let page = self.page;
         self.request("agent:request", json!(["GET", route]), move |s, r| {
             if s.opening.as_ref().is_none_or(|o| o.ticket != ticket) {
                 return;
@@ -194,6 +202,10 @@ impl State {
             if fresh {
                 s.leave();
                 s.clear_chat();
+                // not when another page was opened meanwhile
+                if s.page == page && page != Page::Chat {
+                    s.go(Page::Chat);
+                }
             } else if s.chat.id != id {
                 return;
             }
@@ -353,7 +365,7 @@ impl State {
             return;
         }
         if files.iter().any(|f| f["image"].is_string()) && self.model_images(model) == Some(false) {
-            self.error = "The selected model does not read images.".into();
+            self.error = self.no_images(model);
             return;
         }
         if from.is_none() {
@@ -452,8 +464,9 @@ impl State {
         }
         let vision = self.model_images(model).unwrap_or_default();
         if !vision && list(&body["files"]).iter().any(|f| f["image"].is_string()) {
+            let error = self.no_images(model);
             self.conv_mut(salty).queued = Some(body);
-            self.unsent(salty, "The selected model does not read images.".into());
+            self.unsent(salty, error);
             return;
         }
         self.complete(salty, model.to_owned(), vision, &mut body);
@@ -490,14 +503,14 @@ impl State {
         let model = self.model_of(&picked).to_owned();
         let vision = self.model_images(&model).unwrap_or_default();
         let error = if model.is_empty() && !self.model_coming() {
-            "Choose a model in Models or start the engine before sending."
+            "Choose a model in Models or start the engine before sending.".into()
         } else if !vision && list(&body["files"]).iter().any(|f| f["image"].is_string()) {
-            "The selected model does not read images."
+            self.no_images(&model)
         } else {
-            ""
+            String::new()
         };
         if !error.is_empty() {
-            self.error = error.into();
+            self.error = error;
             self.deferred.insert(id, Deferred { body, picked, waiting: false });
             return;
         }
@@ -755,6 +768,27 @@ mod tests {
         answer(&mut s, "/a/v1/chats/b", snapshot("b", 0, false, "x"));
         s.open_chat(String::new());
         assert!(!requests(&s).iter().any(|r| r.ends_with("/stop")), "{:?}", requests(&s));
+    }
+    #[test]
+    fn a_chat_opened_from_another_page_brings_the_chat_page_once_it_is_read() {
+        let mut s = State::default();
+        s.page = Page::Chat;
+        s.chat.id = "a".into();
+        s.show_panel(Panel::Files);
+        s.go(Page::Models);
+        s.open_chat("b".into());
+        assert_eq!((s.page, s.chat.id.as_str()), (Page::Models, "a"));
+        s.outbox.retain(|r| r["args"][1] == "/a/v1/chats/b");
+        answer(&mut s, "/a/v1/chats/b", snapshot("b", 0, false, "x"));
+        // the Files panel is back, and reads the folder of the chat that opened
+        assert_eq!((s.page, s.panel, s.chat.id.as_str()), (Page::Chat, Panel::Files, "b"));
+        assert!(requests(&s).iter().any(|r| r.contains("/tree?path=")), "{:?}", requests(&s));
+        // another page opened while the chat is read stays
+        s.go(Page::Models);
+        s.open_chat("a".into());
+        s.go(Page::Engine);
+        answer(&mut s, "/a/v1/chats/a", snapshot("a", 0, false, "x"));
+        assert_eq!((s.page, s.chat.id.as_str()), (Page::Engine, "a"));
     }
     #[test]
     fn a_reply_that_ends_while_its_chat_is_being_reopened_leaves_the_composer_usable() {

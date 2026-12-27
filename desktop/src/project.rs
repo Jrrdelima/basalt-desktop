@@ -40,7 +40,7 @@ impl State {
     /// The image through the agent, which refuses what the engine cannot read and cannot be converted.
     fn convert_image(&mut self, name: &str, raw: String) {
         if !self.reads_images() {
-            self.error = "The loaded model does not read images.".into();
+            self.error = self.no_images(self.chat_model());
             return;
         }
         let generation = self.chat.generation;
@@ -59,7 +59,7 @@ impl State {
     }
     fn add_attachment(&mut self, file: V) {
         if file["image"].is_string() && !self.reads_images() {
-            self.error = "The loaded model does not read images.".into();
+            self.error = self.no_images(self.chat_model());
             return;
         }
         let held: u64 = self.chat.files.iter().map(|f| f["size"].as_u64().unwrap_or_default()).sum();
@@ -114,6 +114,15 @@ impl State {
         }
     }
     pub fn show_panel(&mut self, panel: Panel) {
+        if std::mem::take(&mut self.buddy.opening) {
+            if panel == Panel::Salty {
+                return;
+            }
+        } else if panel == Panel::Salty && self.buddy.in_the_way {
+            // the panel makes the text field narrower: Salty leaves it first
+            self.buddy.opening = true;
+            return;
+        }
         self.panel = if self.panel == panel { Panel::Closed } else { panel };
         self.refresh_panel();
     }

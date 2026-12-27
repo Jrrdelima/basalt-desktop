@@ -1,4 +1,5 @@
 // Text from the model is always painted as text. Inline images keep their alt text.
+mod addresses;
 use super::{shell::*, *};
 use basalt_desktop::entry::{Suggestion, suggestion};
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
@@ -460,6 +461,7 @@ impl Block {
 }
 fn flush(out: &mut Vec<Block>, line: &mut Paragraph) {
     if !line.body.is_empty() {
+        line.link_addresses();
         out.push(Block::Text(std::mem::take(line)))
     }
 }
@@ -548,7 +550,10 @@ fn parse_into(source: &str, out: &mut Vec<Block>) -> (usize, usize) {
                 TagEnd::Link => fmt.link = None,
                 TagEnd::Image => fmt.image -= 1,
                 TagEnd::Paragraph | TagEnd::Item | TagEnd::HtmlBlock => flush(out, &mut line),
-                TagEnd::TableCell => cells.push(std::mem::take(&mut line)),
+                TagEnd::TableCell => {
+                    line.link_addresses();
+                    cells.push(std::mem::take(&mut line))
+                }
                 TagEnd::TableHead | TagEnd::TableRow => {
                     let header = tag == TagEnd::TableHead;
                     if header {
@@ -696,6 +701,7 @@ fn card(id: String, code: Rc<Code>, inside: Option<(&rows::Heights, f32)>, cx: &
     let copy = compact_button(if copied { "Copied" } else { "Copy" }, false)
         .id(SharedString::from(format!("{id}-copy")))
         .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(move |_, _, _, cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(source.raw.clone()));
             // the button says Copied for a moment, like Copy image; a later copy of any card takes over

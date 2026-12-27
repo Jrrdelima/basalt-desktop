@@ -267,7 +267,15 @@ impl Desktop {
                     .filter(|(p, _, _)| *p == Panel::Salty || s.page == Chat)
                     .map(|(p, i, t)| {
                         let count = if p == Panel::Changes { basalt_desktop::changes::count(s.data("git")) } else { 0 };
-                        counted_panel_tool(cx, t, i, t, s.panel == p, count, move |ui, _| ui.s.show_panel(p))
+                        counted_panel_tool(
+                            cx,
+                            t,
+                            i,
+                            t,
+                            s.panel == p || p == Panel::Salty && s.buddy.opening,
+                            count,
+                            move |ui, _| ui.s.show_panel(p),
+                        )
                     }),
                 ),
             )
@@ -292,20 +300,11 @@ impl Desktop {
         if s.menu && !s.side_off {
             root = root.child(self.servers(window, cx));
         }
+        if s.modal.as_deref() == Some("salty-menu") {
+            root = root.children(self.buddy_menu(window, cx));
+        }
         if let Some(mode) = s.modal.as_deref() {
-            if matches!(
-                mode,
-                "mode"
-                    | "model"
-                    | "think"
-                    | "plus"
-                    | "branches"
-                    | "git-menu"
-                    | "chat-options"
-                    | "project-options"
-                    | "project-menu"
-                    | "engine-model-menu"
-            ) {
+            if is_menu(mode) {
                 return root;
             }
             if matches!(mode, "rename-chat" | "delete-chat") {
@@ -343,14 +342,16 @@ impl Desktop {
                 return root.child(self.switch_dialog(cx));
             }
             if mode == "uninstall" {
-                return root.child(self.uninstall_dialog(window, cx));
+                return root.child(self.uninstall_dialog(cx));
             }
             let dialog = match mode {
                 "model-fit" => self.fit_dialog(window, cx),
                 "versions" => self.version_picker(window, cx),
                 "model-settings" => self.model_editor(window, cx),
                 "agent-settings" | "agent-edit" => self.agent_dialog(mode, window, cx),
-                "new-branch" | "discard" | "switch-branch" | "undo-commit" => self.git_dialog(mode).show(s, cx),
+                "new-branch" | "discard" | "switch-branch" | "undo-commit" | "commit-now" => {
+                    self.git_dialog(mode).show(s, cx)
+                }
                 "share-port" | "share-regenerate" => self.share_dialog(mode).show(s, cx),
                 "picture" => self.detail_dialog(attachments::preview(s), cx),
                 "switcher" => self.detail_dialog(self.switcher_view(cx), cx),
@@ -358,8 +359,27 @@ impl Desktop {
             };
             root = root.child(dialog);
         }
-        root.child(self.toast_layer(window, cx))
+        // above everything that is drawn after the window, Salty on the text fields included
+        root.child(deferred(self.toast_layer(window, cx)))
     }
+}
+
+/// Menus lie on the window; every other modal is a dialog over all of it.
+pub(super) fn is_menu(mode: &str) -> bool {
+    matches!(
+        mode,
+        "mode"
+            | "model"
+            | "think"
+            | "plus"
+            | "branches"
+            | "git-menu"
+            | "chat-options"
+            | "project-options"
+            | "project-menu"
+            | "engine-model-menu"
+            | "salty-menu"
+    )
 }
 
 pub(super) fn number_field(input: Entity<Input>, width: f32, bg: u32) -> Div {

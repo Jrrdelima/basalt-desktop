@@ -20,6 +20,10 @@ fn message_action(name: &'static str) -> Div {
                 .group_hover("message-action", |d| d.text_color(rgb(0xe9eaec))),
         )
 }
+/// Names an icon under a message while the pointer rests on it.
+fn named(icon: Stateful<Div>, name: &'static str) -> Stateful<Div> {
+    icon.debug_selector(move || format!("message-{name}")).tooltip(move |_, cx| cx.new(|_| Tip(name.into())).into())
+}
 fn composer_submit(cx: &Cx, salty: bool, ready: bool, streaming: bool) -> AnyElement {
     let id = if salty { "salty-submit" } else { "send" };
     let (symbol, ink, fill) = if streaming {
@@ -70,13 +74,13 @@ fn effort_copy(id: &str) -> (String, &'static str) {
     (name.to_owned(), description)
 }
 
-fn composer_trigger(symbol: &'static str, title: impl Into<String>) -> Div {
-    let title = title.into();
-    let ink = if title.is_empty() { 0x5f6268 } else { SOFT };
-    composer_button(symbol, title, ink)
+/// The widest a word on a button under the text field gets, and the model's name.
+const WORD: f32 = 140.;
+const MODEL_NAME: f32 = 190.;
+fn composer_trigger(symbol: &'static str, title: &str) -> Div {
+    composer_button(symbol, title, if title.is_empty() { 0x5f6268 } else { SOFT })
 }
-fn composer_button(symbol: &'static str, title: impl Into<String>, ink: u32) -> Div {
-    let title = title.into();
+fn composer_button(symbol: &'static str, title: &str, ink: u32) -> Div {
     let add = title.is_empty();
     row()
         .group("compose-trigger")
@@ -88,18 +92,19 @@ fn composer_button(symbol: &'static str, title: impl Into<String>, ink: u32) -> 
         .px(px(if add { 8. } else { 10. }))
         .rounded(px(8.))
         .hover(|d| d.bg(rgb(0x1e1f23)))
-        .child(
-            icon(symbol)
-                .size(px(16.))
-                .text_color(rgb(ink))
-                .group_hover("compose-trigger", |d| d.text_color(rgb(0xe9eaec))),
-        )
+        .when(!symbol.is_empty(), |d| {
+            d.child(
+                icon(symbol)
+                    .size(px(16.))
+                    .text_color(rgb(ink))
+                    .group_hover("compose-trigger", |d| d.text_color(rgb(0xe9eaec))),
+            )
+        })
         .when(!add, |d| {
             d.child(
-                label(title, 13., ink)
+                label(title.to_owned(), 13., ink)
                     .line_height(px(20.15))
-                    .max_w(px(140.))
-                    .whitespace_nowrap()
+                    .max_w(px(if symbol.is_empty() { MODEL_NAME } else { WORD }))
                     .truncate()
                     .group_hover("compose-trigger", |d| d.text_color(rgb(0xe9eaec))),
             )
@@ -151,48 +156,56 @@ impl Desktop {
                     self.reply_body(salty, i, &content, live, width, cx)
                 })
                 // Keep previous replies and the final line stationary when actions reappear.
-                .when(!mine && !salty && c.streaming, |d| d.child(div().h(px(32.)).flex_none()))
-                .when(mine || (!salty && !c.streaming), |d| {
+                .when(!mine && c.streaming, |d| d.child(div().h(px(32.)).flex_none()))
+                .when(mine || !c.streaming, |d| {
                     d.child(
                         row()
-                            .when(!mine && i + 1 == c.turns.len(), |d| d.measure("chat-last-actions", cx))
+                            .when(!mine && i + 1 == c.turns.len(), |d| {
+                                d.measure(if salty { "salty-last-actions" } else { "chat-last-actions" }, cx)
+                            })
                             .opacity(0.)
                             .group_hover("turn", |d| d.opacity(1.))
                             .gap(px(2.))
                             .when(mine && (salty || (!c.streaming && c.queued.is_none())), |d| {
-                                d.child(action(
+                                let edit = action(
                                     cx,
                                     (if salty { "salty-edit" } else { "edit" }, i),
                                     message_action("edit"),
                                     move |s| s.begin_edit(salty, i),
-                                ))
+                                );
+                                d.child(named(edit, "Edit"))
                             })
-                            .child(
+                            .child(named(
                                 message_action("copy")
                                     .id((if salty { "salty-copy" } else { "copy" }, i))
                                     .cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                     .on_click(cx.listener(move |ui, _, _, cx| {
                                         ui.copy_text(content.clone(), "Copied.", cx);
                                     })),
-                            )
+                                "Copy",
+                            ))
                             .when(!mine && !c.streaming && c.queued.is_none(), |d| {
-                                d.child(action(
+                                let retry = action(
                                     cx,
                                     (if salty { "salty-regen" } else { "regen" }, i),
                                     control("redo", ""),
                                     move |s| s.regenerate(salty, i),
-                                ))
+                                );
+                                d.child(named(retry, "Retry"))
                             })
                             .when(!mine && !salty && !c.streaming, |d| {
-                                d.child(action(cx, ("branch", i), control("fork", ""), move |s| {
+                                let branch = action(cx, ("branch", i), control("fork", ""), move |s| {
                                     s.post(
                                         "/a/v1/chats",
                                         json!({"folder":s.chat.folder,"turns":&s.chat.turns[..end]}),
                                         |s, v| s.open_chat(text(&v["id"]).to_owned()),
                                     )
-                                }))
+                                });
+                                d.child(named(branch, "Branch: opens a copy of the chat up to here"))
                             })
-                            .child(label(text(&t["stats"]).to_owned(), 12., SOFT)),
+                            // Salty's replies have their speed on a line of its own.
+                            .when(!salty, |d| d.child(label(text(&t["stats"]).to_owned(), 12., SOFT))),
                     )
                 });
         }
@@ -299,13 +312,36 @@ impl Desktop {
         let handle = &self.transcripts[usize::from(salty)];
         let width = if salty { panels::panel_width(compact_panel(s, window)) } else { workspace_width(s, window) };
         self.streams[usize::from(salty)].follow(handle, size(px(width), px(height)), c.streaming);
+        // Clicking the chat surface puts the cursor in the composer, unless the
+        // press lands on a button, a link or a drag that selects text. Buttons
+        // stop the press bubbling here; a press that moves is a selection, so
+        // only a press released where it landed counts. `s.focus` is drained by
+        // `apply`, which focuses the input itself.
         let mut messages = scroll(if salty { "salty-turns" } else { "turns" })
             .track_scroll(handle)
             .w_full()
             .items_center()
             .px(px(inset))
             .py(px(12.))
-            .when(salty, |d| d.pt(px(20.)));
+            .when(salty, |d| d.pt(px(20.)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |ui, e: &MouseDownEvent, _, _| {
+                    ui.chat_press[usize::from(salty)] = Some(e.position);
+                }),
+            )
+            .on_mouse_up(MouseButton::Left, {
+                let key: &'static str = if salty { "salty" } else { "message" };
+                cx.listener(move |ui, e: &MouseUpEvent, w, cx| {
+                    if ui.chat_press[usize::from(salty)]
+                        .take()
+                        .is_some_and(|p| (e.position - p).magnitude() <= f64::from(px(4.)))
+                    {
+                        ui.s.focus = Some(key);
+                        ui.sync(w, cx);
+                    }
+                })
+            });
         if empty {
             messages = messages
                 .when(salty, |d| d.justify_center().child(self.salty_greeting(cx)))
@@ -314,7 +350,7 @@ impl Desktop {
                 .when(!salty, |d| d.child(self.empty_chat(cx)));
         } else {
             let column = (width - 2. * inset).clamp(1., 704.);
-            messages = messages.child(
+            messages = messages.pb(self.stage.below(window)).child(
                 col()
                     // The scroll range comes from the first layout pass. Wrap text at
                     // its final column width there, before measuring the stack height.
@@ -325,6 +361,7 @@ impl Desktop {
             );
         }
         let ready = !c.streaming && (!s.field("salty").trim().is_empty() || !c.files.is_empty()) && pending.is_empty();
+        let docked = !pending.is_empty() || !salty && c.folder.is_null() && !empty;
         let composer = col()
             .flex_none()
             .w_full()
@@ -334,9 +371,8 @@ impl Desktop {
             .gap(px(8.))
             .when(!pending.is_empty(), |d| d.child(self.approval(&pending, salty, cx)))
             .when_some(c.queued.as_ref(), |d, q| {
-                d.child(action(cx, "restore", control("undo", format!("Queued · {}", text(&q["text"]))), move |s| {
-                    s.restore_queue(salty)
-                }))
+                let title = control("undo", format!("Queued · {}", text(&q["text"])));
+                d.child(self.stage.beside_him(salty, action(cx, "restore", title, move |s| s.restore_queue(salty))))
             })
             .when(salty, |d| {
                 d.child(
@@ -370,53 +406,57 @@ impl Desktop {
                     && c.reading_files == 0
                     && (!s.chat_model().is_empty() || s.model_coming())
                     && (!s.field(key).trim().is_empty() || !c.files.is_empty());
+                use basalt_desktop::composer::Thinking;
                 let auto = s.field("mode") == "auto";
-                // beside a panel in a small window the controls take a second line
+                let mode = if auto { "Auto" } else { "Ask for edits" };
+                let thinking = s.thinking();
+                let level = match &thinking {
+                    Thinking::Hidden => None,
+                    Thinking::Switch { .. } => Some("Thinking".to_owned()),
+                    Thinking::Efforts { selected, .. } => Some(effort_copy(selected).0),
+                };
+                let project = (empty && !c.streaming && !c.folder.is_null()).then(|| text(&c.folder["name"]));
+                // The model stands beside the send button, where there is one to choose. When the row is too short for
+                // every word, it keeps its name and the buttons at the left their icons.
                 let models = self.menu_models();
-                let current = models.iter().find(|m| m.id == s.chat_model());
+                let model = (models.len() > 1).then(|| {
+                    models.iter().find(|m| m.id == s.chat_model()).map_or("Pick a model", |m| m.name.as_str())
+                });
+                let name = model.map_or(0., |name| text_width(cx, name, 13.));
+                let ring = if read.usage.is_some() { 69. } else { 0. };
+                let room = width.min(760.) - 2. * 28. - 26. - 32. - 8. - ring - 44. - 20. - name.min(120.);
+                let words = [project, Some(mode), level.as_deref()].into_iter().flatten();
+                let brief =
+                    model.is_some() && words.map(|w| 44. + text_width(cx, w, 13.).min(WORD)).sum::<f32>() > room;
+                let face = |symbol, word: &str| composer_button(symbol, if brief { "" } else { word }, SOFT);
+                let tip = |word: &str| brief.then(|| word.to_owned());
                 let controls = row()
                     .gap(px(2.))
-                    .flex_1()
-                    .min_w_0()
-                    .flex_wrap()
-                    .child(self.composer_menu("plus", composer_trigger("plus", ""), cx))
-                    .when(empty && !c.streaming && !c.folder.is_null(), |d| {
-                        d.child(self.composer_menu(
-                            "project-menu",
-                            composer_trigger("folder", text(&c.folder["name"])),
-                            cx,
-                        ))
+                    .map(|d| if model.is_some() { d.flex_none() } else { d.flex_1().min_w_0().flex_wrap() })
+                    .child(self.composer_menu("plus", composer_trigger("plus", ""), None, cx))
+                    .when_some(project, |d, name| {
+                        let button = composer_trigger("folder", name)
+                            .when(brief, |d| d.max_w(px((room - 2. * 34. - 2.).clamp(80., 42. + WORD))));
+                        d.child(self.composer_menu("project-menu", button, tip(name), cx))
                     })
-                    .child(
-                        self.composer_menu(
-                            "model",
-                            composer_trigger(
-                                "cube",
-                                current.map(|m| m.name.clone()).unwrap_or_else(|| "Pick a model".into()),
-                            )
-                            .min_w(px(64.)),
-                            cx,
-                        ),
-                    )
-                    .child(self.composer_menu(
-                        "mode",
-                        composer_trigger(
-                            if auto { "bolt" } else { "hand" },
-                            if auto { "Auto" } else { "Ask for edits" },
-                        ),
-                        cx,
-                    ))
-                    .map(|d| {
-                        use basalt_desktop::composer::Thinking;
-                        match s.thinking() {
-                            Thinking::Hidden => d,
-                            Thinking::Switch { on } => d.child(self.thinking_toggle(on, cx)),
-                            Thinking::Efforts { selected, .. } => {
-                                let (name, _) = effort_copy(selected);
-                                d.child(self.composer_menu("think", composer_trigger("bulb", &name), cx))
-                            }
+                    .child(self.composer_menu("mode", face(if auto { "bolt" } else { "hand" }, mode), tip(mode), cx))
+                    .map(|d| match thinking {
+                        Thinking::Hidden => d,
+                        Thinking::Switch { on } => d.child(self.thinking_toggle(on, brief, cx)),
+                        Thinking::Efforts { .. } => {
+                            let level = level.as_deref().unwrap_or_default();
+                            d.child(self.composer_menu("think", face("bulb", level), tip(level), cx))
                         }
                     });
+                let right = row()
+                    .gap(px(8.))
+                    .when(model.is_some(), |d| d.flex_1().min_w_0().justify_end())
+                    .when_some(read.usage, |d, usage| d.child(context_ring(usage, false)))
+                    .when_some(model, |d, model| {
+                        let cut = (brief || name > MODEL_NAME).then(|| model.to_owned());
+                        d.child(self.composer_menu("model", composer_trigger("", model), cut, cx).min_w_0())
+                    })
+                    .child(composer_submit(cx, false, ready, c.streaming));
                 d.when(c.folder.is_null() && !empty, |d| d.child(self.recent_folders(cx))).child(
                     col()
                         .rounded(px(14.))
@@ -453,14 +493,7 @@ impl Desktop {
                                 })
                                 .when(!blocked, |d| d.child(self.inputs[key].clone())),
                         )
-                        .child(
-                            row()
-                                .mt(px(4.))
-                                .gap(px(8.))
-                                .child(controls)
-                                .when_some(read.usage, |d, usage| d.child(context_ring(usage, false)))
-                                .child(composer_submit(cx, false, ready, c.streaming)),
-                        ),
+                        .child(row().mt(px(4.)).gap(px(8.)).child(controls).child(right)),
                 )
             });
         let body = col();
@@ -477,7 +510,7 @@ impl Desktop {
             .when(!salty, |d| d.h_full())
             .items_center()
             .child(messages)
-            .child(composer)
+            .child(self.stage.field(salty, width, docked, composer))
             .when(!salty, |d| {
                 // GPUI finds nothing under the pointer after a key press until the mouse moves, and a file dragged in
                 // from another app does not count as a move: without one of our own the drop would be lost.
@@ -504,14 +537,14 @@ impl Desktop {
             })
     }
     /// Thinking on or off, for a model without levels. Both faces are as wide, so nothing beside it moves.
-    fn thinking_toggle(&self, on: bool, cx: &Cx) -> Stateful<Div> {
+    fn thinking_toggle(&self, on: bool, brief: bool, cx: &Cx) -> Stateful<Div> {
         let (symbol, ink, next, tip) = if on {
             ("bulb", SOFT, "off", "Turn thinking off")
         } else {
             ("bulb-off", 0x74777e, "on", "Turn thinking on")
         };
         let keyboard = self.sidebar_keys.keyboard;
-        let button = action(cx, "think", composer_button(symbol, "Thinking", ink), move |s| {
+        let button = action(cx, "think", composer_button(symbol, if brief { "" } else { "Thinking" }, ink), move |s| {
             s.choose_composer("think", next);
             if keyboard {
                 // the button keeps the focus, to be pressed again
@@ -525,25 +558,30 @@ impl Desktop {
             .debug_selector(|| "thinking-toggle".into())
             .tooltip(move |_, cx| cx.new(|_| Tip(tip.into())).into())
     }
-    fn composer_menu(&self, mode: &'static str, trigger: Div, cx: &Cx) -> Div {
+    /// `tip` says what the trigger has no room for.
+    fn composer_menu(&self, mode: &'static str, trigger: Div, tip: Option<String>, cx: &Cx) -> Div {
         let open = self.s.modal.as_deref() == Some(mode);
+        let trigger =
+            overlays::menu_trigger(cx, mode, trigger.debug_selector(move || format!("menu-{mode}")), open, move |s| {
+                s.modal = Some(mode.to_owned())
+            });
         div()
             .relative()
-            .child(overlays::menu_trigger(
-                cx,
-                mode,
-                trigger.debug_selector(move || format!("menu-{mode}")),
-                open,
-                move |s| s.modal = Some(mode.to_owned()),
-            ))
+            .child(trigger.when_some(tip.filter(|_| !open), |d, tip| {
+                d.tooltip(move |_, cx| cx.new(|_| Tip(tip.clone().into())).into())
+            }))
             .when(open, |d| {
                 let content = self.composer_options(mode, cx);
                 d.child(deferred(
                     div()
                         .absolute()
                         .bottom(px(40.))
-                        .left_0()
-                        .w(px(if matches!(mode, "model" | "plus") { self.plus_menu_width(cx) } else { 300. }))
+                        .map(|d| if mode == "model" { d.right_0() } else { d.left_0() })
+                        .w(px(match mode {
+                            "model" => self.model_menu_width(cx),
+                            "plus" => MODEL_MENU.0,
+                            _ => 300.,
+                        }))
                         .child(overlays::popover(content, cx).w_full().measure("composer-menu", cx)),
                 ))
             })
@@ -613,15 +651,11 @@ impl Desktop {
             )
         }))
     }
-    /// The models the chat can run, one row each with its state hex. Shown from the model
-    /// dropdown next to the "+" trigger; a single model gets no dropdown of its own.
+    /// The models the chat can run, one row each with its state hex.
     fn model_menu(&self, cx: &Cx) -> Div {
         let s = &self.s;
         let models = self.menu_models();
-        if models.len() <= 1 {
-            return col().gap(px(2.)).child(label("No other model is available", 14., SOFT));
-        }
-        let room = self.plus_menu_width(cx) - PLUS_ROW_CHROME;
+        let room = self.model_menu_width(cx) - MODEL_ROW_CHROME;
         let names = models.iter().map(|m| m.name.clone()).collect::<Vec<_>>();
         col().gap(px(2.)).child(scroll("chat-models").flex_initial().max_h(px(270.)).gap(px(2.)).children(
             models.into_iter().enumerate().map(|(i, m)| {
@@ -659,7 +693,7 @@ impl Desktop {
         ))
     }
 }
-/// The "+" menu's row: one 17px icon column, the name, then whatever ends the row.
+/// A row of the "+" and the model menu: one 17px icon column, the name, then whatever ends the row.
 fn plus_row(cx: &Cx, key: &str, mark: Svg, name: impl IntoElement) -> Div {
     let mark = div().flex().flex_none().size(px(17.)).items_center().justify_center().child(mark);
     row()
@@ -671,10 +705,10 @@ fn plus_row(cx: &Cx, key: &str, mark: Svg, name: impl IntoElement) -> Div {
         .child(mark.measure(format!("{key}-icon"), cx))
         .child(name)
 }
-/// The "+" menu's narrowest width, and the widest it grows to for long model names.
-const PLUS_MENU: (f32, f32) = (270., 340.);
-/// Everything in the "+" menu's width but a model's name: popover and row insets, icon, gaps, the state's column.
-const PLUS_ROW_CHROME: f32 = 6. * 2. + 9. * 2. + 17. + 9. + 9. + 17.;
+/// The model menu's narrowest width, and the widest it grows to for long names.
+const MODEL_MENU: (f32, f32) = (270., 340.);
+/// Everything in the model menu's width but a name: popover and row insets, icon, gaps, the state's column.
+const MODEL_ROW_CHROME: f32 = 6. * 2. + 9. * 2. + 17. + 9. + 9. + 17.;
 fn text_width(cx: &Cx, value: &str, size: f32) -> f32 {
     let system = cx.text_system();
     let id = system.resolve_font(&font("Geist"));
@@ -686,7 +720,7 @@ pub(super) struct MenuModel {
     pub(super) status: &'static str,
 }
 impl Desktop {
-    /// The models the "+" menu offers, by display name; a name two models share shows their ids instead.
+    /// The models the chat can be sent to, by display name; a name two models share shows their ids instead.
     pub(super) fn menu_models(&self) -> Vec<MenuModel> {
         let s = &self.s;
         let models = list(&s.frame["models"]).iter().filter(|m| !text(&m["id"]).is_empty()).collect::<Vec<_>>();
@@ -705,13 +739,13 @@ impl Desktop {
             })
             .collect()
     }
-    fn plus_menu_width(&self, cx: &Cx) -> f32 {
+    fn model_menu_width(&self, cx: &Cx) -> f32 {
         let models = self.menu_models();
         if models.len() < 2 {
-            return PLUS_MENU.0;
+            return MODEL_MENU.0;
         }
         let widest = models.iter().map(|m| text_width(cx, &m.name, 14.)).fold(0., f32::max);
-        (widest.ceil() + 1. + PLUS_ROW_CHROME).clamp(PLUS_MENU.0, PLUS_MENU.1)
+        (widest.ceil() + 1. + MODEL_ROW_CHROME).clamp(MODEL_MENU.0, MODEL_MENU.1)
     }
 }
 impl Desktop {
@@ -755,7 +789,7 @@ impl Desktop {
             .flex_none()
             .measure("salty-greeting", cx)
             .items_center()
-            .child(img(self.salty_art.clone()).object_fit(ObjectFit::Contain).size(px(132.)).mb(px(6.75)));
+            .child(div().mb(px(6.75)).flex_none().child(self.stage.slot()));
         if s.model().is_empty() {
             if s.config["text"].is_string() && !s.configured() {
                 return body.child(label("Salty needs a model. The server needs a model before it can start. Add one on the Models page.", 14., SOFT).text_center().line_height(px(21.7)).mb(px(16.))).child(button(
