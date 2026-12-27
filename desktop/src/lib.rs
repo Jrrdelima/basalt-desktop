@@ -20,8 +20,8 @@ pub mod git_actions;
 pub mod groups;
 pub mod highlight;
 pub mod html;
-#[cfg(target_os = "linux")]
 pub mod jobs;
+#[cfg(target_os = "linux")]
 pub mod launcher;
 pub mod machines;
 pub mod message_box;
