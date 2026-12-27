@@ -148,6 +148,15 @@ fn a_dev_build_0_1_0_manager_is_replaced_over_ssh_whatever_its_protocol() {
 }
 
 #[test]
+fn a_manager_that_cannot_read_its_config_is_opened_once_and_keeps_its_page() {
+    let dir = run_as("bad-config", basalt_common::MANAGER_PROTOCOL, VERSION, false);
+    let log = requests(dir.path());
+    for path in ["config", "stream"] {
+        assert_eq!(log.iter().filter(|l| **l == format!("GET /m/v1/{path}")).count(), 1, "{log:?}");
+    }
+}
+
+#[test]
 fn a_failed_update_keeps_the_working_manager_and_is_tried_once() {
     let dir = run("beside-failed", basalt_common::MANAGER_PROTOCOL, true);
     let log = requests(dir.path());
@@ -212,6 +221,10 @@ async fn fake_manager(dir: PathBuf, protocol: u64, version: String) -> (u16, Str
                 let line = format!("{} {}", words.next().unwrap_or(""), words.next().unwrap_or(""));
                 let body = answer(&dir, &line, protocol, &version);
                 if line == "GET /m/v1/stream" {
+                    if dir.join("bad-config").exists() {
+                        // the stream opens after the page has shown the error
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
                     let key = head
                         .lines()
                         .find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("Sec-WebSocket-Key")))
@@ -226,7 +239,9 @@ async fn fake_manager(dir: PathBuf, protocol: u64, version: String) -> (u16, Str
                     let _ = tls.read(&mut byte).await;
                     return;
                 }
-                let status = if line == "GET /m/v1/server" && dir.join("status-failed").exists() {
+                let status = if line == "GET /m/v1/server" && dir.join("status-failed").exists()
+                    || line == "GET /m/v1/config" && dir.join("bad-config").exists()
+                {
                     "500 Error"
                 } else {
                     "200 OK"
@@ -255,6 +270,10 @@ fn answer(dir: &Path, line: &str, protocol: u64, old: &str) -> String {
         "GET /m/v1/server" if dir.join("running").exists() => json!({"state":"running","pid":42}),
         "GET /m/v1/server" => json!({"state":"stopped","pid":null}),
         "GET /m/v1/engine" => json!({"active":"1"}),
+        // a config saved as UTF-16
+        "GET /m/v1/config" if dir.join("bad-config").exists() => {
+            json!({"error":"/fixture/basalt_config.json: stream did not contain valid UTF-8"})
+        }
         "POST /m/v1/server/stop" => {
             fs::remove_file(dir.join("running")).unwrap();
             json!({"state":"stopped","pid":null})
@@ -328,6 +347,35 @@ fn manager_update_child() {
             }
             app.wait_update("failed", Duration::from_secs(5));
             std::thread::sleep(Duration::from_secs(1));
+        }
+        "bad-config" => {
+            fs::write(dir.join("bad-config"), "").unwrap();
+            let mut state = State::default();
+            state.machines = json!([paired["value"], {"id":"other"}]);
+            state.select(paired["value"].clone());
+            let mut pages = vec![];
+            let mut opened = 0;
+            let until = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < until {
+                for request in std::mem::take(&mut state.outbox) {
+                    opened += usize::from(request["channel"] == "machines:select");
+                    // The list of machines stays as set: the second one only has to exist.
+                    if !text(&request["channel"]).starts_with("agent:") && request["channel"] != "machines:list" {
+                        app.session.requests.send_blocking(request).unwrap();
+                    }
+                }
+                while let Ok(event) = app.session.events.try_recv() {
+                    state.receive(event);
+                    if pages.last() != Some(&state.page) {
+                        pages.push(state.page);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(state.connected && state.error.contains("valid UTF-8"), "{}", state.error);
+            assert_eq!(opened, 1, "{pages:?}");
+            assert_eq!(pages.last(), Some(&Page::Checking));
+            assert!(!pages.contains(&Page::Machines), "{pages:?}");
         }
         "stop" => {
             fs::write(dir.join("running"), "").unwrap();

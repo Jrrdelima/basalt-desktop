@@ -296,7 +296,7 @@ impl Host {
     async fn reply(&self, id: &V, r: Result<V>) {
         let reply = match r {
             Ok(v) => json!({"ok":true,"value":v}),
-            Err(e) => json!({"ok":false,"error":message(&e)}),
+            Err(e) => json!({"ok":false,"error":message(&e),"answered":e.is::<transport::Answered>()}),
         };
         let _ = self.out.send(json!({"id":id,"reply":reply})).await;
     }

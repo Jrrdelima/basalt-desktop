@@ -81,25 +81,37 @@ fn refusal(answer: &V) -> Option<String> {
     let mut chars = reason.trim_end_matches('.').chars();
     Some(format!("{}{}.", chars.next()?.to_uppercase(), chars.as_str()))
 }
+/// An error the other side answered with, as opposed to a connection that failed: the machine is there.
+#[derive(Debug)]
+pub struct Answered(String);
+impl std::fmt::Display for Answered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Answered {}
 pub async fn decode(response: Response) -> Result<V> {
     let status = response.status();
     let raw = response.bytes().await?;
+    Ok(read(status, &raw).map_err(Answered)?)
+}
+fn read(status: reqwest::StatusCode, raw: &[u8]) -> Result<V, String> {
     if raw.is_empty() && status.is_success() {
         return Ok(V::Null);
     }
-    let value = serde_json::from_slice::<V>(&raw);
+    let value = serde_json::from_slice::<V>(raw);
     if !status.is_success() {
         if let Ok(doc) = &value
             && let Some(msg) = doc["error"].as_str().or_else(|| doc["error"]["message"].as_str())
         {
-            bail!("{msg}")
+            return Err(msg.into());
         }
         if let Some(msg) = value.as_ref().ok().and_then(refusal) {
-            bail!("{msg}")
+            return Err(msg);
         }
-        bail!("HTTP {status}: {}", String::from_utf8_lossy(&raw[..raw.len().min(300)]))
+        return Err(format!("HTTP {status}: {}", String::from_utf8_lossy(&raw[..raw.len().min(300)])));
     }
-    Ok(value?)
+    value.map_err(|e| e.to_string())
 }
 impl Remote {
     pub fn new(ep: V) -> Result<Self> {
@@ -171,7 +183,8 @@ impl Remote {
         };
         push(out, "stream:status", json!({"state":"open"})).await?;
         while let Some(packet) = ws.next().await {
-            let packet = packet?;
+            // a Manager that ends without closing the connection, as when its computer shuts down
+            let Ok(packet) = packet.inspect_err(|e| eprintln!("Manager stream: {e}")) else { break };
             if packet.is_text() || packet.is_binary() {
                 push(out, "stream:message", serde_json::from_slice(&packet.into_data())?).await?;
             }
