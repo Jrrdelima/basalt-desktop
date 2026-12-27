@@ -14,6 +14,10 @@ pub struct Conversation {
     pub reading_files: usize,
     pub edit: Option<usize>,
     pub approval: crate::approvals::Approval,
+    pub mode: crate::asking::Mode,
+    /// The mode it had before plan mode: a plan is carried out in it.
+    pub before_plan: crate::asking::Mode,
+    pub asking: crate::asking::Asking,
     pub generation: u64,
     /// The number of the last Agent event this conversation holds (the Agent numbers each chat's events).
     pub seq: u64,
@@ -134,7 +138,8 @@ impl State {
         });
     }
     pub(crate) fn clear_chat(&mut self) {
-        self.chat = Conversation { generation: self.chat.generation + 1, ..Default::default() };
+        let (generation, mode) = (self.chat.generation + 1, self.usual_mode());
+        self.chat = Conversation { generation, mode, ..Default::default() };
         self.fields.remove("message");
         self.fields.remove("edit-message");
         self.cache.retain(|key, _| !key.starts_with("work/false/") && !key.starts_with("thought/false/"));
@@ -208,7 +213,12 @@ impl State {
             s.chat.turns = list(&v["turns"]).to_vec();
             s.chat.streaming = v["streaming"] == true;
             s.chat.seq = v["seq"].as_u64().unwrap_or_default();
+            match crate::asking::Mode::of(&v["mode"]) {
+                Some(mode) if fresh => s.chat.mode = mode,
+                kept => s.confirm_mode(kept),
+            }
             s.sync_approval(false);
+            s.sync_question();
             if let Some(p) = s.deferred.remove(&id) {
                 s.chat.queued = Some(p.body);
                 if !s.chat.streaming || !p.waiting {
@@ -421,7 +431,7 @@ impl State {
             "status" if v["streaming"] != true => {
                 self.load_chats();
                 if let Some(held) = self.deferred.remove(id) {
-                    if v["stopped"] == true {
+                    if v["stopped"] == true || v["waiting"] == true {
                         self.deferred.insert(id.into(), Deferred { waiting: false, ..held });
                     } else {
                         self.send_unopened(id.into(), held.picked, held.body);
@@ -433,6 +443,12 @@ impl State {
         }
     }
     fn conversation_event(&mut self, salty: bool, v: &V) {
+        self.follow_event(salty, v);
+        if !salty {
+            self.sync_question();
+        }
+    }
+    fn follow_event(&mut self, salty: bool, v: &V) {
         let kind = text(&v["type"]);
         let id = text(&v["chat"]);
         let c = self.conv_mut(salty);

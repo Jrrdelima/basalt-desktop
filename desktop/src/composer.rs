@@ -1,4 +1,4 @@
-use crate::{entry::config, state::*};
+use crate::{asking::Mode, entry::config, state::*};
 use serde_json::{Value as V, json};
 use std::{fs, path::PathBuf};
 
@@ -41,14 +41,12 @@ impl State {
                 return;
             }
         };
-        if v["mode"] == "auto" {
-            self.fields.insert("mode", "auto".into());
-        }
         self.side_off = v["side_off"] == true;
         self.load_folds(&v["folded"]);
         self.load_buddy(&v);
         self.composer.file = Some(file);
         self.composer.choices = v;
+        self.chat.mode = self.usual_mode();
     }
     pub fn toggle_sidebar(&mut self) {
         self.side_off = !self.side_off;
@@ -57,6 +55,10 @@ impl State {
             self.modal = None;
         }
         self.store_choice("side_off", json!(self.side_off));
+    }
+    /// The mode a new chat starts in: the last one that was picked, but for plan mode.
+    pub(crate) fn usual_mode(&self) -> Mode {
+        Mode::of(&self.composer.choices["mode"]).unwrap_or_default()
     }
     /// Remember how the window is set up.
     pub(crate) fn store_choice(&mut self, key: &str, value: V) {
@@ -98,6 +100,9 @@ impl State {
         }
         if self.chat.folder.is_null() {
             return "Pick a folder to start".into();
+        }
+        if !crate::asking::questions(&self.chat).is_empty() {
+            return "Or answer in your own words".into();
         }
         let m = self.chat_model();
         if m.is_empty() {
@@ -198,9 +203,10 @@ impl State {
     }
     pub fn choose_composer(&mut self, key: &str, value: &str) {
         match key {
-            "mode" if matches!(value, "ask" | "auto") => {
-                self.fields.insert("mode", value.into());
-                self.composer.choices["mode"] = json!(value);
+            "mode" => {
+                if let Some(mode) = Mode::of(&json!(value)) {
+                    self.set_mode(mode);
+                }
             }
             "think" => {
                 let supported = match self.thinking() {
@@ -423,7 +429,7 @@ mod tests {
         reopened.load_composer(path.clone());
         assert!(reopened.side_off);
         assert_eq!(reopened.think_value(), Some(json!({"effort":"max"})));
-        assert_eq!(reopened.field("mode"), "auto");
+        assert_eq!(reopened.chat.mode, Mode::Auto);
         assert!(!fs::read_to_string(&path).unwrap().contains("draft"));
         fs::remove_file(path).unwrap();
         fs::remove_dir(root).unwrap();

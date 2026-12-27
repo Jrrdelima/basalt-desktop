@@ -62,7 +62,12 @@ fn plan(group: &[V], live: bool) -> Reply<'_> {
             reply.thinking = live && i + 1 == group.len() && body.is_empty() && calls.is_empty();
             reply.fold.push(Item::Thought(reason, i, reply.thinking));
         }
-        if i + 1 == group.len() && calls.is_empty() || t["error"].is_string() || t["stopped"] == true {
+        // what leads up to an open question is to be read before it is answered
+        let asks = !live
+            && !body.trim().is_empty()
+            && group[i + 1..].iter().all(|r| r["role"] == "tool")
+            && group[i + 1..].iter().any(|r| r["ask"].is_object() && r["ask"]["answer"].is_null());
+        if i + 1 == group.len() && calls.is_empty() || asks || t["error"].is_string() || t["stopped"] == true {
             reply.answer = Some(i);
         } else if !body.trim().is_empty() {
             reply.fold.push(Item::Note(body));
@@ -88,6 +93,17 @@ fn waiting_label() -> Div {
         .items_center()
         .child(steps::pulsing_hexagon(ASKING, 10., 11.))
         .child(label("Waiting for you", 13., ASKING).line_height(px(20.15)))
+}
+/// Why a reply waits to be asked for again, or why its first text was replaced. The Agent words it.
+fn retry_line(retry: &V) -> Option<Div> {
+    let why = text(&retry["why"]);
+    let line = row()
+        .gap(px(8.))
+        .items_center()
+        .debug_selector(|| "reply-retry".into())
+        .when(retry["waiting"] == true, |d| d.child(steps::spinner()))
+        .child(label(why.to_owned(), 13., SOFT).line_height(px(20.15)));
+    (!why.is_empty()).then_some(line)
 }
 fn thought_text(at: &At, thought: &str, nested: bool, stream: &streaming::Stream) -> Stateful<Div> {
     div()
@@ -257,6 +273,8 @@ impl Desktop {
             return self.turn(salty, first, range.end, place, width, cx);
         }
         let live = c.streaming && range.end == c.turns.len();
+        let retry = &group[group.len() - 1]["retry"];
+        let waits = live && retry["waiting"] == true;
         let mut reply = plan(group, live);
         if live && let Some(i) = reply.answer {
             let t = &group[i];
@@ -275,6 +293,7 @@ impl Desktop {
             let open = self.s.data(&key) == true;
             let steps = reply.fold.iter().filter(|x| !matches!(x, Item::Note(_))).count();
             let active = live
+                && !waits
                 && reply.waiting.is_empty()
                 && reply.answer.is_none_or(|i| {
                     markdown::split(text(&group[i]["reasoning"]), text(&group[i]["content"])).1.is_empty()
@@ -310,7 +329,8 @@ impl Desktop {
                     .child(arrow(open));
             } else {
                 let title = if reply.fold.iter().any(|x| matches!(x, Item::Step(..))) {
-                    let took = group.iter().find_map(|t| t["took"].as_f64().filter(|s| *s > 0.)).unwrap_or_default();
+                    // a reply that went on after an answer took both times
+                    let took = group.iter().filter_map(|t| t["took"].as_f64()).sum();
                     format!("Worked{} · {}", duration(took), count(steps, "step"))
                 } else {
                     let seconds = reply
@@ -363,6 +383,10 @@ impl Desktop {
                 d = d.child(self.tool_row(call, r, at, &activity, false, cx));
             }
         }
+        // under the half reply while it waits, and over the one written again
+        let retry = retry_line(retry);
+        let (over, under) = if waits { (None, retry) } else { (retry, None) };
+        d = d.children(over);
         if let Some(i) = reply.answer {
             let mut meta: Vec<String> = text(&group[i]["stats"])
                 .split(" · ")
@@ -401,10 +425,10 @@ impl Desktop {
                 })
                 .when(salty && first == 1, |d| d.measure("salty-answer", cx));
             d = d.child(answer);
-        } else if live && reply.fold.is_empty() && reply.waiting.is_empty() {
+        } else if live && !waits && reply.fold.is_empty() && reply.waiting.is_empty() {
             d = d.child(label("Working", 13., SOFT));
         }
-        d
+        d.children(under)
     }
     /// A question is sent and nothing of its reply is here yet.
     pub(super) fn working_row(&self) -> Div {

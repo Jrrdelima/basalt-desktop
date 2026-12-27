@@ -1,6 +1,6 @@
 //! The message box: its field, its controls and menus, and what is docked above it.
 use super::{shell::*, *};
-use basalt_desktop::context_usage::Usage;
+use basalt_desktop::{asking::Mode, context_usage::Usage};
 
 fn composer_submit(cx: &Cx, salty: bool, ready: bool, streaming: bool) -> AnyElement {
     let id = if salty { "salty-submit" } else { "send" };
@@ -52,6 +52,15 @@ fn effort_copy(id: &str) -> (String, &'static str) {
     (name.to_owned(), description)
 }
 
+/// A mode's icon, its name and what it means.
+fn mode_copy(mode: Mode) -> (&'static str, &'static str, &'static str) {
+    match mode {
+        Mode::Ask => ("hand", "Ask for edits", "Edits and commands wait for your OK"),
+        Mode::Plan => ("plan", "Plan", "Plans first, changes no files"),
+        Mode::Auto => ("bolt", "Auto", "Edits and commands run, and git keeps every change"),
+    }
+}
+
 fn composer_trigger(symbol: &'static str, title: &str) -> Div {
     composer_button(symbol, title, if title.is_empty() { 0x5f6268 } else { SOFT })
 }
@@ -99,6 +108,7 @@ impl Desktop {
             .pb(px(if salty { 12. } else { 22. }))
             .gap(px(8.))
             .when(!pending.is_empty(), |d| d.child(self.approval(pending, salty, cx)))
+            .when(!salty, |d| d.children(self.asking_card(cx)))
             .when_some(c.queued.as_ref(), |d, q| {
                 let title = control("undo", format!("Queued · {}", text(&q["text"])));
                 d.child(self.stage.beside_him(salty, action(cx, "restore", title, move |s| s.restore_queue(salty))))
@@ -135,7 +145,7 @@ impl Desktop {
                     && c.reading_files == 0
                     && (!s.chat_model().is_empty() || s.model_coming())
                     && (!s.field(key).trim().is_empty() || !c.files.is_empty());
-                let auto = s.field("mode") == "auto";
+                let (mode, title, _) = mode_copy(c.mode);
                 // beside a panel in a small window the controls take a second line
                 let controls = row()
                     .gap(px(2.))
@@ -150,14 +160,7 @@ impl Desktop {
                             cx,
                         ))
                     })
-                    .child(self.composer_menu(
-                        "mode",
-                        composer_trigger(
-                            if auto { "bolt" } else { "hand" },
-                            if auto { "Auto" } else { "Ask for edits" },
-                        ),
-                        cx,
-                    ))
+                    .child(self.composer_menu("mode", composer_trigger(mode, title), cx))
                     .map(|d| {
                         use basalt_desktop::composer::Thinking;
                         match s.thinking() {
@@ -242,13 +245,18 @@ impl Desktop {
         let open = self.s.modal.as_deref() == Some(mode);
         div()
             .relative()
-            .child(overlays::menu_trigger(
-                cx,
-                mode,
-                trigger.debug_selector(move || format!("menu-{mode}")),
-                open,
-                move |s| s.modal = Some(mode.to_owned()),
-            ))
+            .child(
+                overlays::menu_trigger(
+                    cx,
+                    mode,
+                    trigger.debug_selector(move || format!("menu-{mode}")),
+                    open,
+                    move |s| s.modal = Some(mode.to_owned()),
+                )
+                .when(mode == "mode" && !open, |d| {
+                    d.tooltip(|_, cx| cx.new(|_| Tip("Shift+Tab switches the mode".into())).into())
+                }),
+            )
             .when(open, |d| {
                 let content = self.composer_options(mode, cx);
                 d.child(deferred(
@@ -341,28 +349,12 @@ impl Desktop {
                     .debug_selector(move || format!("think-choice-{i}"))
             }));
         }
-        let key = "mode";
-        let current = if s.field("mode") == "auto" { "auto" } else { "ask" };
-        let opts = vec![
-            ("ask", "Ask for edits", "Edits and commands wait for your OK"),
-            ("auto", "Auto", "Edits and commands run, and git keeps every change"),
-        ];
-        col().gap(px(2.)).children(opts.into_iter().map(|(value, title, hint)| {
-            action(
-                cx,
-                value,
-                overlays::menu_option(
-                    match value {
-                        "auto" => "bolt",
-                        "ask" => "hand",
-                        _ => "bulb",
-                    },
-                    title,
-                    hint,
-                    value == current,
-                ),
-                move |s| s.choose_composer(key, value),
-            )
+        let current = s.chat.mode;
+        col().gap(px(2.)).children(Mode::ALL.into_iter().map(|mode| {
+            let (symbol, title, hint) = mode_copy(mode);
+            action(cx, mode.id(), overlays::menu_option(symbol, title, hint, mode == current), move |s| {
+                s.choose_composer("mode", mode.id())
+            })
         }))
     }
 }

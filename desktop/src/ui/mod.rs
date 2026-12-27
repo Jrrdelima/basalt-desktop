@@ -1,4 +1,5 @@
 mod agent_view;
+mod ask_cards;
 mod attachments;
 mod bench_view;
 mod buddy;
@@ -78,6 +79,8 @@ pub(crate) struct Desktop {
     /// The staged files, the other changed files and the history.
     git_heights: [rows::Heights; 3],
     focus: FocusHandle,
+    /// The question or the plan above the message box.
+    ask_focus: FocusHandle,
     focused_modal: Option<String>,
     /// Where a press on a chat surface landed, by pane; a release that stays
     /// put focuses that pane's composer, one that travelled selects text.
@@ -352,6 +355,12 @@ impl Desktop {
                             ui.s.focus = Some(CODES[i - 1])
                         }
                     }
+                    InputEvent::Tab(true) if key == "message" => ui.s.next_mode(),
+                    InputEvent::Tab(false) if key == "message" => {
+                        if ui.s.asks() {
+                            ui.ask_focus.focus(w, cx);
+                        }
+                    }
                     InputEvent::Tab(reverse) if key == "rename" => ui.dialog_tab(*reverse, w, cx),
                     InputEvent::Tab(reverse) => {
                         let keys = match key {
@@ -384,6 +393,9 @@ impl Desktop {
             }
             inputs.insert(key, field);
         }
+        let ask_focus = cx.focus_handle();
+        cx.on_focus(&ask_focus, window, |ui, _, cx| ui.card_focused(true, cx)).detach();
+        cx.on_blur(&ask_focus, window, |ui, _, cx| ui.card_focused(false, cx)).detach();
         let source = cx.new(Input::source);
         let s = State::default();
         let selecting = [select::Selecting::new(cx).with_files(&s, cx), select::Selecting::new(cx)];
@@ -418,6 +430,7 @@ impl Desktop {
             recheck: None,
             settings_clock: None,
             focus,
+            ask_focus,
             focused_modal: None,
             chat_press: [None, None],
             selecting,
@@ -480,6 +493,7 @@ impl Desktop {
                 self.focus.focus(w, cx)
             }
         }
+        self.sync_asking(w, cx);
         if let Some(k) = self.s.focus.take()
             && let Some(e) = self.inputs.get(k)
         {
@@ -870,6 +884,8 @@ mod no_window_tests {
         assert!(text.ends_with("(cannot open windows while headless)"), "{text}");
     }
 }
+#[cfg(test)]
+mod asking_tests;
 #[cfg(test)]
 mod caption_tests;
 #[cfg(all(test, target_os = "linux"))]

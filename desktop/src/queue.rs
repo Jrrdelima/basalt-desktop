@@ -1,6 +1,7 @@
 //! Sending: what the user wrote goes to the Agent, waits while a reply runs or the model is on its way, and comes back
 //! when it could not be sent.
 use crate::{
+    asking::{Mode, questions},
     chat::{edit_key, held},
     state::*,
 };
@@ -35,10 +36,14 @@ impl State {
             return;
         }
         let mut body = json!({"text":prompt,"files":files,"agent":if salty{"salty"}else{"work"},
-            "mode":if !salty&&self.field("mode")=="auto"{"auto"}else{"ask"},
+            "mode":if salty{"ask"}else{c.mode.id()},
             "tz_min":-chrono::Local::now().offset().local_minus_utc()/60});
         if let Some(i) = from {
             body["from"] = json!(i)
+        }
+        if !salty && !questions(c).is_empty() {
+            // it answers the question that is open, where a message from before waits for that
+            body["answers"] = json!(true);
         }
         let model = if salty { self.model() } else { self.chat_model() };
         if model.is_empty() && !self.model_coming() {
@@ -60,12 +65,16 @@ impl State {
         self.send_queued();
     }
     pub fn send_queued(&mut self) {
+        self.pass_answer();
         for salty in [false, true] {
             if (if salty { self.model() } else { self.chat_model() }).is_empty() {
                 continue;
             }
             let c = self.conv_mut(salty);
             if c.streaming || c.queued.is_none() {
+                continue;
+            }
+            if !questions(c).is_empty() && c.queued.as_ref().is_some_and(|q| q["answers"] != true) {
                 continue;
             }
             c.streaming = true;
@@ -155,6 +164,9 @@ impl State {
         let args = json!(["POST", format!("/a/v1/chats/{id}/send"), body, true]);
         self.request("agent:request", args, move |s, r| {
             let Err(e) = r else {
+                if !salty && s.chat.id == id {
+                    s.confirm_mode(Mode::of(&body["mode"]));
+                }
                 // the chat is the newest of its project now
                 return if !salty {
                     s.load_chats()

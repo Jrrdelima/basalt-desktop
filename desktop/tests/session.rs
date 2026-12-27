@@ -1,5 +1,10 @@
 mod support;
-use basalt_desktop::{chat::held, host::Session, state::*};
+use basalt_desktop::{
+    asking::{Mode, questions},
+    chat::held,
+    host::Session,
+    state::*,
+};
 use serde_json::Value as V;
 use std::{cell::RefCell, time::Duration};
 use support::Memory;
@@ -319,6 +324,33 @@ fn local_machine_to_approval() {
         !s.chat.streaming && s.chat.approval.id.is_empty() && s.chat.turns.iter().any(|v| v["decided"] == "denied")
     });
     assert!(!created.exists());
+    // plan mode: the write is refused, the plan has a card, and "Go ahead" carries it out in the mode before
+    let planned = std::path::Path::new(&env("E2E_WORK_DIR")).join("planned.txt");
+    s.next_mode();
+    s.fields.insert("message", "[plan] a file".into());
+    s.send(false);
+    wait(&mut s, "plan", |s| s.plan_ready());
+    assert!(s.chat.turns.iter().any(|t| text(&t["content"]).contains("not available in plan mode")));
+    assert!(!planned.exists());
+    s.go_ahead();
+    wait(&mut s, "planned file asks", |s| !held(&s.chat.turns).is_empty());
+    assert!(!planned.exists() && s.chat.mode == Mode::Ask);
+    let id = text(&held(&s.chat.turns)[0]["id"]).to_owned();
+    s.decide(false, id, true, None);
+    wait(&mut s, "planned file", |s| !s.chat.streaming && held(&s.chat.turns).is_empty());
+    assert_eq!(std::fs::read_to_string(&planned).unwrap(), "planned\n");
+    std::fs::remove_file(&planned).unwrap();
+    // a question of the model ends the reply, and the picked answer goes on with it
+    s.fields.insert("message", "[ask] me".into());
+    s.send(false);
+    wait(&mut s, "question", |s| !questions(&s.chat).is_empty());
+    // a card takes no answer in its first moment
+    std::thread::sleep(Duration::from_millis(500));
+    s.pick_answer(1);
+    wait(&mut s, "reply after the answer", |s| {
+        !s.chat.streaming && s.chat.turns.last().is_some_and(|t| t["content"] == "The user chose: SQLite")
+    });
+    s.show_panel(Panel::Closed);
     s.fields.insert("message", "[edit] greet".into());
     s.send(false);
     wait(&mut s, "edit approval", |s| !held(&s.chat.turns).is_empty());

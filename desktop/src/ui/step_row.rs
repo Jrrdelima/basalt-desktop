@@ -42,6 +42,7 @@ pub(super) fn description(call: &V, result: &V, live: bool, salty: bool, folder:
         "edit" if !text(&args["old"]).is_empty() => ("Edited", "Editing", "Edit", "path", "edit"),
         "write" | "edit" => ("Wrote", "Writing", "Write", "path", "edit"),
         "run" => ("Ran", "Running", "Run", "command", "run"),
+        "ask" => ("Asked", "Asking", "Asks", "question", "ask"),
         "task" => ("Asked a subagent", "Asking a subagent", "Asked a subagent", "task", "search"),
         _ => (name, name, name, "", "gauge"),
     };
@@ -65,16 +66,19 @@ pub(super) fn description(call: &V, result: &V, live: bool, salty: bool, folder:
             target = if folder.is_empty() { "the folder" } else { folder }.into();
         }
     }
-    let waits = result["pending"].is_object() && result["decided"].is_null();
+    let waits = result["pending"].is_object() && result["decided"].is_null()
+        || result["ask"].is_object() && result["ask"]["answer"].is_null();
     let running = live && !waits && text(&result["content"]).is_empty();
     let (verb, meta) = if waits {
         (ask.into(), "Waiting for you".into())
     } else if text(&result["content"]).starts_with("Error") {
-        (ask.into(), "error".into())
+        let why = text(&result["note"]);
+        (ask.into(), if why.is_empty() { "error" } else { why }.into())
     } else if result["decided"] == "denied" {
         (format!("Denied: {}", ask.to_lowercase()), String::new())
     } else if running {
-        (doing.into(), String::new())
+        // a subagent that waits for the engine says so
+        (doing.into(), text(&result["retry"]["why"]).into())
     } else if let Some(n) = result["edit"]["added"].as_u64() {
         let removed = result["edit"]["removed"].as_u64().unwrap_or_default();
         (done.into(), if removed > 0 { format!("+{n} −{removed}") } else { format!("+{n}") })

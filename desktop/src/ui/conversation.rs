@@ -111,7 +111,7 @@ impl Desktop {
                                 let branch = action(cx, ("branch", i), control("fork", ""), move |s| {
                                     s.post(
                                         "/a/v1/chats",
-                                        json!({"folder":s.chat.folder,"turns":&s.chat.turns[..end]}),
+                                        json!({"folder":s.chat.folder,"mode":s.chat.mode.id(),"turns":&s.chat.turns[..end]}),
                                         |s, v| s.open_chat(text(&v["id"]).to_owned()),
                                     )
                                 });
@@ -208,7 +208,7 @@ impl Desktop {
                     .child(self.transcript(salty, column, cx).gap(if salty { 16. } else { 15. })),
             );
         }
-        let docked = !pending.is_empty() || !salty && c.folder.is_null() && !empty;
+        let docked = !pending.is_empty() || !salty && (c.folder.is_null() && !empty || s.asks());
         let composer = self.composer(salty, read.usage, &pending, cx);
         let body = col();
         #[cfg(debug_assertions)]

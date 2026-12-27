@@ -22,7 +22,8 @@ pub enum Mark {
 }
 impl Live {
     fn mark(self) -> Option<Mark> {
-        self.running.then_some(if self.waiting { Mark::Waiting } else { Mark::Running })
+        // a question of the model waits when nothing runs, too
+        if self.waiting { Some(Mark::Waiting) } else { self.running.then_some(Mark::Running) }
     }
 }
 

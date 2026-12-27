@@ -1,5 +1,6 @@
 pub mod agent_settings;
 pub mod approvals;
+pub mod asking;
 pub mod benchmark;
 pub mod buddy;
 pub mod cache_settings;
