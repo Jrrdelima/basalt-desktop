@@ -872,6 +872,14 @@ pub(crate) fn run(raises: Option<async_channel::Receiver<basalt_desktop::host::R
         Desktop::new(window, cx)
     })
 }
+/// The window of a start that found another Basalt open which does not answer. It starts no session.
+pub(crate) fn still_open() {
+    launch(default_window_size(), true, |window, cx| {
+        let mut ui = Desktop::build(window, cx);
+        ui.s.page = Page::StillOpen;
+        ui
+    })
+}
 pub(crate) fn launch(
     dimensions: Size<Pixels>,
     activate: bool,

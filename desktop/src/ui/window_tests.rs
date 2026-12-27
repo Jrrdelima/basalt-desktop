@@ -73,6 +73,17 @@ fn render_every_route(cx: &mut TestAppContext) {
     }
 }
 #[gpui::test]
+fn a_start_beside_a_basalt_that_does_not_answer_only_closes(cx: &mut TestAppContext) {
+    let (view, cx) = window(cx, Page::StillOpen);
+    cx.simulate_keystrokes("escape enter");
+    cx.update(|_, app| {
+        let s = &view.read(app).s;
+        assert_eq!(s.page, Page::StillOpen);
+        assert!(s.outbox.is_empty());
+    });
+    assert!(cx.debug_bounds("still-open-close").is_some());
+}
+#[gpui::test]
 fn back_from_pairing_keeps_the_address(cx: &mut TestAppContext) {
     let (view, cx) = window(cx, Page::Address);
     cx.simulate_keystrokes("b o x enter a b c backspace backspace");

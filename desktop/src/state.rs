@@ -41,6 +41,8 @@ pub enum Page {
     Paired,
     Install,
     Checking,
+    /// Another Basalt has the data folder and neither answered nor ended. This one has no session and can only close.
+    StillOpen,
     /// The current machine's token is gone from the OS keychain: pair it again or remove it.
     Repair,
     Welcome,

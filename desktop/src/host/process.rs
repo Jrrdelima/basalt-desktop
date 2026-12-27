@@ -81,6 +81,12 @@ pub async fn asset(profile: &Path, kind: &str, target: &str) -> Result<PathBuf> 
     let dir = profile.to_owned();
     tokio::task::spawn_blocking(move || bin.extract(&dir)).await?
 }
+/// How long closing waits for the Agent to end, for the local Manager to stop its engine, and for that Manager to end.
+const AGENT_END: Duration = Duration::from_secs(8);
+const ENGINE_STOP: Duration = Duration::from_secs(40);
+const MANAGER_END: Duration = Duration::from_secs(10);
+/// The longest [`Host::stop_local`] waits for them.
+pub(super) const STOP_LOCAL: Duration = AGENT_END.saturating_add(ENGINE_STOP).saturating_add(MANAGER_END);
 /// This computer's Manager as the app starts it: the port it answers on and the options before its command.
 pub struct LocalManager {
     pub port: u16,
@@ -233,7 +239,7 @@ impl Host {
     pub async fn stop_agent(&self) {
         if let Some(mut a) = self.agent.lock().await.take() {
             drop(a.child.stdin.take());
-            if tokio::time::timeout(Duration::from_secs(8), a.child.wait()).await.is_err() {
+            if tokio::time::timeout(AGENT_END, a.child.wait()).await.is_err() {
                 let _ = a.child.kill().await;
             }
         }
@@ -279,7 +285,7 @@ impl Host {
         for (_, ep) in &ids {
             let asked = async {
                 let remote = Remote::new(ep.clone())?;
-                tokio::time::timeout(Duration::from_secs(40), remote.call("POST", "/m/v1/shutdown", &V::Null))
+                tokio::time::timeout(ENGINE_STOP, remote.call("POST", "/m/v1/shutdown", &V::Null))
                     .await
                     .context("The local Manager did not stop its engine in time.")?
             };
@@ -289,7 +295,7 @@ impl Host {
         }
         let child = self.local.lock().await.take();
         if let Some(mut c) = child {
-            if tokio::time::timeout(Duration::from_secs(10), c.wait()).await.is_err() {
+            if tokio::time::timeout(MANAGER_END, c.wait()).await.is_err() {
                 let _ = c.kill().await;
             }
         } else if let Some((_, ep)) = ids.first() {

@@ -201,6 +201,21 @@ impl Desktop {
                     .when(!done, |d| d.child(link(cx, "Back", |s| s.go(Machines))));
                 header.child(steps::checklist(&t.steps)).child(actions.debug_selector(|| "install-actions".into()))
             }
+            StillOpen => l
+                .intro(
+                    "Basalt is still open.",
+                    "It has not closed yet and does not answer. Wait a minute, then start Basalt again.",
+                )
+                .child(
+                    l.actions().child(
+                        primary_face("Close")
+                            .id("still-open-close")
+                            .debug_selector(|| "still-open-close".into())
+                            .cursor_pointer()
+                            .hover(|d| d.bg(rgb(0xff8a52)))
+                            .on_click(|_, _, cx| cx.quit()),
+                    ),
+                ),
             Repair => {
                 let m = s.machine.clone();
                 let id = text(&m["id"]).to_owned();
