@@ -108,11 +108,19 @@ pub struct State {
     pub setup: Setup,
     pub bench: crate::benchmark::Benchmark,
     pub composer: crate::composer::Composer,
+    pub mention: crate::message_box::Mention,
+    /// Which question the message box shows again, counted from the newest.
+    pub recalled: Option<usize>,
     pub chat: Conversation,
     /// Every chat the Agent has told this app about, as of the last event seen.
     pub(crate) live: HashMap<String, crate::groups::Live>,
-    /// What was typed in chats that are no longer open.
-    pub(crate) deferred: HashMap<String, crate::queue::Deferred>,
+    /// Chats that are not open and wait for a reply to start, with the model they were asked of.
+    pub(crate) due: HashMap<String, String>,
+    /// Messages on their way to the Agent, by the conversation they were written in (Salty's or the chat, and its
+    /// generation): the first is being sent, the others follow.
+    pub sending: HashMap<(bool, u64), Vec<V>>,
+    /// Messages the Agent refused after their chat was left: drafts when it is opened again.
+    pub(crate) returned: HashMap<String, Vec<V>>,
     /// The chat being read from the Agent.
     pub(crate) opening: Option<crate::chat::Opening>,
     pub(crate) opened: u64,
@@ -276,7 +284,7 @@ impl State {
                     self.plans.waiting_frame = v["state"] == "running";
                     self.invalidate_fit(!self.plans.waiting_frame);
                 }
-                self.send_queued();
+                self.resume_due();
                 self.drive_model();
             }
             "setup" => self.setup_update(v.clone()),
@@ -297,7 +305,7 @@ impl State {
             _ => {}
         }
         if v["type"] == "state" {
-            self.send_queued()
+            self.resume_due()
         }
         if matches!(text(&v["type"]), "state" | "server") {
             self.sync_engine_models();
@@ -395,6 +403,7 @@ impl State {
         self.reset_project();
         self.opening = None;
         self.leave();
+        self.sending.clear();
         self.chat = Conversation { generation: self.chat.generation + 1, ..Default::default() };
         self.set_chats(V::Null);
         self.set_folders(V::Null);

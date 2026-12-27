@@ -135,6 +135,11 @@ impl Layout {
         }
     }
 
+    /// Whether the caret stands in the last (`down`) or the first row.
+    pub fn vertical_edge(&self, caret: usize, down: bool) -> bool {
+        self.row_for(caret) == if down { self.text.rows.len() - 1 } else { 0 }
+    }
+
     pub fn edge(&self, caret: usize, end: bool) -> usize {
         let row = &self.text.rows[self.row_for(caret)];
         if end { row.bytes.end } else { row.bytes.start }

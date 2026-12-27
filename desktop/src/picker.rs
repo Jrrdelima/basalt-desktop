@@ -341,7 +341,7 @@ mod tests {
         s.chat.folder = json!({"id":"folder"});
         s.server = json!({"state":"starting"});
         s.send(false);
-        assert!(s.chat.queued.is_none());
+        assert!(!s.waits(false));
         s.receive(json!({"id":2,"reply":{"ok":true,"value":{"name":"c","base64":"Yw=="}}}));
         assert_eq!(s.chat.reading_files, 0);
         assert_eq!(s.chat.files.len(), 2);

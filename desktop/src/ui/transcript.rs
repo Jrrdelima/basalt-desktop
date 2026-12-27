@@ -26,7 +26,7 @@ impl Desktop {
             tally("outlines", 1);
             outline.made = Some(self.changes);
             outline.rows = groups(&c.turns).collect();
-            let chat = (&c.id, c.generation, c.streaming, c.queued.is_some(), c.answering);
+            let chat = (&c.id, c.generation, c.streaming, self.s.waits(salty), c.answering);
             outline.keys = outline
                 .rows
                 .iter()

@@ -32,6 +32,7 @@ mod panels;
 mod picker_view;
 #[cfg(target_os = "macos")]
 mod preview;
+mod queue_view;
 mod replies;
 mod rows;
 mod select;
@@ -85,6 +86,8 @@ pub(crate) struct Desktop {
     /// Where a press on a chat surface landed, by pane; a release that stays
     /// put focuses that pane's composer, one that travelled selects text.
     chat_press: [Option<Point<Pixels>>; 2],
+    /// The files an `@` offers.
+    mentions: ScrollHandle,
     selecting: [select::Selecting; 2],
     /// A frame is asked for that scrolls while text is selected past the edge.
     select_scrolls: bool,
@@ -248,6 +251,7 @@ impl Desktop {
                 }
                 if key == "message" {
                     input.set_row_limits(1, 9, 22.5);
+                    input.recalls();
                 }
                 if key == "salty" {
                     input.set_font_size(14.);
@@ -279,6 +283,10 @@ impl Desktop {
                             ui.s.code(i, &value)
                         } else {
                             ui.s.fields.insert(key, value);
+                            if key == "message" {
+                                ui.s.recalled = None;
+                                ui.s.mention_typed(field.read(cx).before_caret().unwrap_or_default());
+                            }
                             if settings_view::is_number(key) {
                                 ui.s.cache.remove(&format!("error-{key}"));
                                 ui.s.cache.insert(format!("typing-{key}"), json!(true));
@@ -310,6 +318,23 @@ impl Desktop {
                             }
                         }
                     }
+                    InputEvent::Moved => ui.s.mention_typed(field.read(cx).before_caret().unwrap_or_default()),
+                    InputEvent::Pick => return ui.pick_mention(ui.s.mention.pick, w, cx),
+                    InputEvent::Recall { older } => {
+                        if let Some(value) = ui.s.recall(*older) {
+                            ui.s.fields.insert(key, value.clone());
+                            field.update(cx, |input, cx| input.show_recalled(value, cx));
+                        }
+                    }
+                    InputEvent::LongPaste(value) => ui.s.paste_long(value.clone()),
+                    InputEvent::UndoPaste => {
+                        let back = ui.s.unpaste();
+                        field.update(cx, |input, cx| match back {
+                            Some(value) => input.insert(&value, cx),
+                            None => input.history(false, cx),
+                        });
+                        ui.took_text(key, cx);
+                    }
                     InputEvent::Submit if settings_view::is_number(key) => ui.s.commit_setting(key),
                     InputEvent::Escape if settings_view::is_number(key) => {
                         ui.s.revert_setting(key);
@@ -333,6 +358,7 @@ impl Desktop {
                         "config" => ui.s.check_config(),
                         _ => ui.s.advance(),
                     },
+                    InputEvent::Escape if key == "message" && ui.s.mention_open() => ui.s.close_mention(),
                     InputEvent::Escape if key == "edit-message" || key == "edit-salty" => {
                         ui.s.cancel_edit(key == "edit-salty")
                     }
@@ -340,6 +366,10 @@ impl Desktop {
                         ui.s.stop(key == "salty")
                     }
                     InputEvent::Escape => ui.back(),
+                    InputEvent::Navigate(down) if key == "message" => {
+                        ui.s.mention_step(*down);
+                        ui.mentions.scroll_to_item(ui.s.mention.pick);
+                    }
                     InputEvent::Navigate(down) => {
                         if key == "filter" {
                             ui.s.picker_step(*down);
@@ -433,6 +463,7 @@ impl Desktop {
             ask_focus,
             focused_modal: None,
             chat_press: [None, None],
+            mentions: Default::default(),
             selecting,
             select_scrolls: false,
             select_menu: None,
@@ -461,7 +492,11 @@ impl Desktop {
         self.sync_file(w.scale_factor(), cx);
         self.sync_toast(cx);
         self.inputs["commit"].update(cx, |i, cx| i.placeholder(self.s.commit_hint(), cx));
-        self.inputs["message"].update(cx, |i, cx| i.placeholder(self.s.message_hint(), cx));
+        self.inputs["message"].update(cx, |i, cx| {
+            i.placeholder(self.s.message_hint(), cx);
+            i.set_menu(self.s.mention_open());
+            i.set_long_paste(self.s.long_paste());
+        });
         self.sync_settings_clock(w, cx);
         self.sync_setting_numbers();
         for (&k, e) in &self.inputs {
@@ -888,6 +923,8 @@ mod no_window_tests {
 mod asking_tests;
 #[cfg(test)]
 mod caption_tests;
+#[cfg(test)]
+mod composer_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod linux_frame_tests;
 #[cfg(test)]

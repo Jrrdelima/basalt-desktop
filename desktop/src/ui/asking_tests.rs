@@ -104,6 +104,29 @@ fn a_question_leaves_a_half_written_message_alone(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn what_waits_behind_a_question_can_be_changed_but_not_sent_before_it(cx: &mut TestAppContext) {
+    let (view, win) = chat(cx, question(false));
+    win.simulate_resize(size(px(960.), px(640.)));
+    let row = |i| json!({"id":format!("w{i}"),"text":"later","files":[],"model":"m","held":false});
+    let waiting: Vec<V> = (0..8).map(row).collect();
+    win.update(|w, app| {
+        view.update(app, |ui, cx| {
+            ui.s.agent_event(&json!({"type":"queue","chat":"c","queue":waiting,"paused":false,"due":null}));
+            ui.sync(w, cx);
+        })
+    });
+    win.run_until_parked();
+    let at = |win: &mut VisualTestContext, what| win.debug_bounds(what).unwrap();
+    let (card, queue, composer) = (at(win, "asking-card"), at(win, "queue"), at(win, "chat-composer"));
+    assert!(card.top() > px(0.) && card.bottom() <= queue.top() && queue.bottom() <= composer.top());
+    assert_eq!(composer.bottom(), px(618.));
+    assert!(win.debug_bounds("queued-now-0").is_none() && win.debug_bounds("queued-edit-0").is_some());
+    settle();
+    click(win, "answer-1");
+    assert_eq!(bodies(&view, win)[0]["answer"]["picked"], json!([1]));
+}
+
+#[gpui::test]
 fn shift_tab_goes_through_the_modes(cx: &mut TestAppContext) {
     let (view, win) = chat(cx, json!([]));
     for mode in [Mode::Plan, Mode::Auto, Mode::Ask] {

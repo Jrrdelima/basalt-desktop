@@ -79,7 +79,7 @@ impl Desktop {
                             .opacity(0.)
                             .group_hover("turn", |d| d.opacity(1.))
                             .gap(px(2.))
-                            .when(mine && (salty || (!c.streaming && c.queued.is_none())), |d| {
+                            .when(mine && (salty || (!c.streaming && !self.s.waits(salty))), |d| {
                                 let edit = action(
                                     cx,
                                     (if salty { "salty-edit" } else { "edit" }, i),
@@ -98,7 +98,7 @@ impl Desktop {
                                     })),
                                 "Copy",
                             ))
-                            .when(!mine && !c.streaming && c.queued.is_none(), |d| {
+                            .when(!mine && !c.streaming && !self.s.waits(salty), |d| {
                                 let retry = action(
                                     cx,
                                     (if salty { "salty-regen" } else { "regen" }, i),
@@ -208,7 +208,8 @@ impl Desktop {
                     .child(self.transcript(salty, column, cx).gap(if salty { 16. } else { 15. })),
             );
         }
-        let docked = !pending.is_empty() || !salty && (c.folder.is_null() && !empty || s.asks());
+        let waits = !pending.is_empty() || !c.queue.items.is_empty();
+        let docked = waits || !salty && (c.folder.is_null() && !empty || s.asks());
         let composer = self.composer(salty, read.usage, &pending, cx);
         let body = col();
         #[cfg(debug_assertions)]
@@ -393,7 +394,7 @@ mod greeting_tests {
             win.run_until_parked();
             win.update(|_, app| {
                 let s = &view.read(app).s;
-                assert_eq!(s.salty.queued.as_ref().unwrap()["text"], "How is my server doing?");
+                assert_eq!(s.sending[&(true, s.salty.generation)][0]["text"], "How is my server doing?");
             });
         }
     }

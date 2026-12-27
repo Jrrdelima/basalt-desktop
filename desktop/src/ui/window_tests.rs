@@ -1522,10 +1522,10 @@ fn replay_salty(cx: &mut TestAppContext) {
                             }
                             "#drawer [data-ask]" => {
                                 assert_eq!(
-                                    ui.s.salty.queued.as_ref().unwrap()["text"],
+                                    ui.s.sending[&(true, ui.s.salty.generation)][0]["text"],
                                     fixture["exchange"][0]["content"]
                                 );
-                                ui.s.salty.queued = None;
+                                ui.s.sending.clear();
                                 ui.s.salty.id = "salty".into();
                             }
                             "#drawer textarea" => assert!(ui.inputs["salty"].read(cx).focus_handle(cx).is_focused(w)),

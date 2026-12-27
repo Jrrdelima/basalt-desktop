@@ -86,8 +86,8 @@ fn an_answer_waits_for_the_model_and_a_refused_one_can_be_given_again() {
     s.pick_answer(0);
     assert!(sent(&mut s).is_empty() && s.chat.asking.sending());
     s.server = json!({"state":"running"});
-    s.send_queued();
-    s.send_queued();
+    s.resume_due();
+    s.resume_due();
     assert_eq!(s.outbox.len(), 1);
     let id = s.outbox[0]["id"].clone();
     s.receive(json!({"id":id,"reply":{"ok":false,"error":"no folder"}}));

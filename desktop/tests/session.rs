@@ -418,13 +418,39 @@ fn local_machine_to_approval() {
     s.fields.insert("message", "[slow]".into());
     s.send(false);
     wait(&mut s, "stream in progress", |s| s.chat.turns.iter().any(|t| t["content"] == "[slow]"));
+    // What is sent now waits. "Send now" cuts the reply being written, and the other message follows at its end.
+    for message in ["then this", "now this"] {
+        s.fields.insert("message", message.into());
+        s.send(false);
+    }
+    wait(&mut s, "two messages wait in order", |s| {
+        s.chat.queue.items.iter().map(|q| text(&q["text"])).eq(["then this", "now this"]) && s.chat.streaming
+    });
+    let id = text(&s.chat.queue.items[1]["id"]).to_owned();
+    s.send_queued_now(false, &id);
+    wait(&mut s, "both answered, the urgent one first", |s| {
+        let asked = s.chat.turns.iter().filter(|t| t["role"] == "user").map(|t| text(&t["content"]));
+        !s.chat.streaming
+            && !s.waits(false)
+            && asked.collect::<Vec<_>>().ends_with(&["[slow]", "now this", "then this"])
+    });
+    // Stop pauses what waits, and a waiting message can be changed and taken back.
+    s.fields.insert("message", "[slow]".into());
+    s.send(false);
     s.fields.insert("message", "do not send".into());
     s.send(false);
-    assert!(s.chat.queued.is_some());
+    wait(&mut s, "a message waits", |s| s.chat.streaming && s.chat.queue.items.len() == 1);
     s.stop(false);
-    wait(&mut s, "stop reply", |s| !s.chat.streaming);
-    assert_eq!(s.field("message"), "do not send");
-    assert!(s.chat.queued.is_none());
+    wait(&mut s, "stop reply", |s| !s.chat.streaming && s.chat.queue.paused);
+    let id = text(&s.chat.queue.items[0]["id"]).to_owned();
+    s.edit_queued(false, &id);
+    s.fields.insert("edit-message", "still not".into());
+    s.submit_edit(false);
+    wait(&mut s, "changed while it waits", |s| {
+        s.chat.queue.items[0]["text"] == "still not" && s.chat.queue.items[0]["held"] == false
+    });
+    s.delete_queued(false, &id);
+    wait(&mut s, "nothing waits", |s| !s.waits(false) && !s.chat.streaming);
     // New chat and opening another chat leave a running reply alone. Both chats run at the same time in the Agent, each
     // goes on when it is opened again, and both accept a new question afterwards.
     s.cache.insert("first".into(), serde_json::json!(s.chat.id));

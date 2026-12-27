@@ -7,6 +7,11 @@ pub fn join(dir: &str, name: &str) -> String {
     let sep = if dir.starts_with("\\\\") || dir.as_bytes().get(1) == Some(&b':') { '\\' } else { '/' };
     format!("{}{sep}{name}", dir.trim_end_matches(sep))
 }
+/// The most text one attached file may hold.
+const TEXT_MAX: usize = 256 * 1024;
+fn not_text(name: &str) -> String {
+    format!("{name} must be a text file up to {} KB or an image.", TEXT_MAX >> 10)
+}
 fn attachment(v: &V) -> Result<V, String> {
     let mime = text(&v["mime"]);
     let raw = text(&v["base64"]);
@@ -19,8 +24,8 @@ fn attachment(v: &V) -> Result<V, String> {
         }
         Ok(json!({"name":name,"size":size,"image":format!("data:{mime};base64,{raw}")}))
     } else {
-        if size > 256 * 1024 || data.contains(&0) {
-            return Err(format!("{name} must be a text file up to 256 KB or an image."));
+        if size > TEXT_MAX || data.contains(&0) {
+            return Err(not_text(name));
         }
         Ok(json!({"name":name,"size":size,"text":String::from_utf8_lossy(&data)}))
     }
@@ -56,6 +61,18 @@ impl State {
                 Err(e) => s.error = e,
             }
         });
+    }
+    /// Attach a text that is no file; `pasted` marks one that can go back into the message box.
+    pub(crate) fn attach_text(&mut self, name: &str, value: String, pasted: bool) {
+        if value.len() > TEXT_MAX {
+            self.error = not_text(name);
+            return;
+        }
+        let mut file = json!({"name":name,"size":value.len(),"text":value});
+        if pasted {
+            file["pasted"] = json!(true);
+        }
+        self.add_attachment(file);
     }
     fn add_attachment(&mut self, file: V) {
         if file["image"].is_string() && !self.reads_images() {

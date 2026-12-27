@@ -2,8 +2,16 @@
 use super::{shell::*, *};
 use basalt_desktop::{asking::Mode, context_usage::Usage};
 
+/// Send, or Stop while a reply runs; with something to send during a reply, Stop stands before Send.
 fn composer_submit(cx: &Cx, salty: bool, ready: bool, streaming: bool) -> AnyElement {
     let id = if salty { "salty-submit" } else { "send" };
+    if ready && streaming {
+        let stop = submit_button(cx, if salty { "salty-stop" } else { "stop" }, salty, false, true);
+        return row().flex_none().child(stop).child(submit_button(cx, id, salty, true, false)).into_any_element();
+    }
+    submit_button(cx, id, salty, ready, streaming)
+}
+fn submit_button(cx: &Cx, id: &'static str, salty: bool, ready: bool, streaming: bool) -> AnyElement {
     let (symbol, ink, fill) = if streaming {
         ("stop", 0xe9eaec, 0x1e1f23)
     } else if ready {
@@ -22,8 +30,7 @@ fn composer_submit(cx: &Cx, salty: bool, ready: bool, streaming: bool) -> AnyEle
         .child(icon(symbol).size(px(16.)).text_color(rgb(ink)))
         .measure(id, cx);
     if ready || streaming {
-        action(cx, id, face, move |s| if s.conv(salty).streaming { s.stop(salty) } else { s.send(salty) })
-            .into_any_element()
+        action(cx, id, face, move |s| if streaming { s.stop(salty) } else { s.send(salty) }).into_any_element()
     } else {
         face.into_any_element()
     }
@@ -99,7 +106,7 @@ impl Desktop {
         let c = s.conv(salty);
         let key = "message";
         let empty = c.turns.is_empty();
-        let ready = !c.streaming && (!s.field("salty").trim().is_empty() || !c.files.is_empty()) && pending.is_empty();
+        let ready = (!s.field("salty").trim().is_empty() || !c.files.is_empty()) && pending.is_empty();
         col()
             .flex_none()
             .w_full()
@@ -109,10 +116,7 @@ impl Desktop {
             .gap(px(8.))
             .when(!pending.is_empty(), |d| d.child(self.approval(pending, salty, cx)))
             .when(!salty, |d| d.children(self.asking_card(cx)))
-            .when_some(c.queued.as_ref(), |d, q| {
-                let title = control("undo", format!("Queued · {}", text(&q["text"])));
-                d.child(self.stage.beside_him(salty, action(cx, "restore", title, move |s| s.restore_queue(salty))))
-            })
+            .children(self.queue_card(salty, !pending.is_empty(), cx))
             .when(salty, |d| {
                 d.child(
                     col()
@@ -174,6 +178,7 @@ impl Desktop {
                     });
                 d.when(c.folder.is_null() && !empty, |d| d.child(self.recent_folders(cx))).child(
                     col()
+                        .relative()
                         .rounded(px(14.))
                         .bg(rgb(CARD))
                         .pt(px(12.))
@@ -181,6 +186,7 @@ impl Desktop {
                         .pr(px(10.))
                         .pb(px(8.))
                         .measure("chat-composer", cx)
+                        .children(self.mention_list(cx))
                         .when(!c.streaming && usage.is_some_and(|u| u.nearly_full()), |d| {
                             d.child(label(
                                 "Little room left for a reply. Start a new chat or raise the model’s context.",

@@ -78,7 +78,7 @@ impl State {
     pub fn plan_ready(&self) -> bool {
         let c = &self.chat;
         !c.streaming
-            && c.queued.is_none()
+            && !self.waits(false)
             && c.edit.is_none()
             && c.turns.last().is_some_and(|t| t["plan"] == true)
             && c.asking.put_off != Some(c.turns.len() - 1)
@@ -205,10 +205,8 @@ impl State {
         };
         c.asking.sent = true;
         let (chat, id, mode) = (c.id.clone(), c.asking.id.clone(), c.mode);
-        let mut body = json!({"answer":{"id":id,"picked":picked},"agent":"work","mode":mode.id(),
-            "tz_min":-chrono::Local::now().offset().local_minus_utc()/60});
-        let vision = self.model_images(&model).unwrap_or_default();
-        self.complete(false, model, vision, &mut body);
+        let mut body = json!({"answer":{"id":id,"picked":picked}});
+        self.ask_of(false, model, &mut body);
         self.request("agent:request", json!(["POST", format!("/a/v1/chats/{chat}/send"), body, true]), move |s, r| {
             let Err(e) = r else {
                 if s.chat.id == chat {

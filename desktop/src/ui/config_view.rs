@@ -125,7 +125,7 @@ mod tests {
                 assert_eq!(s.modal.as_deref(), Some(mode));
                 assert_eq!(s.field("config"), "{}");
                 assert!(s.error.is_empty(), "{mode}: {}", s.error);
-                assert!(s.salty.queued.is_none());
+                assert!(!s.waits(true));
             });
         }
     }

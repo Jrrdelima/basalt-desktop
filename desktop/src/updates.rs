@@ -112,9 +112,11 @@ impl State {
         if !self.update_ready() || self.uninstall.locked() {
             return;
         }
-        if [&self.chat, &self.salty].iter().any(|c| {
-            c.streaming || c.answering || c.queued.is_some() || !c.approval.id.is_empty() || c.reading_files != 0
-        }) || self.replies_running()
+        if [&self.chat, &self.salty]
+            .iter()
+            .any(|c| c.streaming || c.answering || !c.approval.id.is_empty() || c.reading_files != 0)
+            || !self.sending.is_empty()
+            || self.replies_running()
             || self.setup.busy
             || self.editor.saving
             || self.switching()
@@ -129,7 +131,8 @@ impl State {
             || ["message", "salty", "edit-message", "edit-salty"].iter().any(|key| !self.field(key).is_empty())
             || !self.chat.files.is_empty()
             || !self.salty.files.is_empty()
-            || !self.deferred.is_empty()
+            || self.waits(true)
+            || !self.returned.is_empty()
         {
             self.error = "Save or clear your drafts before restarting Basalt.".into();
             return;

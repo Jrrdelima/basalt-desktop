@@ -1,17 +1,24 @@
 use super::*;
 #[test]
-fn stopped_reply_restores_queue_ahead_of_the_new_draft() {
+fn a_refused_message_goes_back_ahead_of_the_new_draft() {
     let mut s = State::default();
+    ready(&mut s);
     s.chat.id = "c".into();
-    s.chat.streaming = true;
-    s.chat.queued = Some(json!({"text":"queued","files":[{"name":"old"}]}));
+    s.chat.folder = json!({"id":"f"});
+    s.chat.files.push(json!({"name":"old"}));
+    s.fields.insert("message", "first".into());
+    s.send(false);
+    s.fields.insert("message", "second".into());
+    s.send(false);
+    assert_eq!(requests(&s), ["POST /a/v1/chats/c/send"], "one after another, in order");
+    assert!(s.chat.streaming && s.waits(false));
     s.chat.files.push(json!({"name":"new"}));
     s.fields.insert("message", "draft".into());
-    s.agent_event(&json!({"type":"status","chat":"c","streaming":false,"stopped":true}));
-    assert_eq!(s.field("message"), "queued\ndraft");
-    assert_eq!(s.chat.files.len(), 2);
-    assert_eq!(s.chat.files[0]["name"], "old");
-    assert!(s.chat.queued.is_none());
+    let id = s.outbox.pop().unwrap()["id"].clone();
+    s.receive(json!({"id":id,"reply":{"ok":false,"error":"no"}}));
+    assert_eq!(s.field("message"), "first\nsecond\ndraft");
+    assert_eq!(s.chat.files, [json!({"name":"old"}), json!({"name":"new"})]);
+    assert!(!s.chat.streaming && !s.waits(false));
 }
 #[test]
 fn follow_only_new_successful_writes_and_respect_other_panels() {
@@ -171,22 +178,85 @@ fn switching_chats_keeps_the_screen_until_the_other_one_is_read() {
     answer(&mut s, "/a/v1/chats/b", snapshot("b", 0, false, "x"));
     assert_eq!(s.chat.id, "a");
 }
+/// What the Agent says of a chat's queue.
+fn queue(chat: &str, seq: u64, waiting: &[&str], due: V) -> V {
+    let items: Vec<_> =
+        waiting.iter().map(|t| json!({"id":format!("q_{t}"),"text":t,"files":[],"model":"ready"})).collect();
+    json!({"type":"queue","chat":chat,"seq":seq,"streaming":due.is_null(),"queue":items,"paused":false,"due":due})
+}
 #[test]
-fn a_queued_message_is_sent_when_its_chat_ends_in_the_background() {
+fn a_chat_that_is_due_gets_its_reply_also_in_the_background() {
     let mut s = State::default();
     ready(&mut s);
+    s.chat.id = "b".into();
+    s.agent_event(&queue("a", 3, &["next"], json!("gone")));
+    let sent = s.outbox.pop().unwrap();
+    assert_eq!(sent["args"][1], "/a/v1/chats/a/send");
+    let body = &sent["args"][2];
+    assert_eq!((&body["resume"], &body["model"], &sent["args"][3]), (&json!(true), &json!("ready"), &json!(true)));
+    // the open one shows its reply at once, and asks only once
+    s.agent_event(&queue("b", 1, &["next"], json!("ready")));
+    s.resume_due();
+    assert_eq!(requests(&s), ["POST /a/v1/chats/b/send"]);
+    assert!(s.chat.streaming);
+    // nothing was left to answer
+    let id = s.outbox.pop().unwrap()["id"].clone();
+    s.receive(json!({"id":id,"reply":{"ok":true,"value":{"id":"b","seq":1,"streaming":false}}}));
+    assert!(!s.chat.streaming);
+}
+#[test]
+fn a_waiting_message_is_changed_in_its_row_while_it_is_held() {
+    let mut s = State::default();
     s.chat.id = "a".into();
     s.chat.streaming = true;
-    s.chat.queued = Some(json!({"text":"next","files":[],"agent":"work"}));
-    s.open_chat("b".into());
-    answer(&mut s, "/a/v1/chats/b", snapshot("b", 0, false, "x"));
-    assert!(requests(&s).is_empty(), "{:?}", requests(&s));
-    s.agent_event(&status("a", 3, false));
-    let sent = requests(&s);
-    assert!(sent.contains(&"POST /a/v1/chats/a/send".to_string()), "{sent:?}");
-    let send = s.outbox.iter().find(|r| r["args"][1] == "/a/v1/chats/a/send").unwrap();
-    assert_eq!(send["args"][2]["text"], "next");
-    assert_eq!(s.chat.id, "b");
+    s.agent_event(&queue("a", 1, &["one", "two"], V::Null));
+    s.fields.insert("message", "draft".into());
+    s.edit_queued(false, "q_two");
+    assert_eq!((s.field("edit-message"), s.focus), ("two", Some("edit-message")));
+    let change = |s: &mut State| {
+        let r = s.outbox.remove(0);
+        (r["args"][0].clone(), text(&r["args"][1]).to_owned(), r["args"][2].clone())
+    };
+    let route = |id: &str| format!("/a/v1/chats/a/queue/{id}");
+    assert_eq!(change(&mut s), (json!("PATCH"), route("q_two"), json!({"held":true})));
+    s.fields.insert("edit-message", " ".into());
+    s.submit_edit(false);
+    assert!(s.outbox.is_empty(), "never an empty message");
+    s.fields.insert("edit-message", "zwei ".into());
+    s.submit_edit(false);
+    assert_eq!(change(&mut s), (json!("PATCH"), route("q_two"), json!({"text":"zwei","held":false})));
+    assert_eq!((s.field("message"), s.chat.queue.editing.is_none()), ("draft", true));
+    // cancelled, or the chat is left: it goes on waiting as it was
+    s.edit_queued(false, "q_one");
+    s.cancel_edit(false);
+    s.edit_queued(false, "q_one");
+    s.leave();
+    let held: Vec<_> = (0..4).map(|_| change(&mut s).2["held"].clone()).collect();
+    assert_eq!(held, [json!(true), json!(false), json!(true), json!(false)]);
+    // it went out after all: the row is gone, and with it the field
+    s.edit_queued(false, "q_one");
+    s.agent_event(&queue("a", 2, &["two"], V::Null));
+    assert!(s.chat.queue.editing.is_none() && s.field("edit-message").is_empty());
+    s.outbox.clear();
+    s.send_queued_now(false, "q_two");
+    s.move_queued(false, "q_two", 0);
+    s.delete_queued(false, "q_two");
+    assert_eq!(change(&mut s).2, json!({"now":true}));
+    assert_eq!(change(&mut s).2, json!({"at":0}));
+    assert_eq!(change(&mut s).0, "DELETE");
+}
+#[test]
+fn a_picture_waits_when_the_model_that_came_cannot_read_it() {
+    let mut s = State::default();
+    ready(&mut s);
+    s.frame["models"][0]["architecture"] = json!({"input_modalities":["text"]});
+    s.chat.id = "a".into();
+    let mut event = queue("a", 1, &["look", "and this"], json!(""));
+    event["queue"][0]["files"] = json!([{"name":"a.png","image":true}]);
+    s.agent_event(&event);
+    assert_eq!(s.outbox.len(), 1);
+    assert_eq!(s.outbox[0]["args"][2], json!({"held":true}));
+    assert!(s.error.contains("images") && !s.chat.streaming);
 }
 #[test]
 fn a_message_whose_chat_is_still_being_created_goes_out_after_leaving() {
@@ -196,6 +266,8 @@ fn a_message_whose_chat_is_still_being_created_goes_out_after_leaving() {
     s.fields.insert("message", "hello".into());
     s.send(false);
     assert_eq!(requests(&s), ["POST /a/v1/chats"]);
+    s.fields.insert("message", "and more".into());
+    s.send(false);
     s.open_chat(String::new());
     answer(&mut s, "/a/v1/chats", json!({"id":"n"}));
     assert!(requests(&s).contains(&"POST /a/v1/chats/n/send".to_string()), "{:?}", requests(&s));
@@ -229,20 +301,22 @@ fn an_approval_in_a_chat_that_is_not_open_waits_there() {
     assert_eq!(requests(&s), ["POST /a/v1/chats/a/decide"]);
 }
 #[test]
-fn a_message_of_a_chat_that_was_stopped_in_the_background_comes_back_as_a_draft() {
+fn a_message_refused_after_its_chat_was_left_is_a_draft_when_it_is_opened_again() {
     let mut s = State::default();
     ready(&mut s);
     s.chat.id = "a".into();
-    s.chat.streaming = true;
-    s.chat.queued = Some(json!({"text":"next","files":[]}));
+    s.chat.folder = json!({"id":"f"});
+    s.fields.insert("message", "next".into());
+    s.send(false);
     s.open_chat("b".into());
     answer(&mut s, "/a/v1/chats/b", snapshot("b", 0, false, "x"));
-    s.agent_event(&json!({"type":"status","chat":"a","seq":3,"streaming":false,"stopped":true}));
-    assert!(requests(&s).is_empty(), "{:?}", requests(&s));
+    let id = s.outbox.iter().find(|r| r["args"][1] == "/a/v1/chats/a/send").unwrap()["id"].clone();
+    s.receive(json!({"id":id,"reply":{"ok":false,"error":"no"}}));
+    assert!(s.field("message").is_empty());
     s.open_chat("a".into());
     answer(&mut s, "/a/v1/chats/a", snapshot("a", 3, false, "ab"));
     assert_eq!(s.field("message"), "next");
-    assert!(s.chat.queued.is_none() && !s.chat.streaming);
+    assert!(!s.chat.streaming && !s.waits(false));
 }
 #[test]
 fn the_list_never_takes_a_chat_back_to_an_older_state_and_deleting_forgets_it() {
@@ -274,21 +348,24 @@ fn a_new_connection_ends_a_conversation_with_salty_the_agent_no_longer_runs() {
     assert!(!s.salty.streaming);
 }
 #[test]
-fn queued_chat_waits_for_a_loaded_model() {
+fn a_message_without_a_model_waits_in_the_agent_until_one_is_loaded() {
     let mut s = State::default();
     s.chat.folder = json!({"id":"folder"});
     s.server = json!({"state":"starting"});
     s.fields.insert("message", "hi".into());
     s.send(false);
-    assert!(s.outbox.is_empty());
-    s.server = json!({"state":"running"});
-    s.frame = json!({"models":[{"id":"ready","status":{"value":"loaded"}}]});
-    s.send_queued();
-    s.send_queued();
-    assert_eq!(s.outbox.len(), 1);
-    s.receive(json!({"id":1,"reply":{"ok":true,"value":{"id":"abc"}}}));
-    assert_eq!(s.outbox[1]["args"][1], "/a/v1/chats/abc/send");
-    assert_eq!(s.outbox[1]["args"][3], true);
+    answer(&mut s, "/a/v1/chats", json!({"id":"abc","seq":0}));
+    let sent = s.outbox.pop().unwrap();
+    assert_eq!((&sent["args"][1], &sent["args"][2]["model"]), (&json!("/a/v1/chats/abc/send"), &json!("")));
+    assert!(!s.chat.streaming, "nothing runs yet");
+    s.receive(json!({"id":sent["id"],"reply":{"ok":true,"value":{"id":"abc","seq":1,"streaming":false}}}));
+    s.agent_event(&queue("abc", 1, &["hi"], json!("")));
+    assert!(requests(&s).is_empty());
+    ready(&mut s);
+    s.resume_due();
+    s.resume_due();
+    assert_eq!(requests(&s), ["POST /a/v1/chats/abc/send"]);
+    assert_eq!(s.outbox.last().unwrap()["args"][2]["resume"], true);
 }
 #[test]
 fn a_chat_opened_from_another_page_brings_the_chat_page_once_it_is_read() {

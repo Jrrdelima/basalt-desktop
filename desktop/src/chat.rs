@@ -1,4 +1,8 @@
-use crate::{groups::Live, queue::Deferred, state::*};
+use crate::{
+    groups::Live,
+    queue::{Queue, box_key},
+    state::*,
+};
 use serde_json::{Value as V, json};
 
 #[derive(Default)]
@@ -8,8 +12,12 @@ pub struct Conversation {
     pub title: String,
     pub folder: V,
     pub turns: Vec<V>,
+    /// A reply runs, or was just asked for.
     pub streaming: bool,
-    pub queued: Option<V>,
+    /// A reply runs, as the Agent last said.
+    pub(crate) replying: bool,
+    /// What waits in the chat, as the Agent has it.
+    pub queue: Queue,
     pub files: Vec<V>,
     pub reading_files: usize,
     pub edit: Option<usize>,
@@ -142,10 +150,12 @@ impl State {
         self.chat = Conversation { generation, mode, ..Default::default() };
         self.fields.remove("message");
         self.fields.remove("edit-message");
+        self.recalled = None;
+        self.mention = Default::default();
         self.cache.retain(|key, _| !key.starts_with("work/false/") && !key.starts_with("thought/false/"));
         self.reset_project();
     }
-    /// Show a chat. The one that was open keeps running (and keeps its queued message) in the Agent: only Stop, deleting
+    /// Show a chat. The one that was open keeps running (and keeps its queue) in the Agent: only Stop, deleting
     /// it, or quitting ends a reply.
     pub fn open_chat(&mut self, id: String) {
         let read = !id.is_empty() && self.chat.id != id;
@@ -165,16 +175,9 @@ impl State {
             self.new_chat();
         }
     }
-    /// The open chat is left: a message that waits for its reply to end goes on waiting there.
+    /// The open chat is left. What waits in it goes on waiting in the Agent.
     pub(crate) fn leave(&mut self) {
-        let c = &mut self.chat;
-        if c.id.is_empty() {
-            return;
-        }
-        if let Some(body) = c.queued.take() {
-            let parked = Deferred { body, picked: c.picked.clone(), waiting: c.streaming };
-            self.deferred.insert(std::mem::take(&mut c.id), parked);
-        }
+        self.release_queued(false);
     }
     /// Read chat `id` from the Agent, and make it the open one (`fresh`) or refresh it in place. The Agent numbers a
     /// chat's events and its answer says the number its state includes: the events that arrive meanwhile wait, and
@@ -211,7 +214,8 @@ impl State {
             s.chat.title = text(&v["title"]).into();
             s.chat.folder = v["folder"].clone();
             s.chat.turns = list(&v["turns"]).to_vec();
-            s.chat.streaming = v["streaming"] == true;
+            s.chat.replying = v["streaming"] == true;
+            s.chat.streaming = s.chat.replying;
             s.chat.seq = v["seq"].as_u64().unwrap_or_default();
             match crate::asking::Mode::of(&v["mode"]) {
                 Some(mode) if fresh => s.chat.mode = mode,
@@ -219,12 +223,9 @@ impl State {
             }
             s.sync_approval(false);
             s.sync_question();
-            if let Some(p) = s.deferred.remove(&id) {
-                s.chat.queued = Some(p.body);
-                if !s.chat.streaming || !p.waiting {
-                    s.restore_queue(false);
-                }
-            }
+            s.due.remove(&id);
+            s.returned.remove(&id).into_iter().flatten().rev().for_each(|body| s.give_back(false, body));
+            s.queue_changed(false, &v);
             if fresh {
                 s.unfold_for(&s.chat.folder.clone());
                 s.refresh_panel();
@@ -238,22 +239,32 @@ impl State {
     /// The Agent's events have a new connection or missed some: what the screen shows is read again.
     fn resync(&mut self) {
         self.live.clear();
-        for p in self.deferred.values_mut() {
-            p.waiting = false;
-        }
+        self.due.clear();
         self.load_chats();
         if let Some(o) = self.opening.take() {
             self.read_chat(o.id, o.fresh);
         } else if !self.chat.id.is_empty() {
             self.read_chat(self.chat.id.clone(), false);
         }
-        if self.salty.streaming && !self.salty.id.is_empty() {
+        if (self.salty.streaming || self.waits(true)) && !self.salty.id.is_empty() {
             let id = self.salty.id.clone();
             self.request("agent:request", json!(["GET", format!("/a/v1/chats/{}", encode(&id))]), move |s, r| {
-                let gone = r.map_or(true, |v| v["streaming"] != true);
-                if s.salty.id == id && gone {
-                    s.salty.streaming = false;
-                    s.restore_queue(true);
+                if s.salty.id != id {
+                    return;
+                }
+                match r {
+                    Ok(v) => {
+                        s.salty.replying = v["streaming"] == true;
+                        s.salty.streaming = s.salty.replying;
+                        s.queue_changed(true, &v);
+                    }
+                    Err(_) => {
+                        (s.salty.replying, s.salty.streaming) = (false, false);
+                        // the queue went with the conversation: its words come back
+                        for q in std::mem::take(&mut s.salty.queue).items.into_iter().rev() {
+                            s.give_back(true, json!({"text":q["text"]}));
+                        }
+                    }
                 }
             });
         }
@@ -282,6 +293,9 @@ impl State {
             if self.live.get(id).is_none_or(|l| seq > l.seq) {
                 let live = Live { seq, running: c["streaming"] == true, waiting: c["waiting"] == true };
                 self.live.insert(id.into(), live);
+                if id != self.chat.id {
+                    self.note_due(id, &c["due"]);
+                }
             }
         }
     }
@@ -293,7 +307,7 @@ impl State {
     }
     pub fn begin_edit(&mut self, salty: bool, i: usize) {
         let c = self.conv(salty);
-        if c.streaming || c.queued.is_some() {
+        if c.streaming || self.waits(salty) {
             return;
         }
         let Some(t) = c.turns.get(i).filter(|t| t["role"] == "user") else { return };
@@ -302,28 +316,31 @@ impl State {
         self.focus = Some(edit_key(salty));
     }
     pub fn cancel_edit(&mut self, salty: bool) {
+        self.release_queued(salty);
         self.conv_mut(salty).edit = None;
         self.fields.remove(edit_key(salty));
-        self.focus = Some(if salty { "salty" } else { "message" });
+        self.focus = Some(box_key(salty));
     }
     pub fn can_edit_send(&self, salty: bool) -> bool {
         let c = self.conv(salty);
         let Some(t) = c.edit.and_then(|i| c.turns.get(i)) else { return false };
         let prompt = self.field(edit_key(salty)).trim();
         !c.streaming
-            && c.queued.is_none()
+            && !self.waits(salty)
             && t["role"] == "user"
             && prompt != text(&t["content"]).trim()
             && (!prompt.is_empty() || !list(&t["files"]).is_empty())
     }
     pub fn submit_edit(&mut self, salty: bool) {
-        if self.can_edit_send(salty) {
+        if self.conv(salty).queue.editing.is_some() {
+            self.save_queued(salty);
+        } else if self.can_edit_send(salty) {
             self.enqueue(salty, self.field(edit_key(salty)).trim().into(), self.conv(salty).edit);
         }
     }
     pub fn regenerate(&mut self, salty: bool, i: usize) {
         let c = self.conv(salty);
-        if c.streaming || c.turns.get(i).is_none_or(|t| t["role"] != "assistant") {
+        if c.streaming || self.waits(salty) || c.turns.get(i).is_none_or(|t| t["role"] != "assistant") {
             return;
         }
         if let Some(u) = c.turns[..i].iter().rposition(|t| t["role"] == "user") {
@@ -398,6 +415,7 @@ impl State {
             return;
         }
         if id == self.salty.id {
+            self.salty.seq = v["seq"].as_u64().unwrap_or(self.salty.seq);
             self.conversation_event(true, v);
             return;
         }
@@ -424,21 +442,13 @@ impl State {
             self.unopened_event(id, v);
         }
     }
-    /// An event of a chat that is not open: the sidebar follows it, and a message that waited for the end of its reply
-    /// goes out. The chat itself is read when it is opened.
+    /// An event of a chat that is not open: the sidebar follows it, and what waits in it gets its reply. The chat itself
+    /// is read when it is opened.
     fn unopened_event(&mut self, id: &str, v: &V) {
         match text(&v["type"]) {
-            "status" if v["streaming"] != true => {
-                self.load_chats();
-                if let Some(held) = self.deferred.remove(id) {
-                    if v["stopped"] == true || v["waiting"] == true {
-                        self.deferred.insert(id.into(), Deferred { waiting: false, ..held });
-                    } else {
-                        self.send_unopened(id.into(), held.picked, held.body);
-                    }
-                }
-            }
+            "status" if v["streaming"] != true => self.load_chats(),
             "title" => self.load_chats(),
+            "queue" => self.note_due(id, &v["due"]),
             _ => {}
         }
     }
@@ -474,20 +484,18 @@ impl State {
             }
             "status" => {
                 let was = c.streaming;
-                c.streaming = v["streaming"] == true;
+                c.replying = v["streaming"] == true;
+                c.streaming = c.replying;
                 if was && !c.streaming {
                     c.answering = false;
-                    if v["stopped"] == true {
-                        self.restore_queue(salty);
-                    }
                     self.load_chats();
                     self.project.named.borrow_mut().look_again();
                     if self.panel != Panel::Salty {
                         self.refresh_panel();
                     }
-                    self.send_queued()
                 }
             }
+            "queue" => self.queue_changed(salty, v),
             "title" => {
                 c.title = text(&v["title"]).into();
                 self.load_chats()
