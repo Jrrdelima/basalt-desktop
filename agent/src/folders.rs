@@ -11,10 +11,13 @@ use serde_json::{json, Value};
 
 use crate::app::App;
 use crate::model::Endpoint;
-use crate::work::{fs, git};
+use crate::work::{self, fs, git};
 
 type S = State<Arc<App>>;
 type R = Result<Json<Value>, Bad>;
+
+/// How many files a search by name answers.
+const FILES_SHOWN: usize = 50;
 
 pub struct Bad(String);
 
@@ -37,6 +40,8 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/a/v1/folders/{id}/allow", delete(unallow))
         .route("/a/v1/folders/{id}/tree", get(tree))
         .route("/a/v1/folders/{id}/file", get(file))
+        .route("/a/v1/folders/{id}/named", post(named))
+        .route("/a/v1/folders/{id}/files", get(files))
         .route("/a/v1/folders/{id}/git", get(git_status))
         .route("/a/v1/folders/{id}/git/diff", get(git_diff))
         .route("/a/v1/folders/{id}/git/message", post(git_message))
@@ -98,6 +103,17 @@ async fn tree(State(app): S, UrlPath(id): UrlPath<String>, Query(q): Query<TreeQ
 }
 
 #[derive(Deserialize)]
+struct NamedBody {
+    paths: Vec<String>,
+}
+
+/// The files of the folder among paths a reply writes.
+async fn named(State(app): S, UrlPath(id): UrlPath<String>, Json(b): Json<NamedBody>) -> R {
+    let f = app.work.folder(&id)?;
+    Ok(Json(json!({"files": work::named::named(&f.path, &b.paths)})))
+}
+
+#[derive(Deserialize)]
 struct FileQ {
     path: String,
     /// The file as bytes (base64) for the image viewer, instead of text.
@@ -120,6 +136,19 @@ async fn file(State(app): S, UrlPath(id): UrlPath<String>, Query(q): Query<FileQ
     }
     let text = fs::content(&f.path, &q.path)?;
     Ok(Json(json!({"path": q.path, "text": text, "size": text.len()})))
+}
+
+#[derive(Deserialize)]
+struct FilesQ {
+    #[serde(default)]
+    q: String,
+}
+
+/// The files whose names match what was typed after an `@`, the best first.
+async fn files(State(app): S, UrlPath(id): UrlPath<String>, Query(q): Query<FilesQ>) -> R {
+    let f = app.work.folder(&id)?;
+    let found = tokio::task::spawn_blocking(move || app.work.files.find(&f.path, &q.q, FILES_SHOWN)).await;
+    Ok(Json(json!({"files": found.map_err(|e| e.to_string())?})))
 }
 
 /// The folder's path, for a git route.

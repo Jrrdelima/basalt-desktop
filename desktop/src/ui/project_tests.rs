@@ -298,7 +298,7 @@ fn replay_composer(cx: &mut TestAppContext) {
                     "#view [data-mode]" => assert_eq!(ui.s.modal.as_deref(), Some("mode")),
                     "#view [data-m=auto]" | "#view [data-m=ask]" => {
                         assert!(ui.s.modal.is_none());
-                        assert_eq!(ui.s.field("mode"), if sel.ends_with("auto]") { "auto" } else { "ask" });
+                        assert_eq!(ui.s.chat.mode.id(), if sel.ends_with("auto]") { "auto" } else { "ask" });
                     }
                     "#view [data-think]" => {
                         thinking = !thinking;

@@ -11,13 +11,13 @@ use crate::loop_tests::{call_reply, fake_model, text_reply};
 use crate::model::Endpoint;
 use crate::paths::Paths;
 
-struct Rig {
-    app: Arc<App>,
+pub(crate) struct Rig {
+    pub(crate) app: Arc<App>,
     base: String,
     client: reqwest::Client,
     data: tempfile::TempDir,
     /// Two folders to work in, each with a file.
-    dirs: [tempfile::TempDir; 2],
+    pub(crate) dirs: [tempfile::TempDir; 2],
 }
 
 fn open_app(data: &Path) -> Arc<App> {
@@ -43,21 +43,21 @@ impl Rig {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         Rig { base: serve(&app).await, app, client, data, dirs }
     }
-    async fn new() -> Rig {
+    pub(crate) async fn new() -> Rig {
         Self::on(tempfile::tempdir().unwrap()).await
     }
     /// The Agent quits and starts again on the same data.
-    async fn restart(&mut self) {
+    pub(crate) async fn restart(&mut self) {
         self.app.shutdown().await;
         self.app = open_app(self.data.path());
         self.base = serve(&self.app).await;
     }
-    async fn call(&self, method: Method, path: &str, body: Value) -> (u16, Value) {
+    pub(crate) async fn call(&self, method: Method, path: &str, body: Value) -> (u16, Value) {
         let r = self.client.request(method, format!("{}{path}", self.base)).bearer_auth("tok").json(&body);
         let r = r.send().await.unwrap();
         (r.status().as_u16(), r.json().await.unwrap())
     }
-    async fn ok(&self, method: Method, path: &str, body: Value) -> Value {
+    pub(crate) async fn ok(&self, method: Method, path: &str, body: Value) -> Value {
         let (code, v) = self.call(method, path, body).await;
         assert_eq!(code, 200, "{path}: {v}");
         v
@@ -69,7 +69,7 @@ impl Rig {
         self.ok(Method::GET, "/folders", json!({})).await["folders"].as_array().unwrap().clone()
     }
     /// A chat in folder `dir` whose question is answered by `ep`.
-    async fn ask(&self, dir: usize, ep: &Endpoint, mode: &str) -> String {
+    pub(crate) async fn ask(&self, dir: usize, ep: &Endpoint, mode: &str) -> String {
         let folder = json!({"folder": {"path": self.dirs[dir].path()}});
         let id = self.ok(Method::POST, "/chats", folder).await["id"].as_str().unwrap().to_string();
         let ep = json!({"host": ep.host, "port": ep.port, "token": ep.token});
@@ -77,10 +77,10 @@ impl Rig {
         self.ok(Method::POST, &format!("/chats/{id}/send"), q).await;
         id
     }
-    async fn listed(&self, id: &str) -> Value {
+    pub(crate) async fn listed(&self, id: &str) -> Value {
         self.chats().await.into_iter().find(|c| c["id"] == id).unwrap_or(Value::Null)
     }
-    async fn until(&self, id: &str, what: &str, test: impl Fn(&Value) -> bool) -> Value {
+    pub(crate) async fn until(&self, id: &str, what: &str, test: impl Fn(&Value) -> bool) -> Value {
         for _ in 0..400 {
             let c = self.listed(id).await;
             if test(&c) {
@@ -94,7 +94,7 @@ impl Rig {
         self.data.path().join("chats").join(format!("{id}.json"))
     }
     /// Every reply has ended and saved what it is going to save.
-    async fn settled(&self) {
+    pub(crate) async fn settled(&self) {
         let ended = async {
             while self.app.replies.lock().unwrap().as_mut().is_some_and(|r| {
                 while r.try_join_next().is_some() {}
@@ -111,7 +111,34 @@ fn names(v: &[Value]) -> Vec<&str> {
     v.iter().map(|f| f["name"].as_str().unwrap()).collect()
 }
 
-const EDIT: &str = r#"{"path":"a.txt","old":"old","new":"new"}"#;
+pub(crate) const EDIT: &str = r#"{"path":"a.txt","old":"old","new":"new"}"#;
+
+/// "resume" answers what a chat ends with, here a notice, and adds no question; after a finished reply it does nothing.
+#[tokio::test]
+async fn a_reply_can_go_on_from_a_notice_without_a_new_question() {
+    let r = Rig::new().await;
+    let (ep, script) = fake_model(vec![&text_reply("one"), &text_reply("The build is through.")]).await;
+    let id = r.ask(0, &ep, "ask").await;
+    r.settled().await;
+    let ep = json!({"host": ep.host, "port": ep.port, "token": ep.token});
+    let resume = json!({"agent": "work", "resume": true, "model": "m", "max_context": 8192, "endpoint": ep});
+    let route = format!("/chats/{id}/send");
+    // what waited may have been taken back while the app asked: nothing starts, and that is no error
+    assert_eq!(r.ok(Method::POST, &route, resume.clone()).await["streaming"], false);
+    r.app.session(&id).unwrap().turns.push(json!({"role": "notice", "content": "The build ended: exit 0"}));
+    r.ok(Method::POST, &route, resume).await;
+    r.settled().await;
+    let c = r.ok(Method::GET, &format!("/chats/{id}"), json!({})).await;
+    let turns = c["turns"].as_array().unwrap();
+    assert_eq!(
+        turns.iter().map(|t| t["role"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["user", "assistant", "notice", "assistant"]
+    );
+    assert_eq!(turns[3]["content"], "The build is through.");
+    let sent = script.lock().unwrap().1.iter().rfind(|b| b["stream"] == true).cloned().unwrap();
+    let last = sent["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!((&last["role"], &last["content"]), (&json!("user"), &json!("The build ended: exit 0")));
+}
 
 #[tokio::test]
 async fn a_removed_project_takes_its_running_chats_and_nothing_brings_it_back() {
@@ -340,7 +367,7 @@ fn only_an_open_request_of_the_latest_question_waits() {
     let held = json!({"role": "tool", "pending": {"id": "a"}});
     let done = json!({"role": "tool", "pending": {"id": "a"}, "decided": "denied"});
     let user = json!({"role": "user"});
-    let wait = |t: &[&Value]| crate::turns::waiting(&t.iter().map(|v| (*v).clone()).collect::<Vec<_>>());
+    let wait = |t: &[&Value]| crate::turns::waiting(&t.iter().map(|v| (*v).clone()).collect::<Vec<_>>(), true);
     assert!(wait(&[&user, &held]));
     assert!(wait(&[&user, &held, &done]), "one of a batch");
     assert!(!wait(&[&user, &done]));

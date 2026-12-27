@@ -4,7 +4,6 @@ use chrono::{Local, TimeZone};
 
 mod editor;
 mod numbers;
-pub(super) use editor::highlight;
 pub(super) use numbers::is_number;
 
 const INK: u32 = 0xe9eaec;

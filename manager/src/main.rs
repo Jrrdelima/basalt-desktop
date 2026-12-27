@@ -71,10 +71,10 @@ enum Cmd {
     Code,
     /// Print what this machine has, as JSON.
     Machine,
-    /// Stop the engine PID once stdin closes: the Manager starts this beside its engine where the system has no
-    /// death signal.
+    /// Stop the engine PID, started at START, once stdin closes: the Manager starts this beside its engine where the
+    /// system has no death signal.
     #[command(hide = true)]
-    EngineWatch { pid: u32 },
+    EngineWatch { pid: u32, start: u64 },
 }
 
 fn main() {
@@ -96,11 +96,13 @@ fn main() {
                 println!("{}", serde_json::to_string_pretty(&hw::probe()).unwrap_or_default());
                 Ok(())
             }
-            Cmd::EngineWatch { pid } => {
+            Cmd::EngineWatch { pid, start } => {
                 #[cfg(unix)]
-                tokio::task::spawn_blocking(move || engine::lifeline::watch(pid)).await.map_err(|e| e.to_string())?;
+                tokio::task::spawn_blocking(move || engine::lifeline::watch(pid, start))
+                    .await
+                    .map_err(|e| e.to_string())?;
                 #[cfg(not(unix))]
-                let _ = pid;
+                let _ = (pid, start);
                 Ok(())
             }
         }

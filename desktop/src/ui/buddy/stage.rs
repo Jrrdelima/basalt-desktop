@@ -45,10 +45,6 @@ impl Stage {
         let stage = self.clone();
         canvas(move |bounds, _, _| stage.slot.set(Some(bounds)), |_, _, _, _| {}).size(px(SLOT)).flex_none()
     }
-    /// A bare line of text above a field: it ends where he starts.
-    pub fn beside_him(&self, salty: bool, line: Stateful<Div>) -> Stateful<Div> {
-        line.when(self.room.get(), |d| d.max_w(relative(if salty { 0.7 } else { 0.42 })))
-    }
     /// Wraps the text field in a chat `width` wide. He stands on the `card` docked on it, if there is one.
     pub fn field(self: &Rc<Self>, salty: bool, width: f32, card: bool, field: Div) -> impl IntoElement + use<> {
         let stage = self.clone();

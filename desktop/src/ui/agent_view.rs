@@ -1,5 +1,8 @@
 use super::{fields_view::*, shell::*, *};
-use basalt_desktop::agent_settings::{OUTPUTS, TIMEOUTS};
+use basalt_desktop::{
+    agent_settings::{ASIDE, LONGEST, OUTPUTS, TIMEOUTS},
+    message_box::LONG_PASTE,
+};
 
 fn item(title: impl Into<SharedString>, hint: impl Into<SharedString>) -> Div {
     row()
@@ -30,6 +33,16 @@ fn options(s: &State, cx: &Cx, key: &'static str, id: &'static str, values: &[(u
     Select { key, id, items, display, hint: String::new() }.field(s, cx, true, |s, k, v| {
         if let Ok(n) = v.parse::<u64>() {
             s.patch_agent(k, json!(n))
+        }
+    })
+}
+fn long_paste(s: &State, cx: &Cx) -> Div {
+    let now = s.long_paste().unwrap_or_default() as u64;
+    let items = LONG_PASTE.iter().map(|&(n, title)| Choice::new(n.to_string(), title, "", now == n)).collect();
+    let display = LONG_PASTE.iter().find(|(n, _)| now == *n).map_or_else(|| now.to_string(), |(_, t)| t.to_string());
+    Select { key: "long-paste", id: "long-paste", items, display, hint: String::new() }.field(s, cx, true, |s, _, v| {
+        if let Ok(n) = v.parse::<u64>() {
+            s.set_long_paste(n)
         }
     })
 }
@@ -117,9 +130,20 @@ impl Desktop {
                 group("Limits")
                     .child(rounds("tool_rounds", "agent-tool", "Tool rounds", "Per message. 0 is no limit."))
                     .child(
-                        item("Command timeout", "A command running longer is ended, with everything it started")
+                        item("Move to the background", "A command running longer goes on there, and so does the agent")
+                            .child(options(s, cx, "background_after_s", "agent-aside", ASIDE)),
+                    )
+                    .child(
+                        item("Command timeout", "Ends a command the agent set no limit for. Servers keep running.")
                             .child(options(s, cx, "command_timeout_s", "agent-timeout", TIMEOUTS)),
                     )
+                    .child(item("Longest timeout", "The most the agent may set for a command").child(options(
+                        s,
+                        cx,
+                        "command_timeout_max_s",
+                        "agent-longest",
+                        LONGEST,
+                    )))
                     .child(item("Command output", "How much of each command's output the model reads").child(options(
                         s,
                         cx,
@@ -127,6 +151,12 @@ impl Desktop {
                         "agent-output",
                         OUTPUTS,
                     ))),
+            )
+            .child(
+                group("Message box").child(
+                    item("Long paste", "A longer text goes along as a file, counted in characters")
+                        .child(long_paste(s, cx)),
+                ),
             )
             .child(
                 group("Subagents")
@@ -177,14 +207,10 @@ impl Desktop {
             })
             .child(dialog_header("Agent settings", "agent-close", close, cx).mx(px(24.)).measure("agent-heading", cx))
             .child(
-                word(
-                    "How the agent works in your folders. Stop always ends a turn and anything it is running.",
-                    14.,
-                    SOFT,
-                )
-                .px(px(24.))
-                .mt(px(4.))
-                .flex_none(),
+                word("How the agent works in your folders. Stop ends a reply and the command it waits for.", 14., SOFT)
+                    .px(px(24.))
+                    .mt(px(4.))
+                    .flex_none(),
             )
             .child(
                 col()

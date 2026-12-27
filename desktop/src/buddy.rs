@@ -1,5 +1,6 @@
 //! What the small Salty on the text fields shows and where he belongs, worked out from the state. He never changes it.
 use crate::{
+    asking::questions,
     chat::{Conversation, held},
     state::*,
 };
@@ -117,7 +118,7 @@ impl State {
 
 /// What a conversation is doing right now, from its last turns.
 fn work(c: &Conversation) -> Option<Mood> {
-    if !held(&c.turns).is_empty() {
+    if !held(&c.turns).is_empty() || !questions(c).is_empty() {
         return Some(Mood::Waiting);
     }
     if !c.streaming {

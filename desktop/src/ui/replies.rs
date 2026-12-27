@@ -1,15 +1,11 @@
-use super::{shell::*, *};
+use super::{
+    select::{Place, selectable},
+    shell::*,
+    step_row::*,
+    *,
+};
 use basalt_desktop::entry::Suggestion;
 use std::ops::Range;
-
-/// The block a suggest_config call changes, as its activity row names it: "Engine", "Server", or the entry's pack file.
-fn config_target(target: &str) -> String {
-    match target {
-        "engine" => "Engine".into(),
-        "server" => "Server".into(),
-        t => t.rsplit(['/', '\\']).next().unwrap_or_default().to_owned(),
-    }
-}
 
 /// The label in a suggest_config card's bar: "Engine", "Server", or "Model" for a model entry.
 fn config_card_label(target: &str) -> String {
@@ -21,15 +17,23 @@ fn config_card_label(target: &str) -> String {
     .into()
 }
 
+/// A notice after an answer: nothing of the reply before it, and the reply it may start is one of its own.
+fn apart(turns: &[V], at: usize) -> bool {
+    let answered = |t: &V| t["role"] != "tool" && list(&t["tool_calls"]).is_empty();
+    turns[at]["role"] == "notice" && at.checked_sub(1).is_none_or(|before| answered(&turns[before]))
+}
 pub(super) fn groups(turns: &[V]) -> impl Iterator<Item = Range<usize>> + '_ {
     let mut at = 0;
     std::iter::from_fn(move || {
         let start = at;
         // a question or a summary of earlier messages stands alone; the reply is what follows a question
-        let alone = matches!(turns.get(at)?["role"].as_str(), Some("user" | "summary"));
+        let alone = matches!(turns.get(at)?["role"].as_str(), Some("user" | "summary")) || apart(turns, at);
         at += 1;
         if !alone {
-            while at < turns.len() && !matches!(turns[at]["role"].as_str(), Some("user" | "summary")) {
+            while at < turns.len()
+                && !matches!(turns[at]["role"].as_str(), Some("user" | "summary"))
+                && !apart(turns, at)
+            {
                 at += 1;
             }
         }
@@ -37,10 +41,12 @@ pub(super) fn groups(turns: &[V]) -> impl Iterator<Item = Range<usize>> + '_ {
     })
 }
 
-enum Item<'a> {
+pub(super) enum Item<'a> {
     Thought(&'a str, usize, bool),
     Note(&'a str),
     Step(&'a V, &'a V),
+    /// A command in the background ended.
+    Notice(&'a V),
 }
 impl Item<'_> {
     fn waits(&self) -> bool {
@@ -59,14 +65,23 @@ fn plan(group: &[V], live: bool) -> Reply<'_> {
     let mut reply = Reply::default();
     let results: HashMap<_, _> =
         group.iter().filter(|t| t["role"] == "tool").filter_map(|t| Some((t["tool_call_id"].as_str()?, t))).collect();
-    for (i, t) in group.iter().enumerate().filter(|(_, t)| t["role"] == "assistant") {
+    for (i, t) in group.iter().enumerate().filter(|(_, t)| t["role"] == "assistant" || t["role"] == "notice") {
+        if t["role"] == "notice" {
+            reply.fold.push(Item::Notice(t));
+            continue;
+        }
         let calls = list(&t["tool_calls"]);
         let (reason, body, _) = markdown::split(text(&t["reasoning"]), text(&t["content"]));
         if !reason.is_empty() {
             reply.thinking = live && i + 1 == group.len() && body.is_empty() && calls.is_empty();
             reply.fold.push(Item::Thought(reason, i, reply.thinking));
         }
-        if i + 1 == group.len() && calls.is_empty() || t["error"].is_string() || t["stopped"] == true {
+        // what leads up to an open question is to be read before it is answered
+        let asks = !live
+            && !body.trim().is_empty()
+            && group[i + 1..].iter().all(|r| r["role"] == "tool")
+            && group[i + 1..].iter().any(|r| r["ask"].is_object() && r["ask"]["answer"].is_null());
+        if i + 1 == group.len() && calls.is_empty() || asks || t["error"].is_string() || t["stopped"] == true {
             reply.answer = Some(i);
         } else if !body.trim().is_empty() {
             reply.fold.push(Item::Note(body));
@@ -84,82 +99,9 @@ fn plan(group: &[V], live: bool) -> Reply<'_> {
     }
     reply
 }
-struct Step {
-    verb: String,
-    target: String,
-    symbol: &'static str,
-    meta: String,
-    running: bool,
-}
-
-fn description(call: &V, result: &V, live: bool, salty: bool, folder: &str) -> Step {
-    let name = text(&call["function"]["name"]);
-    let args: V = serde_json::from_str(text(&call["function"]["arguments"])).unwrap_or_default();
-    let (done, doing, ask, key, symbol) = match name {
-        "read_doc" | "read" => ("Read", "Reading", "Read", "path", "file"),
-        "search_docs" => {
-            ("Searched the docs for", "Searching the docs for", "Searched the docs for", "query", "search")
-        }
-        "suggest_config" => {
-            ("Suggested a change to", "Suggesting a change to", "Suggested a change to", "target", "edit")
-        }
-        _ if salty => ("Read the live state", "Reading the live state", "Read the live state", "", "gauge"),
-        "search" => ("Searched for", "Searching for", "Searched for", "query", "search"),
-        "list" => ("Listed", "Listing", "Listed", "path", "folder"),
-        "view_image" => ("Viewed", "Viewing", "Viewed", "path", "image"),
-        "edit" if !text(&args["old"]).is_empty() => ("Edited", "Editing", "Edit", "path", "edit"),
-        "write" | "edit" => ("Wrote", "Writing", "Write", "path", "edit"),
-        "run" => ("Ran", "Running", "Run", "command", "run"),
-        "task" => ("Asked a subagent", "Asking a subagent", "Asked a subagent", "task", "search"),
-        _ => (name, name, name, "", "gauge"),
-    };
-    let mut target = text(&args[key]).to_owned();
-    if target.is_empty() {
-        target = text(&result["pending"][key]).into();
-    }
-    if name == "suggest_config" {
-        target = config_target(&target);
-    } else if name == "read_doc" && !text(&args["section"]).is_empty() {
-        target = [target.as_str(), text(&args["section"])]
-            .into_iter()
-            .filter(|p| !p.is_empty())
-            .collect::<Vec<_>>()
-            .join(" · ");
-    } else if name == "search" && !text(&args["path"]).is_empty() {
-        target.push_str(&format!(" in {}", text(&args["path"])));
-    } else if name == "list" {
-        target = target.trim_start_matches("./").trim_end_matches('/').to_owned();
-        if target.is_empty() || target == "." {
-            target = if folder.is_empty() { "the folder" } else { folder }.into();
-        }
-    }
-    let waits = result["pending"].is_object() && result["decided"].is_null();
-    let running = live && !waits && text(&result["content"]).is_empty();
-    let (verb, meta) = if waits {
-        (ask.into(), "Waiting for you".into())
-    } else if text(&result["content"]).starts_with("Error") {
-        (ask.into(), "error".into())
-    } else if result["decided"] == "denied" {
-        (format!("Denied: {}", ask.to_lowercase()), String::new())
-    } else if running {
-        (doing.into(), String::new())
-    } else if let Some(n) = result["edit"]["added"].as_u64() {
-        let removed = result["edit"]["removed"].as_u64().unwrap_or_default();
-        (done.into(), if removed > 0 { format!("+{n} −{removed}") } else { format!("+{n}") })
-    } else {
-        let note = text(&result["note"]);
-        let short = if result["compacted"] == true { "shortened" } else { "" };
-        (done.into(), [note, short].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · "))
-    };
-    Step { verb, target, symbol, meta, running }
-}
-
-fn toggle(cx: &Cx, key: String, body: Div, open: bool) -> Stateful<Div> {
-    action(cx, SharedString::from(key.clone()), body, move |s| {
-        s.cache.insert(key.clone(), json!(!open));
-    })
-}
 const ASKING: u32 = 0xd9a35a;
+/// Seconds after which a command the reply waits for shows its time and can be moved aside or stopped.
+const COMMAND_TOOLS: u64 = 3;
 /// The turn is held for the person's decision: it must not look idle, so it says who it waits for.
 fn waiting_label() -> Div {
     row()
@@ -168,72 +110,25 @@ fn waiting_label() -> Div {
         .child(steps::pulsing_hexagon(ASKING, 10., 11.))
         .child(label("Waiting for you", 13., ASKING).line_height(px(20.15)))
 }
-fn arrow(open: bool) -> Svg {
-    icon("chev")
-        .size(px(14.))
-        .text_color(rgb(0x6c6f76))
-        .when(open, |i| i.with_transformation(Transformation::rotate(radians(std::f32::consts::FRAC_PI_2))))
+/// Why a reply waits to be asked for again, or why its first text was replaced. The Agent words it.
+fn retry_line(retry: &V) -> Option<Div> {
+    let why = text(&retry["why"]);
+    let line = row()
+        .gap(px(8.))
+        .items_center()
+        .debug_selector(|| "reply-retry".into())
+        .when(retry["waiting"] == true, |d| d.child(steps::spinner()))
+        .child(label(why.to_owned(), 13., SOFT).line_height(px(20.15)));
+    (!why.is_empty()).then_some(line)
 }
-fn title_line(verb: String, target: String, font_size: f32) -> Div {
-    row()
-        .min_w_0()
-        .overflow_hidden()
-        .child(
-            label(verb, font_size, SOFT)
-                .flex_none()
-                .line_height(px(font_size * 1.55))
-                .group_hover("activity", |d| d.text_color(rgb(0xe9eaec)))
-                .truncate(),
-        )
-        .when(!target.is_empty(), |d| {
-            d.child(row().ml(px(font_size * 0.25)).min_w_0().flex_1().child(ellipsized(
-                target,
-                "Geist Mono",
-                font_size,
-                0xe9eaec,
-            )))
-        })
-}
-fn row_label(step: Step, salty: bool, open: bool, can: bool) -> Div {
-    let pad = if salty { 8. } else { 10. };
-    let size = if salty { 13. } else { 14. };
-    let height = if salty { 28.15 } else { 33.7 };
-    let color = if step.meta == "error" { RED } else { 0x84878e };
-    row()
-        .group("activity")
-        .ml(px(-pad))
-        .px(px(pad))
-        .h(px(height))
-        .flex_none()
-        .min_w_0()
-        .gap(px(10.))
-        .rounded(px(8.))
-        .when(can, |d| d.hover(|d| d.bg(rgb(CARD))))
-        .when(step.running, |d| d.child(steps::spinner()))
-        .when(!step.running, |d| d.child(icon(step.symbol).size(px(16.)).text_color(rgb(0x6c6f76))))
-        .child(title_line(step.verb, step.target, size).flex_1())
-        .child(label(step.meta, 13., color).line_height(px(20.15)).flex_none().max_w(relative(0.45)).truncate())
-        .child(arrow(open).when(!can, |d| d.opacity(0.)))
-}
-fn detail(content: impl IntoElement, cx: &Cx) -> Div {
-    col()
-        .mt(px(2.))
-        .mb(px(8.))
-        .flex_none()
-        .min_w_0()
-        .rounded(px(8.))
-        .overflow_hidden()
-        .measure("activity-detail", cx)
-        .child(content)
-}
-fn thought_text(id: &str, thought: &str, nested: bool, stream: &streaming::Stream) -> Stateful<Div> {
+fn thought_text(at: &At, thought: &str, nested: bool, stream: &streaming::Stream) -> Stateful<Div> {
     div()
-        .id(SharedString::from(format!("{id}/thought")))
+        .id(SharedString::from(format!("{}/thought", at.key)))
         .max_h(px(240.))
         .overflow_y_scroll()
-        .track_scroll(&stream.opened(id))
+        .track_scroll(&stream.opened(&at.key))
         .when(nested, |d| d.pl(px(26.)).pt(px(2.)))
-        .child(label(thought.to_owned(), 14., 0x84878e).line_height(px(21.7)))
+        .child(selectable(&at.place, thought.to_owned(), 14., 0x84878e).line_height(px(21.7)))
 }
 
 #[derive(Default)]
@@ -247,7 +142,11 @@ impl ThoughtClock {
             .turns
             .last()
             .filter(|t| {
-                if !c.streaming || t["role"] != "assistant" || !list(&t["tool_calls"]).is_empty() {
+                if !c.streaming
+                    || !c.writing.is_empty()
+                    || t["role"] != "assistant"
+                    || !list(&t["tool_calls"]).is_empty()
+                {
                     return false;
                 }
                 let (reason, body, _) = markdown::split(text(&t["reasoning"]), text(&t["content"]));
@@ -272,112 +171,23 @@ fn count(n: usize, word: &str) -> String {
 fn duration(t: f64) -> String {
     if t > 0. { format!(" for {:.0} s", t.round().max(1.)) } else { String::new() }
 }
-struct Activity<'a> {
-    key: String,
-    first: usize,
-    salty: bool,
-    live: bool,
-    items: &'a [Item<'a>],
-}
 impl Desktop {
-    fn tool_row(&self, call: &V, r: &V, key: String, activity: &Activity, first: bool, cx: &Cx) -> Div {
-        let salty = activity.salty;
-        let step = description(call, r, activity.live, salty, text(&self.s.chat.folder["name"]));
-        let nested = list(&r["steps"]);
-        let name = text(&call["function"]["name"]);
-        let result = text(&r["content"]);
-        let running = step.running;
-        let auto = running && (!nested.is_empty() || r["output"].is_string());
-        let can = (!running || !nested.is_empty())
-            && (!result.is_empty()
-                || r["edit"]["diff"].is_string()
-                || r["output"].is_string()
-                || r["image"].is_string()
-                || !nested.is_empty());
-        let open = auto || can && self.s.data(&key) == true;
-        let line = row_label(step, salty, open, can).when(first, |d| d.measure("activity-step", cx));
-        let d = col().min_w_0().flex_none();
-        let d = if can { d.child(toggle(cx, key.clone(), line, open)) } else { d.child(line) };
-        let stream = &self.streams[usize::from(salty)];
-        if !open {
-            stream.closed(&key);
-            return d;
-        }
-        let mut block = col().min_w_0();
-        if !nested.is_empty() {
-            block = block.child(
-                col().pl(px(14.)).children(
-                    nested
-                        .iter()
-                        .enumerate()
-                        .map(|(i, s)| self.tool_row(&s["call"], &s["res"], format!("{key}/{i}"), activity, false, cx)),
-                ),
-            );
-        }
-        if r["image"].is_string() {
-            block = block.child(attachments::picture(format!("{key}-image"), r, cx));
-        } else if let Some(diff) = r["edit"]["diff"].as_str() {
-            block = block.child(code_block(diff));
-        } else {
-            let value = if let Some(out) = r["output"].as_str() {
-                format!("$ {}\n{out}", text(&r["command"])).trim_end().into()
-            } else {
-                let mut lines = result.split('\n');
-                let mut value = lines.by_ref().take(60).collect::<Vec<_>>().join("\n");
-                let extra = lines.count();
-                if extra > 0 {
-                    value.push_str(&format!("\n... {extra} more lines"))
-                }
-                value
-            };
-            if !value.is_empty() {
-                let prose = matches!(name, "task" | "read_doc" | "search_docs") && !result.starts_with("Error");
-                let font_size = if prose {
-                    13.5
-                } else if salty {
-                    12.
-                } else {
-                    12.5
-                };
-                let line_height = font_size * if prose { 1.55 } else { 1.7 };
-                let compact = salty && !prose;
-                let py = if compact { 8. } else { 10. };
-                let content = div()
-                    .id(SharedString::from(format!("{key}/detail")))
-                    .overflow_y_scroll()
-                    .track_scroll(&stream.opened(&key))
-                    .max_h(px(12. * line_height + py * 2.))
-                    .bg(rgb(0x121315))
-                    .py(px(py))
-                    .px(px(if compact { 10. } else { 14. }));
-                let styled = prose && (value.contains(['#', '*', '`', '[']) || value.contains("\n\n"));
-                block = block.child(if styled {
-                    content.child(markdown::message(&value, &key, true, cx))
-                } else {
-                    content.child(
-                        label(value, font_size, if prose { SOFT } else { 0xc9ccd1 })
-                            .line_height(px(line_height))
-                            .when(!prose, |d| d.font_family("Geist Mono")),
-                    )
-                });
-            }
-        }
-        d.child(detail(block, cx))
-    }
     fn activity_item(&self, a: &Activity, i: usize, cx: &Cx) -> Div {
-        let key = format!("{}/{i}", a.key);
+        let at = a.at.at(i);
+        let key = at.key.clone();
         let first_kind = |test: fn(&Item) -> bool| !a.items[..i].iter().any(test);
         match &a.items[i] {
-            Item::Step(call, r) => self.tool_row(call, r, key, a, first_kind(|x| matches!(x, Item::Step(..))), cx),
-            Item::Note(note) => markdown::message(note, &key, true, cx).pt(px(4.)).pb(px(6.)),
-            Item::Thought(thought, at, thinking) => {
+            Item::Step(call, r) => self.tool_row(call, r, at, a, first_kind(|x| matches!(x, Item::Step(..))), cx),
+            Item::Note(note) => markdown::message(note, &key, at.place, true, cx).pt(px(4.)).pb(px(6.)),
+            Item::Notice(t) => self.notice(t, at, a.salty, cx),
+            Item::Thought(thought, turn, thinking) => {
                 let open = self.s.data(&key) == true;
                 let stream = &self.streams[usize::from(a.salty)];
                 if !open {
                     stream.closed(&key);
                 }
                 let t =
-                    number(self.s.data(&format!("thought/{}/{}/{}", a.salty, self.s.conv(a.salty).id, a.first + at)));
+                    number(self.s.data(&format!("thought/{}/{}/{}", a.salty, self.s.conv(a.salty).id, a.first + turn)));
                 let verb = if *thinking { "Thinking".to_owned() } else { format!("Thought{}", duration(t)) };
                 let line = row_label(
                     Step { verb, target: String::new(), symbol: "bulb", meta: String::new(), running: *thinking },
@@ -390,7 +200,7 @@ impl Desktop {
                     .flex_none()
                     .min_w_0()
                     .child(toggle(cx, key.clone(), line, open))
-                    .when(open, |d| d.child(detail(thought_text(&key, thought, true, stream), cx)))
+                    .when(open, |d| d.child(detail(thought_text(&at, thought, true, stream), cx)))
             }
         }
     }
@@ -402,7 +212,8 @@ impl Desktop {
                 22.
             }));
         if let [Item::Thought(thought, ..)] = a.items {
-            return body.child(thought_text(&a.key, thought, false, &self.streams[usize::from(a.salty)]));
+            let at = At { key: a.at.key.clone(), place: a.at.place.at(0) };
+            return body.child(thought_text(&at, thought, false, &self.streams[usize::from(a.salty)]));
         }
         let grouped = a.items.iter().any(|x| matches!(x, Item::Note(_)));
         let mut i = 0;
@@ -418,7 +229,7 @@ impl Desktop {
                 body = body.child(self.activity_item(a, start, cx));
                 continue;
             }
-            let key = format!("{}/run/{start}", a.key);
+            let key = format!("{}/run/{start}", a.at.key);
             let open = self.s.data(&key).as_bool().unwrap_or(a.live && i == a.items.len());
             let mut names = vec![];
             let mut tools = 0;
@@ -457,7 +268,7 @@ impl Desktop {
         body
     }
     /// Where the model's view of the chat starts from a summary: the messages above it are still here to read.
-    fn summary_marker(&self, salty: bool, at: usize, summary: &str, cx: &Cx) -> Div {
+    fn summary_marker(&self, salty: bool, at: usize, place: Place, summary: &str, cx: &Cx) -> Div {
         let key = format!("summary/{salty}/{}/{at}", self.s.conv(salty).id);
         let open = self.s.data(&key) == true;
         let line = row().group("summary").gap(px(8.)).py(px(2.)).child(arrow(open)).child(
@@ -465,25 +276,33 @@ impl Desktop {
                 .line_height(px(20.15))
                 .group_hover("summary", |d| d.text_color(rgb(0xe9eaec))),
         );
-        col()
-            .w_full()
-            .flex_none()
-            .child(row().child(toggle(cx, key, line, open)))
-            .when(open, |d| d.child(label(summary.to_owned(), 13., SOFT).line_height(px(20.)).pl(px(26.)).pt(px(4.))))
+        col().w_full().flex_none().child(row().child(toggle(cx, key, line, open))).when(open, |d| {
+            let text = selectable(&place, summary.to_owned(), 13., SOFT);
+            d.child(text.line_height(px(20.)).pl(px(26.)).pt(px(4.)))
+        })
     }
     /// One row of the transcript: a question, a summary, or a reply with the steps that led to it.
     pub(super) fn transcript_row(&self, salty: bool, range: Range<usize>, width: f32, cx: &Cx) -> Div {
         let c = self.s.conv(salty);
         let first = range.start;
         let group = &c.turns[range.clone()];
+        let place = self.selecting[usize::from(salty)].place(first);
         if group[0]["role"] == "summary" {
-            return self.summary_marker(salty, first, text(&group[0]["content"]), cx);
+            return self.summary_marker(salty, first, place, text(&group[0]["content"]), cx);
+        }
+        if group[0]["role"] == "notice" {
+            let at = At { key: format!("notice/{}/{first}", c.id), place };
+            return col().w_full().flex_none().child(self.notice(&group[0], at, salty, cx));
         }
         if group[0]["role"] == "user" {
-            return self.turn(salty, first, range.end, width, cx);
+            return self.turn(salty, first, range.end, place, width, cx);
         }
         let live = c.streaming && range.end == c.turns.len();
-        let mut reply = plan(group, live);
+        let retry = &group[group.len() - 1]["retry"];
+        let waits = live && retry["waiting"] == true;
+        let writes = live && self.writes(salty);
+        // a file being written comes after the thinking, though the turn has no answer yet
+        let mut reply = plan(group, live && !writes);
         if live && let Some(i) = reply.answer {
             let t = &group[i];
             let empty = markdown::split(text(&t["reasoning"]), text(&t["content"])).1.is_empty();
@@ -494,12 +313,16 @@ impl Desktop {
             }
         }
         let key = format!("work/{salty}/{}/{first}", c.id);
-        let activity = Activity { key: key.clone(), first, salty, live, items: &reply.fold };
+        let at = At { key: key.clone(), place: place.at(0) };
+        let activity = Activity { at, first, salty, live, items: &reply.fold };
         let mut d = col().w_full().min_w_0().flex_none().gap(px(20.));
+        // the line above the steps says so already
+        let mut told = false;
         if !reply.fold.is_empty() {
             let open = self.s.data(&key) == true;
-            let steps = reply.fold.iter().filter(|x| !matches!(x, Item::Note(_))).count();
+            let steps = reply.fold.iter().filter(|x| !matches!(x, Item::Note(_) | Item::Notice(_))).count();
             let active = live
+                && !waits
                 && reply.waiting.is_empty()
                 && reply.answer.is_none_or(|i| {
                     markdown::split(text(&group[i]["reasoning"]), text(&group[i]["content"])).1.is_empty()
@@ -507,6 +330,14 @@ impl Desktop {
             let running = reply.fold.iter().rev().find_map(|x| match x {
                 Item::Step(call, r) if active && text(&r["content"]).is_empty() => {
                     Some(description(call, r, true, salty, text(&self.s.chat.folder["name"])))
+                }
+                _ => None,
+            });
+            // the command it waits for, once that takes a while: how long it has run, and what the user can do about it
+            let command = reply.fold.iter().rev().find_map(|x| match x {
+                Item::Step(call, r) if active && r["started"].is_u64() => {
+                    let ran = basalt_desktop::jobs::now().saturating_sub(r["started"].as_u64()?) / 1000;
+                    (ran >= COMMAND_TOOLS).then(|| (text(&call["id"]).to_owned(), basalt_desktop::jobs::clock(ran)))
                 }
                 _ => None,
             });
@@ -527,15 +358,19 @@ impl Desktop {
                     .child(if let Some(step) = running {
                         title_line(step.verb, step.target, 13.).flex_1()
                     } else {
-                        label(if reply.thinking { "Thinking" } else { "Working" }, 13., SOFT)
+                        told = writes;
+                        let does = if writes { "Writing" } else { "Working" };
+                        label(if reply.thinking { "Thinking" } else { does }, 13., SOFT)
                             .line_height(px(20.15))
                             .group_hover("activity", |d| d.text_color(rgb(0xe9eaec)))
                     })
+                    .when_some(command.as_ref(), |d, (_, ran)| d.child(label(ran.clone(), 13., 0x84878e).flex_none()))
                     .when(!only, |d| d.child(label(count(steps, "step"), 13., 0x84878e).flex_none()))
                     .child(arrow(open));
             } else {
                 let title = if reply.fold.iter().any(|x| matches!(x, Item::Step(..))) {
-                    let took = group.iter().find_map(|t| t["took"].as_f64().filter(|s| *s > 0.)).unwrap_or_default();
+                    // a reply that went on after an answer took both times
+                    let took = group.iter().filter_map(|t| t["took"].as_f64()).sum();
                     format!("Worked{} · {}", duration(took), count(steps, "step"))
                 } else {
                     let seconds = reply
@@ -557,8 +392,11 @@ impl Desktop {
                         .group_hover("activity", |d| d.text_color(rgb(0xe9eaec))),
                 );
             }
-            let header =
-                row().gap(px(16.)).child(toggle(cx, key.clone(), line, open)).when(reply.thinking && !salty, |d| {
+            let header = row()
+                .gap(px(16.))
+                .child(toggle(cx, key.clone(), line, open).when(command.is_some(), |d| d.flex_1().min_w_0()))
+                .when_some(command, |d, (call, _)| d.child(self.command_tools(&call, cx)))
+                .when(reply.thinking && !salty, |d| {
                     let link = div().py(px(2.)).flex_none().measure("answer-now", cx).child(underlined_label(
                         "Answer now",
                         13.,
@@ -584,9 +422,14 @@ impl Desktop {
         }
         for (i, item) in reply.waiting.iter().enumerate() {
             if let Item::Step(call, r) = item {
-                d = d.child(self.tool_row(call, r, format!("{key}/pending/{i}"), &activity, false, cx));
+                let at = At { key: format!("{key}/pending/{i}"), place: place.at(1).at(i) };
+                d = d.child(self.tool_row(call, r, at, &activity, false, cx));
             }
         }
+        // under the half reply while it waits, and over the one written again
+        let retry = retry_line(retry);
+        let (over, under) = if waits { (None, retry) } else { (retry, None) };
+        d = d.children(over);
         if let Some(i) = reply.answer {
             let mut meta: Vec<String> = text(&group[i]["stats"])
                 .split(" · ")
@@ -604,6 +447,7 @@ impl Desktop {
                     let edit: V = serde_json::from_str(text(&call["function"]["arguments"])).unwrap_or_default();
                     let card = markdown::code_card(
                         format!("{key}/config/{n}"),
+                        place.at(3).at(n),
                         config_card_label(text(&edit["target"])),
                         format!("{:#}", r["block"]),
                         Some(Suggestion::Edit(edit)),
@@ -617,17 +461,20 @@ impl Desktop {
                 .w_full()
                 .flex_none()
                 .min_w_0()
-                .child(self.turn(salty, first + i, range.end, width, cx))
+                .child(self.turn(salty, first + i, range.end, place.at(2), width, cx))
                 .children(cards)
                 .when(salty && !live && !meta.is_empty(), |d| {
                     d.child(label(meta.join(" · "), 13., 0x84878e).mt(px(12.)).line_height(px(20.15)))
                 })
                 .when(salty && first == 1, |d| d.measure("salty-answer", cx));
             d = d.child(answer);
-        } else if live && reply.fold.is_empty() && reply.waiting.is_empty() {
+        } else if live && !waits && reply.fold.is_empty() && reply.waiting.is_empty() && !writes {
             d = d.child(label("Working", 13., SOFT));
         }
-        d
+        if writes {
+            d = d.child(self.writing_view(width, told || waits, cx));
+        }
+        d.children(under)
     }
     /// A question is sent and nothing of its reply is here yet.
     pub(super) fn working_row(&self) -> Div {
@@ -636,7 +483,7 @@ impl Desktop {
 }
 #[cfg(test)]
 mod tests {
-    use super::{Item, description, groups, json, plan};
+    use super::{Item, groups, json, plan};
     #[test]
     fn thoughts_notes_and_calls_fold_but_approvals_and_answers_stay_out() {
         let turns = vec![
@@ -686,47 +533,5 @@ mod tests {
         assert!(s.data(KEY).is_null());
         assert!(s.data("work/true/thread/1").is_null());
         assert_eq!(s.data("work/false/thread/1"), true);
-    }
-    #[test]
-    fn salty_steps_keep_the_icon_verb_and_target_separate() {
-        let result = json!({"content":"Done"});
-        for (name, args, verb, target, icon) in [
-            (
-                "read_doc",
-                json!({"path":"configuration/gpus.md","section":"Modes"}),
-                "Read",
-                "configuration/gpus.md · Modes",
-                "file",
-            ),
-            ("search_docs", json!({"query":"GPU modes"}), "Searched the docs for", "GPU modes", "search"),
-            ("state", json!({}), "Read the live state", "", "gauge"),
-            (
-                "suggest_config",
-                json!({"target":"/m/Qwen4-35B-A3B.basalt","alias":"q"}),
-                "Suggested a change to",
-                "Qwen4-35B-A3B.basalt",
-                "edit",
-            ),
-            (
-                "suggest_config",
-                json!({"target":"engine","changes":{"idle-sleep":300}}),
-                "Suggested a change to",
-                "Engine",
-                "edit",
-            ),
-        ] {
-            let call = json!({"function":{"name":name,"arguments":args.to_string()}});
-            let info = description(&call, &result, false, true, "");
-            assert_eq!((info.verb.as_str(), info.target.as_str(), info.symbol), (verb, target, icon));
-            let active = description(&call, &json!(null), true, true, "");
-            assert!(active.running);
-            assert_ne!(active.verb, verb);
-        }
-    }
-    #[test]
-    fn denied_actions_are_not_reported_as_successful() {
-        let call = json!({"function":{"name":"edit","arguments":"{\"path\":\"a.rs\",\"old\":\"x\"}"}});
-        let result = description(&call, &json!({"decided":"denied"}), false, false, "");
-        assert_eq!(format!("{} {}", result.verb, result.target), "Denied: edit a.rs");
     }
 }

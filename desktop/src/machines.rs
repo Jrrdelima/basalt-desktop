@@ -11,8 +11,9 @@ pub enum ServerStatus {
 
 impl State {
     pub fn can_switch(&mut self) -> bool {
-        if self.chat.queued.is_some() || self.salty.queued.is_some() {
-            self.error = "Restore the waiting message before changing servers.".into();
+        // the queue of a chat stays in the Agent; Salty's conversation ends here
+        if !self.sending.is_empty() || self.waits(true) {
+            self.error = "Send or delete the message waiting in Salty before changing servers.".into();
             return false;
         }
         true

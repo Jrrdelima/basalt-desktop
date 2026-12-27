@@ -55,6 +55,7 @@ Each keeps its state in one folder, by the OS's pattern; `--data-dir` picks anot
 The Manager notes each pack it downloads in `downloads.json` in its folder, so removing Basalt deletes only those from a
 models folder the user picked. Desktop's own data is `Basalt Desktop` in the OS's data folder (`BASALT_NATIVE_PROFILE`
 picks another); its Agent runs with that folder's `agent` and `chats`, not the Agent folder above.
+The error output of the Manager that Desktop starts goes to `manager.log` there.
 
 ## Desktop
 

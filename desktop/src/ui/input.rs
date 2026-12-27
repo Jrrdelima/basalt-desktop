@@ -2,6 +2,7 @@
 mod buffer;
 mod layout;
 
+use basalt_desktop::highlight::Lexer;
 use buffer::Buffer;
 use gpui::{prelude::*, *};
 use layout::{DisplayText, Field, Layout};
@@ -16,6 +17,29 @@ pub enum InputEvent {
     Tab(bool),
     EmptyBackspace,
     Navigate(bool),
+    /// The caret moved while a list belongs to the text before it (`set_menu`).
+    Moved,
+    /// Enter or Tab while a list is open (`set_menu`): its chosen row is taken.
+    Pick,
+    /// Up at the start of an empty field, or Up and Down while it shows an earlier text (`set_recall`).
+    Recall {
+        older: bool,
+    },
+    /// A paste longer than `set_long_paste` allows. It is not inserted.
+    LongPaste(String),
+    /// Undo right after a long paste.
+    UndoPaste,
+}
+
+/// What Up and Down do at the edges of a field that can show earlier texts.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum Recall {
+    #[default]
+    Off,
+    /// Up in the empty field asks for the last text.
+    Ready,
+    /// The field shows an earlier text, as it was: both keys go on from it.
+    Shown,
 }
 
 actions!(basalt_input, [Copy, Cut, Paste, SelectAll, Undo, Redo, CharacterPalette]);
@@ -25,6 +49,12 @@ macro_rules! primary {
     ($key:literal) => {
         if cfg!(target_os = "macos") { concat!("cmd-", $key) } else { concat!("ctrl-", $key) }
     };
+}
+pub(super) use primary;
+
+/// The colour behind selected text, with and without the focus.
+pub(super) fn selection(focused: bool) -> Rgba {
+    rgba(if focused { 0xff7a3d59 } else { 0x59616b85 })
 }
 
 pub fn bindings(cx: &mut App) {
@@ -42,10 +72,10 @@ pub fn bindings(cx: &mut App) {
     cx.bind_keys([KeyBinding::new("ctrl-y", Redo, context)]);
 }
 
-type Highlighter = fn(&str, TextRun) -> Vec<TextRun>;
-
 pub struct Input {
-    highlighter: Option<Highlighter>,
+    /// A code editor: it does not wrap, and Tab indents.
+    code: bool,
+    language: Option<Lexer>,
     right_aligned: bool,
     focus: FocusHandle,
     buffer: Buffer,
@@ -54,6 +84,12 @@ pub struct Input {
     newline_on_enter: bool,
     mono: bool,
     replace_on_paste: bool,
+    /// A list of choices for the text at the caret is open.
+    menu: bool,
+    recall: Recall,
+    long_paste: Option<usize>,
+    /// The text's revision when a long paste went elsewhere: Undo takes that back first.
+    pasted: Option<u64>,
     font_size: f32,
     row_limits: (usize, usize),
     line_height: Pixels,
@@ -61,6 +97,8 @@ pub struct Input {
     display: Option<Rc<DisplayText>>,
     dragging: bool,
     follow: bool,
+    /// The caret is on a line that was asked for: it goes to the upper part of the field.
+    jump: bool,
     goal: Option<Pixels>,
     caret_visible: bool,
     blink: Option<Task<()>>,
@@ -81,11 +119,16 @@ impl Input {
             buffer: Buffer::default(),
             placeholder: SharedString::default(),
             read_only: false,
-            highlighter: None,
+            code: false,
+            language: None,
             right_aligned: false,
             newline_on_enter: false,
             mono: false,
             replace_on_paste: false,
+            menu: false,
+            recall: Recall::Off,
+            long_paste: None,
+            pasted: None,
             font_size: 15.,
             row_limits: (2, 8),
             line_height: px(24.),
@@ -93,6 +136,7 @@ impl Input {
             display: None,
             dragging: false,
             follow: true,
+            jump: false,
             goal: None,
             caret_visible: true,
             blink: None,
@@ -119,11 +163,53 @@ impl Input {
     // Silent writes allow forms to normalize a value in response to Changed.
     pub fn set_text(&mut self, value: impl Into<String>, cx: &mut Context<Self>) {
         if self.buffer.reset(value.into()) {
-            if self.read_only || self.highlighter.is_some() {
+            self.own_text();
+            if self.read_only || self.code {
                 self.buffer.select(0..0);
             }
             self.layout = None;
             self.reveal(cx);
+        }
+    }
+
+    /// The text up to the caret; None while something is selected or composed.
+    pub fn before_caret(&self) -> Option<&str> {
+        let plain = self.buffer.selection().is_empty() && self.buffer.marked.is_none();
+        plain.then(|| &self.text()[..self.buffer.caret()])
+    }
+    /// Put `text` in the place of `range`, as an edit that Undo takes back.
+    pub fn splice(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
+        let range = self.buffer.utf16(range);
+        if self.buffer.replace(Some(range), text, false, None) {
+            self.edited(cx)
+        }
+    }
+    pub fn set_menu(&mut self, open: bool) {
+        self.menu = open;
+    }
+    /// Let Up bring back earlier texts.
+    pub fn recalls(&mut self) {
+        self.recall = Recall::Ready;
+    }
+    /// Show an earlier text (or none again), the caret at its end.
+    pub fn show_recalled(&mut self, value: String, cx: &mut Context<Self>) {
+        let shown = if value.is_empty() { Recall::Ready } else { Recall::Shown };
+        self.set_text(value, cx);
+        self.recall = shown;
+    }
+    pub fn set_long_paste(&mut self, characters: Option<usize>) {
+        self.long_paste = characters;
+    }
+    /// Text that is read from its end, as the output of a command is: it opens there. When it grew (`more`), the view
+    /// goes along only if it was at the end.
+    pub fn set_output(&mut self, value: impl Into<String>, more: bool, cx: &mut Context<Self>) {
+        let stays = more && self.layout.as_ref().is_some_and(|l| !l.at_end());
+        if self.buffer.reset(value.into()) || !more {
+            if !more {
+                self.layout = None;
+            }
+            self.reveal(cx);
+            self.follow = !stays;
         }
     }
 
@@ -142,21 +228,27 @@ impl Input {
     pub fn align_right(&mut self) {
         self.right_aligned = true;
     }
-    pub fn code_editor(&mut self, highlighter: Highlighter) {
+    pub fn code_editor(&mut self, language: &str) {
         self.newline_on_enter();
         self.mono = true;
-        self.highlighter = Some(highlighter);
+        self.code = true;
+        self.language = Lexer::new(language);
+    }
+    /// The colours of the text from now on.
+    pub fn set_language(&mut self, language: Option<Lexer>) {
+        self.language = language;
+        self.display = None;
     }
     pub fn scroll_y(&self) -> Pixels {
         self.layout.as_ref().map_or(px(0.), |l| l.scroll.y)
     }
     pub fn jump_to_line(&mut self, line: usize, cx: &mut Context<Self>) {
-        let offset = self.text().split_inclusive('\n').take(line.saturating_sub(1)).map(str::len).sum();
-        self.buffer.select(offset..offset);
-        if let Some(layout) = self.layout.as_mut() {
-            layout.scroll.y = self.line_height * line.saturating_sub(4);
-        }
+        let start: usize = self.text().split_inclusive('\n').take(line.saturating_sub(1)).map(str::len).sum();
+        // where nothing is typed the caret does not show: the whole line does
+        let long = self.text()[start..].find('\n').unwrap_or(self.text().len() - start);
+        self.buffer.select(if self.read_only { start + long..start } else { start..start });
         self.reveal(cx);
+        self.jump = true;
     }
     pub fn set_row_limits(&mut self, min: usize, max: usize, height: f32) {
         self.line_height = px(height);
@@ -195,14 +287,23 @@ impl Input {
         cx.notify();
     }
 
+    /// The text is no longer an earlier one as it was.
+    fn own_text(&mut self) {
+        if self.recall == Recall::Shown {
+            self.recall = Recall::Ready;
+        }
+    }
+
     fn edited(&mut self, cx: &mut Context<Self>) {
+        self.own_text();
         self.reveal(cx);
         if self.buffer.marked.is_none() {
             cx.emit(InputEvent::Changed);
         }
     }
 
-    fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
+    /// Put `text` at the caret, as typing would.
+    pub fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
         if self.buffer.replace(None, text, false, None) {
             self.edited(cx)
         }
@@ -217,7 +318,11 @@ impl Input {
         true
     }
 
-    fn history(&mut self, redo: bool, cx: &mut Context<Self>) {
+    pub fn history(&mut self, redo: bool, cx: &mut Context<Self>) {
+        if !redo && self.pasted.take() == Some(self.buffer.revision) {
+            cx.emit(InputEvent::UndoPaste);
+            return;
+        }
         if self.buffer.undo(redo) {
             self.edited(cx)
         }
@@ -238,7 +343,26 @@ impl Input {
             _ => self.buffer.move_to(index, e.modifiers.shift),
         }
         self.reveal(cx);
+        self.moved(cx);
         cx.stop_propagation();
+    }
+
+    fn moved(&self, cx: &mut Context<Self>) {
+        if self.menu {
+            cx.emit(InputEvent::Moved)
+        }
+    }
+
+    /// Whether this Up or Down asks for an earlier (or the next) text instead of moving the caret.
+    fn asks_recall(&self, down: bool) -> bool {
+        let caret = self.buffer.caret();
+        // the caret is in the first or the last of the rows drawn
+        let edge = self.layout.as_ref().is_none_or(|l| l.vertical_edge(caret, down));
+        match self.recall {
+            Recall::Off => false,
+            Recall::Ready => !down && self.text().is_empty(),
+            Recall::Shown => edge,
+        }
     }
 
     fn scroll(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -265,11 +389,27 @@ impl Input {
         let word = if cfg!(target_os = "macos") { m.alt } else { m.control };
         let line = cfg!(target_os = "macos") && m.platform;
         let mut goal = self.goal;
+        let plain = !(m.control || m.alt || m.shift || m.platform);
         match key {
+            "up" | "down" if self.menu && plain => {
+                cx.emit(InputEvent::Navigate(key == "down"));
+                cx.stop_propagation();
+                return;
+            }
+            "enter" | "tab" if self.menu && plain => {
+                cx.emit(InputEvent::Pick);
+                cx.stop_propagation();
+                return;
+            }
+            "up" | "down" if plain && self.asks_recall(key == "down") => {
+                cx.emit(InputEvent::Recall { older: key == "up" });
+                cx.stop_propagation();
+                return;
+            }
             "enter" if (self.newline_on_enter || m.shift) && self.buffer.multiline => self.insert("\n", cx),
             "enter" => cx.emit(InputEvent::Submit),
             "escape" => cx.emit(InputEvent::Escape),
-            "tab" if self.highlighter.is_some() && !m.shift => self.insert("  ", cx),
+            "tab" if self.code && !m.shift => self.insert("  ", cx),
             "tab" => cx.emit(InputEvent::Tab(m.shift)),
             "backspace" if self.text().is_empty() => cx.emit(InputEvent::EmptyBackspace),
             "backspace" | "delete" => {
@@ -304,6 +444,9 @@ impl Input {
         self.reveal(cx);
         if matches!(key, "up" | "down") {
             self.goal = goal;
+        }
+        if matches!(key, "left" | "right" | "home" | "end" | "up" | "down") {
+            self.moved(cx);
         }
     }
 
@@ -340,11 +483,14 @@ impl Render for Input {
             .font_family(if self.mono { "Geist Mono" } else { "Geist" })
             .text_size(px(self.font_size))
             .text_color(rgb(if self.read_only { 0xd7d9dc } else { 0xe9eaec }))
-            .when(self.read_only || self.highlighter.is_some(), |d| d.h_full())
+            .when(self.read_only || self.code, |d| d.h_full())
             .key_context("BasaltInput")
             .track_focus(&self.focus)
             .on_action(cx.listener(|input, _: &Copy, _, cx| {
-                input.copy(cx);
+                // with nothing selected here, what is selected in the conversation is meant
+                if !input.copy(cx) {
+                    cx.propagate();
+                }
             }))
             .on_action(cx.listener(|input, _: &Cut, _, cx| {
                 if !input.read_only && input.copy(cx) {
@@ -365,6 +511,11 @@ impl Render for Input {
                 if let Some(image) = image {
                     cx.emit(InputEvent::PasteImage(image));
                 } else if let Some(value) = item.text() {
+                    if input.long_paste.is_some_and(|most| value.chars().nth(most).is_some()) {
+                        input.pasted = Some(input.buffer.revision);
+                        cx.emit(InputEvent::LongPaste(value));
+                        return;
+                    }
                     if input.replace_on_paste {
                         input.buffer.select(0..input.text().len());
                     }

@@ -17,12 +17,15 @@ pub struct Live {
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Mark {
+    /// No reply runs, but this many commands do.
+    Commands(usize),
     Running,
     Waiting,
 }
 impl Live {
     fn mark(self) -> Option<Mark> {
-        self.running.then_some(if self.waiting { Mark::Waiting } else { Mark::Running })
+        // a question of the model waits when nothing runs, too
+        if self.waiting { Some(Mark::Waiting) } else { self.running.then_some(Mark::Running) }
     }
 }
 
@@ -130,7 +133,7 @@ impl State {
     /// A chat that has not begun is in a project of the list.
     fn place_draft(&mut self) {
         let c = &self.chat;
-        let begun = !c.id.is_empty() || !c.turns.is_empty() || c.streaming || c.queued.is_some();
+        let begun = !c.id.is_empty() || !c.turns.is_empty() || c.streaming || self.waits(false);
         if begun || self.chats.is_null() || self.folders.is_null() || self.folder(&c.folder["id"]).is_some() {
             return;
         }
@@ -216,19 +219,26 @@ impl State {
     }
     /// How many chats a project has, and how many of them run now.
     pub fn project_chats(&self, group: &Group) -> (usize, usize) {
-        let running = group.chats.iter().filter(|at| self.chat_mark(text(&self.chats[**at]["id"])).is_some()).count();
+        let runs = |at: &&usize| self.live.get(text(&self.chats[**at]["id"])).is_some_and(|l| l.running);
+        let running = group.chats.iter().filter(runs).count();
         (group.chats.len(), running)
     }
     /// What a chat's row says besides its title.
     pub fn chat_mark(&self, id: &str) -> Option<Mark> {
-        self.live.get(id).and_then(|l| l.mark())
+        self.live.get(id).and_then(|l| l.mark()).or_else(|| match self.jobs_of(id).len() {
+            0 => None,
+            n => Some(Mark::Commands(n)),
+        })
     }
     /// What the chats of each project say together; one that waits for the user comes first.
     pub fn project_marks(&self) -> Vec<Option<Mark>> {
         let mut marks = vec![None; self.groups.list.len()];
-        for (id, live) in &self.live {
+        for id in self.live.keys() {
             if let Some(slot) = self.groups.of.get(id).and_then(|g| marks.get_mut(*g)) {
-                *slot = live.mark().max(*slot);
+                *slot = match (self.chat_mark(id), *slot) {
+                    (Some(Mark::Commands(a)), Some(Mark::Commands(b))) => Some(Mark::Commands(a + b)),
+                    (a, b) => a.max(b),
+                };
             }
         }
         marks
@@ -359,11 +369,12 @@ impl State {
             self.opening = None;
         }
         self.forget_drafts(&gone);
-        // leaving the open chat parks its queued message: this comes before the parked ones of deleted chats go
         if gone(&self.chat.id) {
             self.new_chat();
         }
-        self.deferred.retain(|id, _| !gone(id));
+        self.due.retain(|id, _| !gone(id));
+        self.returned.retain(|id, _| !gone(id));
+        self.forget_jobs_of(&gone);
         self.set_chats(list(&self.chats).iter().filter(|c| !gone(text(&c["id"]))).cloned().collect());
     }
 }
@@ -591,37 +602,34 @@ mod tests {
         assert!(rows(&s).is_empty() && s.chat.id.is_empty() && s.chat.folder.is_null());
         assert_eq!((s.page, s.focus), (Page::Models, None));
     }
-    /// The open chat streams and a message waits for its reply to end.
-    fn streaming_with_a_queued_message(s: &mut State) {
+    /// The open chat streams; another is due and a message to it was refused.
+    fn with_something_waiting(s: &mut State) {
         s.chat.id = "0".into();
         s.chat.folder = folder("a");
         s.chat.streaming = true;
-        s.chat.queued = Some(json!({"text":"later"}));
+        s.due.insert("1".into(), "m".into());
+        s.returned.insert("1".into(), vec![json!({"text":"later"})]);
     }
-    fn nothing_of_the_deleted_chat_waits(s: &mut State) {
-        assert!(s.deferred.is_empty(), "its queued message stays");
-        assert!(s.chat.queued.is_none() && s.chat.id.is_empty());
-        // restarting for an update is not held back by a chat that no longer exists
-        assert!(s.deferred.is_empty() && s.field("message").is_empty());
-        // the end of its reply arrives after it: nothing is sent to the deleted chat
-        status(s, "0", 9, false, false);
-        assert!(s.outbox.iter().all(|q| !q["args"][1].as_str().is_some_and(|p| p.ends_with("/send"))));
-        assert!(s.deferred.is_empty());
+    fn nothing_of_the_deleted_chats_waits(s: &State) {
+        assert!(s.due.is_empty() && s.returned.is_empty());
     }
     #[test]
-    fn a_deleted_chat_does_not_keep_its_queued_message() {
+    fn a_deleted_chat_keeps_nothing_that_waits() {
         let mut s = listed();
-        streaming_with_a_queued_message(&mut s);
+        with_something_waiting(&mut s);
+        s.forget_chats(|c| c == "1");
+        nothing_of_the_deleted_chats_waits(&s);
         s.forget_chats(|c| c == "0");
-        nothing_of_the_deleted_chat_waits(&mut s);
+        assert!(s.chat.id.is_empty() && !s.waits(false));
     }
     #[test]
-    fn a_removed_project_does_not_keep_the_queued_message_of_its_open_chat() {
+    fn a_removed_project_keeps_nothing_that_waits_in_its_chats() {
         let mut s = listed();
-        streaming_with_a_queued_message(&mut s);
+        with_something_waiting(&mut s);
         remove(&mut s, "f-a");
         reply(&mut s, json!({"chats":["0","1","2","3","4","5","6","7","8"]}));
-        nothing_of_the_deleted_chat_waits(&mut s);
+        nothing_of_the_deleted_chats_waits(&s);
+        assert!(s.chat.id.is_empty());
     }
     #[test]
     fn a_removal_that_fails_keeps_the_project_with_what_is_left() {
