@@ -3,7 +3,7 @@ pub use crate::navigation::ServerTab;
 use crate::{chat::Conversation, onboarding::Setup};
 use serde_json::{Value as V, json};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
     rc::Rc,
 };
@@ -89,6 +89,8 @@ pub struct State {
     /// The current machine did not answer, and the page that says so is still open: its own, or the list of machines.
     /// When it answers, the app opens it.
     pub(crate) awaited: bool,
+    /// The reply being handled is an error the Manager answered with, not a connection that failed.
+    answered: bool,
     pub server: V,
     pub frame: V,
     pub history: crate::engine::History,
@@ -236,6 +238,7 @@ impl State {
                 let r = &packet["reply"];
                 let error = (r["ok"] != true).then(|| text(&r["error"]).to_owned());
                 let before = self.error.clone();
+                self.answered = r["answered"] == true;
                 cb(self, error.clone().map_or_else(|| Ok(r["value"].clone()), Err));
                 // A page asks for several things at once, and with the machine away each fails seconds after the last.
                 if self.page.shell() && !self.stream_error.is_empty() && self.error == self.stream_error {
@@ -491,7 +494,9 @@ impl State {
         self.reread_drafts();
         self.fetch("/a/v1/hello");
         self.connecting = 4;
+        let away = Rc::new(Cell::new(false));
         for key in ["engine", "server", "config", "setup"] {
+            let away = away.clone();
             self.request("manager:startup", json!([format!("/m/v1/{key}")]), move |s, r| {
                 if s.page != Page::Checking {
                     return;
@@ -508,9 +513,11 @@ impl State {
                     },
                     Err(e) => {
                         s.error = e;
+                        away.set(away.get() || !s.answered);
                         // The machine does not answer: offer the others, with the reason. The other requests would each
-                        // take seconds to fail the same way.
-                        let own_page = s.keyring_locked()
+                        // take seconds to fail the same way. One that answers with an error stays on its page.
+                        let own_page = s.answered
+                            || s.keyring_locked()
                             || s.error.contains(crate::host::PAIR_AGAIN)
                             || s.manager_updating().is_some();
                         if !own_page && list(&s.machines).len() > 1 {
@@ -527,7 +534,7 @@ impl State {
                 if s.connecting == 0 && !s.started {
                     s.started = true;
                     if !s.error.is_empty() {
-                        s.awaited = true;
+                        s.awaited = away.get();
                         return;
                     }
                     let start = s.start_page();
@@ -744,6 +751,32 @@ mod tests {
         assert!(s.error.is_empty() && s.connected);
         status(&mut s, "reconnecting", "Another reason.");
         assert_eq!(s.error, "Another reason.", "a new outage says so again");
+    }
+    #[test]
+    fn a_machine_that_answers_with_an_error_keeps_its_page_and_is_not_opened_again() {
+        let config =
+            json!({"ok":false,"error":"basalt_config.json: stream did not contain valid UTF-8","answered":true});
+        let away = json!({"ok":false,"error":"Connection refused.","answered":false});
+        let read = json!({"ok":true,"value":{}});
+        for (machines, replies, page, waits) in [
+            (json!([{"id":"m"},{"id":"n"}]), [&read, &read, &config, &read], Page::Checking, false),
+            (json!([{"id":"m"}]), [&read, &read, &config, &read], Page::Checking, false),
+            (json!([{"id":"m"}]), [&away, &read, &config, &read], Page::Checking, true),
+            (json!([{"id":"m"},{"id":"n"}]), [&read, &config, &away, &away], Page::Machines, true),
+        ] {
+            let mut s = State::default();
+            s.connect(json!({"id":"m","name":"box"}));
+            s.machines = machines;
+            let sent: Vec<V> = s.outbox.drain(..).filter(|p| p["channel"] == "manager:startup").collect();
+            for (request, reply) in sent.iter().zip(replies) {
+                s.receive(json!({"id":request["id"],"reply":reply}));
+            }
+            assert_eq!(s.page, page);
+            assert!(!s.error.is_empty());
+            s.outbox.clear();
+            s.receive(json!({"event":"stream:status","data":{"state":"open"}}));
+            assert_eq!(s.outbox.iter().any(|p| p["channel"] == "machines:select"), waits);
+        }
     }
     #[test]
     fn sizes_below_a_megabyte_are_kilobytes() {
