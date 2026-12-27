@@ -284,6 +284,19 @@ impl Desktop {
                                 })
                                 .detach();
                             }
+                            if key == "message" {
+                                let typed = ui.s.draft_typed();
+                                cx.spawn_in(w, async move |this, cx| {
+                                    cx.background_executor().timer(std::time::Duration::from_millis(300)).await;
+                                    let _ = this.update_in(cx, |ui, w, cx| {
+                                        ui.s.keep_draft_if(typed);
+                                        if !ui.s.outbox.is_empty() {
+                                            ui.sync(w, cx)
+                                        }
+                                    });
+                                })
+                                .detach();
+                            }
                             if let Some(buddy) = ui.buddy.as_ref().filter(|_| matches!(key, "message" | "salty")) {
                                 let caret = field.read(cx).caret_x();
                                 buddy.update(cx, |b, cx| b.typed(key == "salty", caret, w.scale_factor(), cx));

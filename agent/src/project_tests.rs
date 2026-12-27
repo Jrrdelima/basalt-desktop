@@ -349,3 +349,26 @@ fn only_an_open_request_of_the_latest_question_waits() {
     let task = json!({"role": "tool", "steps": [{"call": {}, "res": null}, {"call": {}, "res": held}]});
     assert!(wait(&[&user, &task]), "a subagent's request");
 }
+
+/// What is typed in a chat and not sent is there after a restart, and goes with the chat.
+#[tokio::test]
+async fn a_draft_outlives_the_agent_and_not_its_chat() {
+    let mut r = Rig::new().await;
+    let turns = json!([{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}]);
+    let folder = json!({"path": r.dirs[0].path()});
+    let id = r.ok(Method::POST, "/chats", json!({"folder": folder, "turns": turns})).await["id"].clone();
+    let chat = format!("/chats/{}", id.as_str().unwrap());
+    let picture = json!([{"name": "a.png", "size": 3, "image": "data:image/png;base64,AAAA"}]);
+    r.ok(Method::PUT, &format!("{chat}/draft"), json!({"text": "half a thought", "files": picture})).await;
+    r.ok(Method::PUT, "/chats/new/draft", json!({"text": "an idea"})).await;
+    r.restart().await;
+    let opened = r.ok(Method::GET, &chat, Value::Null).await;
+    assert_eq!(opened["draft"], json!({"text": "half a thought", "files": picture}));
+    assert_eq!(opened["turns"].as_array().unwrap().len(), 2);
+    assert_eq!(r.ok(Method::GET, "/chats/new/draft", Value::Null).await["text"], "an idea");
+    let listed = r.ok(Method::GET, "/chats", Value::Null).await;
+    assert_eq!(listed["chats"].as_array().unwrap().len(), 1, "a draft is no chat");
+    r.ok(Method::DELETE, &chat, Value::Null).await;
+    let (status, _) = r.call(Method::PUT, &format!("{chat}/draft"), json!({"text": "late"})).await;
+    assert_eq!(status, 404, "a change that arrives after the deletion leaves nothing behind");
+}

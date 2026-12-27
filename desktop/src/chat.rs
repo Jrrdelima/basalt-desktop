@@ -167,8 +167,10 @@ impl State {
             self.new_chat();
         }
     }
-    /// The open chat is left: a message that waits for its reply to end goes on waiting there.
+    /// The open chat is left: what is typed stays with it, and a message that waits for its reply to end goes on
+    /// waiting there.
     pub(crate) fn leave(&mut self) {
+        self.keep_draft();
         let c = &mut self.chat;
         if c.id.is_empty() {
             return;
@@ -216,6 +218,9 @@ impl State {
             s.chat.streaming = v["streaming"] == true;
             s.chat.seq = v["seq"].as_u64().unwrap_or_default();
             s.sync_approval(false);
+            if fresh {
+                s.show_draft(&v["draft"]);
+            }
             if let Some(p) = s.deferred.remove(&id) {
                 s.chat.queued = Some(p.body);
                 if !s.chat.streaming || !p.waiting {
@@ -332,6 +337,9 @@ impl State {
         if i < files.len() {
             files.remove(i);
         }
+        if !salty {
+            self.keep_draft();
+        }
     }
     pub fn send(&mut self, salty: bool) {
         if self.conv(salty).reading_files > 0 {
@@ -371,6 +379,9 @@ impl State {
         if from.is_none() {
             self.fields.remove(if salty { "salty" } else { "message" });
             self.conv_mut(salty).files.clear();
+            if !salty {
+                self.keep_draft();
+            }
         }
         if self.conv(salty).edit.is_some() {
             self.cancel_edit(salty);
@@ -412,6 +423,7 @@ impl State {
                             s.conv_mut(salty).id = text(&v["id"]).into();
                             s.conv_mut(salty).seq = v["seq"].as_u64().unwrap_or_default();
                             if !salty {
+                                s.draft_begun();
                                 s.unfold_for(&s.chat.folder.clone());
                             }
                             s.transmit(salty);
@@ -447,6 +459,9 @@ impl State {
                 .join("\n");
             self.fields.insert(key, draft);
             self.conv_mut(salty).files.splice(..0, list(&v["files"]).iter().cloned());
+            if !salty {
+                self.keep_draft();
+            }
         }
     }
     fn transmit(&mut self, salty: bool) {

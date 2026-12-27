@@ -10,6 +10,7 @@ pub mod composer;
 pub mod context_usage;
 pub mod demo;
 pub mod downloads;
+mod drafts;
 pub mod engine;
 pub mod entry;
 pub mod fit;
