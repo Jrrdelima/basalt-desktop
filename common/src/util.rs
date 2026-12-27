@@ -19,9 +19,25 @@ pub fn read_private(path: &Path) -> std::io::Result<Vec<u8>> {
     match std::fs::read(path) {
         // Only the file's owner may change its list, so another user's file stays unreadable.
         #[cfg(windows)]
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && restrict(path).is_ok() => std::fs::read(path),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            restrict(path).map_err(|why| unrepaired(e, &why))?;
+            std::fs::read(path)
+        }
         read => read,
     }
+}
+
+/// The error for a secret whose access list could not be changed, `why` saying what stopped it. A file made while Basalt
+/// ran as administrator belongs to the administrators, so only a start as administrator can give it back.
+#[cfg(any(windows, test))]
+fn unrepaired(read: std::io::Error, why: &std::io::Error) -> std::io::Error {
+    if why.kind() != std::io::ErrorKind::PermissionDenied {
+        return read;
+    }
+    std::io::Error::new(
+        read.kind(),
+        "Windows does not let you read this file. Start Basalt Desktop once as administrator to repair it.",
+    )
 }
 
 /// [`read_private`] for a secret that is text.
@@ -74,6 +90,16 @@ fn atomic_writes_preserve_existing_temporary_files() {
     write_atomic(&file, b"second").unwrap();
     assert_eq!(std::fs::read(&file).unwrap(), b"second");
     assert_eq!(std::fs::read(&sibling).unwrap(), b"keep");
+}
+
+#[test]
+fn a_secret_that_cannot_be_repaired_says_what_to_do() {
+    use std::io::{Error, ErrorKind};
+    let denied = || Error::from(ErrorKind::PermissionDenied);
+    let told = unrepaired(denied(), &denied());
+    assert_eq!(told.kind(), ErrorKind::PermissionDenied);
+    assert!(told.to_string().ends_with("Start Basalt Desktop once as administrator to repair it."), "{told}");
+    assert_eq!(unrepaired(denied(), &Error::other("x")).to_string(), denied().to_string());
 }
 
 #[cfg(unix)]
