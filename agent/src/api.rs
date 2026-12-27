@@ -23,7 +23,7 @@ use crate::app::{App, Sess};
 use crate::chats::{self, Record};
 use crate::model::Endpoint;
 use crate::projects;
-use crate::runloop::{run, Ctx, Decision, Model, Outcome};
+use crate::runloop::{run, Ctx, Decision, Mode, Model, Outcome};
 use crate::turns::Turns;
 
 type S = State<Arc<App>>;
@@ -111,7 +111,7 @@ async fn change_settings(State(app): S, Json(b): Json<Value>) -> R {
 
 async fn hello() -> Json<Value> {
     Json(
-        json!({"product": "basalt-agent", "version": env!("CARGO_PKG_VERSION"), "os": std::env::consts::OS, "arch": std::env::consts::ARCH, "compact_at": crate::runloop::COMPACT_AT, "summarize_at": crate::compact::SUMMARIZE_AT}),
+        json!({"product": "basalt-agent", "version": env!("CARGO_PKG_VERSION"), "os": std::env::consts::OS, "arch": std::env::consts::ARCH, "compact_at": crate::compact::SHORTEN_AT, "summarize_at": crate::compact::SUMMARIZE_AT}),
     )
 }
 
@@ -285,9 +285,12 @@ struct Send {
     vision: bool,
     #[serde(default)]
     tz_min: i32,
-    /// "auto": edits and commands run without asking; anything else, they wait for the user.
+    /// What runs without asking.
     #[serde(default)]
-    mode: String,
+    mode: Mode,
+    /// Ask nothing new: the reply goes on from what the chat ends with (a tool's result, a notice).
+    #[serde(default)]
+    resume: bool,
 }
 
 /// Answer now: the engine closes the running reply's thinking and goes on to its answer (`POST /v1/answer_now`).
@@ -338,11 +341,24 @@ async fn send(State(app): S, Path(id): Path<String>, Json(b): Json<Send>) -> R {
     let mut registration = app.replies.lock().unwrap();
     let replies =
         registration.as_mut().ok_or_else(|| Bad(StatusCode::SERVICE_UNAVAILABLE, "Agent is closing".into()))?;
-    while replies.try_join_next().is_some() {}
     let s = session(&app, &id)?;
     if s.running.lock().unwrap().is_some() {
         return Err(Bad(StatusCode::CONFLICT, "a reply is already running in this chat".into()));
     }
+    if b.resume {
+        let open = |t: &[Value]| t.last().is_some_and(|t| t["role"] != "assistant" && t["role"] != "summary");
+        if !s.turns.read(open) {
+            return Err(Bad(StatusCode::CONFLICT, "there is nothing to answer in this chat".into()));
+        }
+    } else {
+        question(&app, &s, &b)?;
+    }
+    reply(&app, replies, &s, b)?;
+    Ok(Json(view_head(&app, &s)))
+}
+
+/// Add the question to the chat, in the place of turn `from` and everything after it when it says so.
+fn question(app: &App, s: &Sess, b: &Send) -> Result<(), Bad> {
     let kept = s.turns.read(|t| pictures(&t[..b.from.unwrap_or(t.len()).min(t.len())]));
     if kept + pictures(&[json!({"files": b.files})]) > app.pictures_max.load(std::sync::atomic::Ordering::Relaxed) {
         return Err(Bad(
@@ -359,27 +375,33 @@ async fn send(State(app): S, Path(id): Path<String>, Json(b): Json<Send>) -> R {
     }
     s.turns.push(q);
     s.turns.flush();
-    app.save(&s)?;
+    app.save(s)?;
+    Ok(())
+}
+
+/// Start a reply to what the chat ends with. Every run of a chat starts here.
+fn reply(app: &Arc<App>, replies: &mut tokio::task::JoinSet<()>, s: &Arc<Sess>, b: Send) -> Result<(), Bad> {
+    while replies.try_join_next().is_some() {}
     let salty = b.agent == "salty";
     let settings = app.settings.get();
     // Salty answers with the server's model too, through the same endpoint as the chat, with his own prompt and tools
-    let ep = b.endpoint.clone().ok_or_else(|| "no machine to ask: pair one first".to_string())?;
+    let ep = b.endpoint.ok_or_else(|| "no machine to ask: pair one first".to_string())?;
     let saved = s.folder.lock().unwrap().clone();
-    let folder = if b.agent == "work" { projects::work_folder(&app, &saved)? } else { None };
+    let folder = if b.agent == "work" { projects::work_folder(app, &saved)? } else { None };
     let agent: Option<Agent> = match (b.agent.as_str(), folder) {
         ("salty", _) => Some(agents::salty()),
-        ("work", Some(f)) => Some(agents::work(&f, &app.name, b.mode == "auto", b.vision, &settings)),
+        ("work", Some(f)) => Some(agents::work(&f, &app.name, b.vision, &settings)),
         _ => None,
     };
     let model = Model {
         ep: ep.clone(),
         name: b.model.clone(),
-        think: if salty { None } else { b.think.clone() },
+        think: if salty { None } else { b.think },
         max_context: b.max_context,
         tz_min: b.tz_min,
-        auto: b.mode == "auto",
     };
     let ctx = Ctx::new(app.clone(), model, settings);
+    ctx.set_mode(b.mode);
     s.turns.status(true, false, || *s.running.lock().unwrap() = Some(ctx.clone()));
     let (a, s2) = (app.clone(), s.clone());
     replies.spawn(async move {
@@ -397,7 +419,7 @@ async fn send(State(app): S, Path(id): Path<String>, Json(b): Json<Send>) -> R {
             tokio::spawn(async move { name_chat(&a, &s2, &ep, &b.model).await });
         }
     });
-    Ok(Json(view_head(&app, &s)))
+    Ok(())
 }
 
 fn view_head(app: &App, s: &Sess) -> Value {

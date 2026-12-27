@@ -26,6 +26,7 @@ pub mod picker;
 pub mod preferences;
 pub mod progress;
 pub mod project;
+pub mod queue;
 pub mod recommendation;
 pub mod salty;
 pub mod search;

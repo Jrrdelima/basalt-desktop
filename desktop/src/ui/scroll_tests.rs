@@ -241,7 +241,9 @@ impl Samples {
             );
             return;
         }
-        assert!(at(0, 0.5) < limits.median_ms, "{name}: a frame takes {:.1} ms", at(0, 0.5));
+        // where the system tells it, the time on a processor: a busy computer makes no frame slower than it is
+        let took = if at(5, 0.5) > 0. { at(5, 0.5) } else { at(0, 0.5) };
+        assert!(took < limits.median_ms, "{name}: a frame takes {took:.1} ms");
         for (what, limit) in limits.counts {
             let seen = self.most.get(what).copied().unwrap_or_default();
             assert!(seen <= *limit, "{name}: {seen} {what} in one frame, over {limit}");

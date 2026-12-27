@@ -142,15 +142,24 @@ impl Turns {
         (f(&v), self.seq.load(Ordering::SeqCst))
     }
 
+    /// Send `event` (its `type` and what is its own) as the chat's next one: with the chat, its number, and how the
+    /// chat stands after it. The caller holds the turns, so a snapshot has seen it or has not, never half.
+    fn send(&self, v: &[Value], mut event: Value) {
+        let Some((tx, chat)) = &self.emit else { return };
+        let live = self.live.load(Ordering::SeqCst);
+        event["chat"] = json!(chat);
+        event["seq"] = json!(self.seq.fetch_add(1, Ordering::SeqCst) + 1);
+        event["streaming"] = json!(live);
+        event["waiting"] = json!(live && waiting(v));
+        let _ = tx.send(event);
+    }
+
     /// Change what a status event reports (`change`, under the same lock a snapshot takes) and send the event.
     pub fn status(&self, streaming: bool, stopped: bool, change: impl FnOnce()) {
         let v = self.v.lock().unwrap();
         change();
         self.live.store(streaming, Ordering::SeqCst);
-        let Some((tx, chat)) = &self.emit else { return };
-        let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let _ = tx.send(json!({"type": "status", "chat": chat, "seq": seq, "streaming": streaming, "stopped": stopped,
-                               "waiting": streaming && waiting(&v)}));
+        self.send(&v, json!({"type": "status", "stopped": stopped}));
     }
 
     /// Add a turn; answers its index.
@@ -232,15 +241,10 @@ impl Turns {
     /// Send the pending patch now.
     pub fn flush(&self) {
         self.scheduled.store(false, Ordering::SeqCst);
-        let Some((tx, chat)) = &self.emit else { return };
         let Some(from) = self.dirty.lock().unwrap().take() else { return };
         let v = self.v.lock().unwrap();
         let from = from.min(v.len());
-        let live = self.live.load(Ordering::SeqCst);
-        let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let _ = tx
-            .send(json!({"type": "turns", "chat": chat, "seq": seq, "from": from, "len": v.len(), "turns": &v[from..],
-                   "streaming": live, "waiting": live && waiting(&v)}));
+        self.send(&v, json!({"type": "turns", "from": from, "len": v.len(), "turns": &v[from..]}));
     }
 }
 

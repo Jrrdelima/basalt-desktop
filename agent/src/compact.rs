@@ -14,9 +14,13 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::agents::Agent;
-use crate::runloop::{used_tokens, Ctx};
+use crate::runloop::Ctx;
 use crate::turns::Turns;
 
+/// Shorten long tool results from before the latest question when the context holds this share of the model's maximum.
+pub const SHORTEN_AT: f64 = 0.7;
+/// What a shortened result keeps of its start, in characters.
+const KEEP_CHARS: usize = 300;
 /// Summarize when the context holds this share of the model's maximum. The tool-result shortening at 0.7 has had its
 /// chance by then, and 15% stays free for the summary request's own prompt, the next reply and the next tool result.
 pub const SUMMARIZE_AT: f64 = 0.85;
@@ -84,6 +88,52 @@ pub fn carried(summary: &str) -> String {
         "The conversation so far was long, so its first part is replaced by this summary. The messages that follow are \
          word for word.\n\n{summary}"
     )
+}
+
+/// The context the conversation used at its last round, as the server counted it (0 before any round).
+pub fn used_tokens(turns: &[Value]) -> u64 {
+    turns
+        .iter()
+        .rev()
+        .find(|t| t["usage"].is_object())
+        .map_or(0, |t| t["usage"]["prompt"].as_u64().unwrap_or(0) + t["usage"]["completion"].as_u64().unwrap_or(0))
+}
+
+/// Shorten long tool results from before the latest question, once, when the last round used more than SHORTEN_AT of
+/// the context. Everything after the cut point is sent as before, so the server's cache holds from the next round on.
+pub fn shorten(turns: &Arc<Turns>, max_context: u64) -> usize {
+    // turns before a summary are not sent, and the count from before it no longer holds
+    let from = turns.read(|t| last_marker(t).map_or(0, |i| i + 1));
+    if max_context == 0 || (turns.read(|t| used_tokens(&t[from..])) as f64) < SHORTEN_AT * max_context as f64 {
+        return 0;
+    }
+    let last_user = turns.read(|t| t.iter().rposition(|x| x["role"] == "user")).unwrap_or(0);
+    let n = std::sync::atomic::AtomicUsize::new(0);
+    turns.each(|i, t| {
+        if i < from || i >= last_user || t["role"] != "tool" || t["compacted"] == true {
+            return false;
+        }
+        let text = t["content"].as_str().unwrap_or("").to_string();
+        // a picture's result is one short line; what goes is the picture, which the step on screen keeps
+        if t["image"].as_str().is_some_and(|i| !i.is_empty()) {
+            t["content"] = json!(format!(
+                "{}\n[picture removed to save context; call view_image again to see it]",
+                text.replacen("attached below", "shown earlier", 1)
+            ));
+            t["compacted"] = json!(true);
+            n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return true;
+        }
+        if text.chars().count() <= KEEP_CHARS * 2 {
+            return false;
+        }
+        let head: String = text.chars().take(KEEP_CHARS).collect();
+        t["content"] = json!(format!("{head}\n[shortened to save context; call the tool again for the rest]"));
+        t["compacted"] = json!(true);
+        n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        true
+    });
+    n.into_inner()
 }
 
 fn chars_of(t: &Value) -> usize {
@@ -208,6 +258,7 @@ fn lines(turns: &[Value], cap: usize) -> Vec<String> {
                 }
             }
             "tool" => out.push(format!("Result: {}", cut(content))),
+            "notice" => out.push(format!("Notice: {}", cut(content))),
             _ => {}
         }
     }
@@ -279,7 +330,7 @@ async fn ask_chat(
     sent.push(json!({"role": "user", "content": format!("{ASK} Use at most {words} words.")}));
     let model = &ctx.model;
     let mut body = json!({"model": model.name, "messages": sent, "max_tokens": tokens, "stream": false});
-    crate::runloop::think_fields(&mut body, model.think.as_ref());
+    crate::stream::think_fields(&mut body, model.think.as_ref());
     if let Some(a) = agent {
         body["tools"] = json!(a.tools);
         body["tool_choice"] = json!("auto");
@@ -325,7 +376,7 @@ pub async fn summarize_if_needed(
     let mut found = None;
     if room >= MIN_ANSWER {
         let tokens = budget(max).min(room);
-        let sent = turns.read(|t| crate::runloop::outgoing(t, agent, state));
+        let sent = turns.read(|t| crate::sent::outgoing(t, agent, state));
         // a model that runs past its limit gets one more try, asked for half the words
         let mut r = ask_chat(ctx, sent.clone(), agent, tokens, tokens * 2 / 5).await;
         if r.as_ref().is_err_and(|e| e == TOO_LONG) {
@@ -393,7 +444,8 @@ pub async fn summarize_if_needed(
 mod tests {
     use super::*;
     use crate::loop_tests::{rig, text_reply};
-    use crate::runloop::{messages, run, Outcome};
+    use crate::runloop::{run, Outcome};
+    use crate::sent::messages;
 
     fn user(text: &str) -> Value {
         json!({"role": "user", "content": text})
@@ -731,7 +783,7 @@ mod tests {
     async fn a_question_that_fills_the_context_is_summarized_mid_turn_and_again_later() {
         let r = rig4k(vec![&text_reply("one"), &text_reply("two")]).await;
         let f = r.app.work.add(r.dir.path().to_str().unwrap()).unwrap();
-        let agent = crate::agents::work(&f, "box", false, false, &Default::default());
+        let agent = crate::agents::work(&f, "box", false, &Default::default());
         for x in agentic(8, 3500) {
             r.turns.push(x);
         }
@@ -791,7 +843,7 @@ mod tests {
     async fn the_summary_is_asked_of_the_chat_itself_so_the_engines_cache_holds() {
         let r = rig4k(vec![&text_reply("fine")]).await;
         let f = r.app.work.add(r.dir.path().to_str().unwrap()).unwrap();
-        let agent = crate::agents::work(&f, "box", false, false, &Default::default());
+        let agent = crate::agents::work(&f, "box", false, &Default::default());
         for x in chat(5, 3400).into_iter().chain([user("Q6 now")]) {
             r.turns.push(x);
         }

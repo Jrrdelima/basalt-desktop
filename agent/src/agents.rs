@@ -118,10 +118,10 @@ pub fn agents_md_of(f: &Folder) -> Option<String> {
     Some(text)
 }
 
-/// The workspace agent in folder `f`; with `auto`, its edits and commands run without waiting for the user; with
-/// `vision` (the model takes images), it can look at the folder's images. The settings set its rounds, whether it has
+/// The workspace agent in folder `f`; with `vision` (the model takes images), it can look at the folder's images. The
+/// prompt is the same in every mode: a chat that changes its mode keeps the engine's cache. The settings set its rounds, whether it has
 /// subagents and the instructions added to its prompt.
-pub fn work(f: &Folder, machine: &str, auto: bool, vision: bool, st: &Settings) -> Agent {
+pub fn work(f: &Folder, machine: &str, vision: bool, st: &Settings) -> Agent {
     let prompt = [
         vec![
             "You are a coding assistant working in a folder on the user's computer, inside Basalt Desktop.".to_string(),
@@ -132,11 +132,7 @@ pub fn work(f: &Folder, machine: &str, auto: bool, vision: bool, st: &Settings) 
             } else {
                 "Reads and searches you call together run at the same time.".into()
             },
-            if auto {
-                "Edits and commands run as you make them, and git keeps every change for the user to review.".into()
-            } else {
-                "Edits and commands wait for the user's approval. If the user denies one, do not retry it the same way; ask what they want instead.".into()
-            },
+            "The user decides whether edits and commands run at once or wait for approval. If the user denies one, do not retry it the same way; ask what they want instead.".into(),
             "The app shows the folder's files in its Files panel, images included: a file you write or edit opens there as you save it. Point the user to it; never tell them to open a file in a browser or an image viewer.".into(),
             if vision {
                 "You can look at images in the folder with view_image, including ones you just wrote, to check your work.".into()
@@ -171,7 +167,7 @@ pub fn work(f: &Folder, machine: &str, auto: bool, vision: bool, st: &Settings) 
 
 /// The subagent the task tool starts: the folder's read tools and a prompt to report back; with the settings' "Subagents
 /// can edit" it also has write, edit and run, which ask the user like the assistant's do.
-pub fn subagent(f: &Folder, st: &Settings, auto: bool) -> Agent {
+pub fn subagent(f: &Folder, st: &Settings) -> Agent {
     let edits = st.subagents_edit;
     let prompt = [
         vec![
@@ -181,12 +177,10 @@ pub fn subagent(f: &Folder, st: &Settings, auto: bool) -> Agent {
             } else {
                 "You can list, search and read files, not change them. Answer with what you found: the files and lines that matter, and short quotes. Be brief.".to_string()
             },
-            if !edits {
-                String::new()
-            } else if auto {
-                "Edits and commands run as you make them, and git keeps every change for the user to review.".into()
+            if edits {
+                "The user decides whether edits and commands run at once or wait for approval. If the user denies one, do not retry it the same way; say so in your answer.".into()
             } else {
-                "Edits and commands wait for the user's approval. If the user denies one, do not retry it the same way; say so in your answer.".into()
+                String::new()
             },
         ],
         instructions(f, st, edits),
@@ -299,4 +293,21 @@ pub fn salty() -> Agent {
         last_round: SALTY_LAST_ROUND,
         kind: Kind::Salty,
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Everything here is read before the first word of every chat, and a context can be as small as 8,000 tokens:
+    /// whoever raises these numbers says why in the commit.
+    #[test]
+    fn the_prompt_and_the_tools_stay_small() {
+        let f = Folder { id: "f".into(), path: "/p".into(), name: "p".into(), allow: vec![] };
+        let a = work(&f, "box", true, &Settings::default());
+        let tools: usize = a.tools.iter().map(|t| t.to_string().len()).sum();
+        assert!(a.prompt.len() <= PROMPT && tools <= TOOLS, "prompt {}, tools {tools}", a.prompt.len());
+    }
+    const PROMPT: usize = 1500;
+    const TOOLS: usize = 3500;
 }

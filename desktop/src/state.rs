@@ -112,7 +112,7 @@ pub struct State {
     /// Every chat the Agent has told this app about, as of the last event seen.
     pub(crate) live: HashMap<String, crate::groups::Live>,
     /// What was typed in chats that are no longer open.
-    pub(crate) deferred: HashMap<String, crate::chat::Deferred>,
+    pub(crate) deferred: HashMap<String, crate::queue::Deferred>,
     /// The chat being read from the Agent.
     pub(crate) opening: Option<crate::chat::Opening>,
     pub(crate) opened: u64,

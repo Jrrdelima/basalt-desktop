@@ -18,7 +18,7 @@ const PROMPT_MAX: usize = 20_000;
 const TIMEOUT_MAX: u64 = 7 * 86_400;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Settings {
     /// Tool rounds the assistant gets per message; 0 is no limit.
     pub tool_rounds: u32,
@@ -79,6 +79,8 @@ impl Settings {
     }
 }
 
+/// The settings file. It holds only what differs from the defaults, and a key this version does not know is passed over:
+/// an older or newer version still starts with it.
 pub struct SettingsStore {
     file: PathBuf,
     cur: Mutex<Settings>,
@@ -110,11 +112,16 @@ impl SettingsStore {
             return Err("send the settings to change as an object".into());
         };
         for (k, x) in from {
-            to.insert(k.clone(), x.clone());
+            *to.get_mut(k).ok_or_else(|| format!("there is no setting {k}"))? = x.clone();
         }
         let next: Settings = serde_json::from_value(v).map_err(|e| e.to_string())?;
         next.check()?;
-        write_atomic(&self.file, serde_json::to_string_pretty(&next).map_err(|e| e.to_string())?.as_bytes())?;
+        let mut kept = serde_json::to_value(&next).map_err(|e| e.to_string())?;
+        let plain = serde_json::to_value(Settings::default()).map_err(|e| e.to_string())?;
+        if let Some(o) = kept.as_object_mut() {
+            o.retain(|k, x| *x != plain[k.as_str()]);
+        }
+        write_atomic(&self.file, serde_json::to_string_pretty(&kept).map_err(|e| e.to_string())?.as_bytes())?;
         *cur = next.clone();
         Ok(next)
     }
@@ -155,7 +162,13 @@ mod tests {
         assert!(store.patch(&json!({"tool_rounds": -1})).is_err());
         assert!(store.patch(&json!({"nonsense": 1})).is_err());
         assert_eq!(store.get().tool_rounds, 30);
-        let again = SettingsStore::load(file).unwrap();
+        let again = SettingsStore::load(file.clone()).unwrap();
         assert_eq!(again.get(), s);
+        // the file names only what the user changed, and a key from another version does not keep the agent from starting
+        let mut kept: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(kept, json!({"tool_rounds": 30, "subagents_edit": true, "system_prompt": "Reply in French."}));
+        kept["from_another_version"] = json!(1);
+        std::fs::write(&file, kept.to_string()).unwrap();
+        assert_eq!(SettingsStore::load(file).unwrap().get(), s);
     }
 }

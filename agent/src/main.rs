@@ -15,11 +15,14 @@ mod paths;
 #[cfg(test)]
 mod project_tests;
 mod projects;
+mod results;
 mod runloop;
 mod salty;
+mod sent;
 mod settings;
 #[cfg(test)]
 mod settings_tests;
+mod stream;
 mod title;
 mod tools;
 mod turns;

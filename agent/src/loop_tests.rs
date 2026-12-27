@@ -10,10 +10,13 @@ use serde_json::{json, Value};
 
 use crate::agents;
 use crate::app::App;
+use crate::compact::shorten;
 use crate::model::{Endpoint, CUT_OFF};
 use crate::paths::Paths;
-use crate::runloop::{compact, messages, run, think_fields, Ctx, Decision, Model, Outcome, Think};
+use crate::runloop::{run, Ctx, Decision, Mode, Model, Outcome, Think};
+use crate::sent::messages;
 use crate::settings::Settings;
+use crate::stream::think_fields;
 use crate::turns::Turns;
 
 pub(crate) type Script = Arc<Mutex<(Vec<String>, Vec<Value>)>>;
@@ -185,7 +188,7 @@ pub(crate) async fn rig(replies: Vec<&str>) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.txt"), "old\n").unwrap();
     let app = App::new(Paths::new(data.path().to_path_buf(), None), "box".into(), "tok".into()).unwrap();
-    let model = Model { ep, name: "m".into(), think: None, max_context: 1000, tz_min: 0, auto: false };
+    let model = Model { ep, name: "m".into(), think: None, max_context: 1000, tz_min: 0 };
     let ctx = Ctx::new(app.clone(), model, Settings::default());
     let turns = Turns::new(vec![json!({"role": "user", "content": "go"})], None);
     Rig { app, ctx, turns, dir, script, _data: data }
@@ -193,7 +196,7 @@ pub(crate) async fn rig(replies: Vec<&str>) -> Rig {
 
 fn work_agent(r: &Rig) -> agents::Agent {
     let f = r.app.work.add(r.dir.path().to_str().unwrap()).unwrap();
-    agents::work(&f, "box", r.ctx.model.auto, false, &Settings::default())
+    agents::work(&f, "box", false, &Settings::default())
 }
 
 #[tokio::test]
@@ -225,6 +228,34 @@ async fn a_tool_round_then_an_answer() {
         ["system", "user", "assistant", "tool", "tool"]
     );
     assert_eq!((m[3]["tool_call_id"].as_str(), m[4]["tool_call_id"].as_str()), (Some("c1"), Some("c2")));
+}
+
+/// Plan mode holds whatever the model tries, and the start of what it reads is the same in every mode.
+#[tokio::test]
+async fn plan_mode_refuses_writes_and_asks_for_a_command_that_is_always_allowed() {
+    let calls =
+        call_reply(&[("w1", "write", r#"{"path":"b.txt","content":"x"}"#), ("r1", "run", r#"{"command":"echo hi"}"#)]);
+    let r = rig(vec![&calls, &text_reply("ok")]).await;
+    let agent = work_agent(&r);
+    let folder = r.app.work.folders()[0].id.clone();
+    r.app.work.allow(&folder, "echo hi").unwrap();
+    r.ctx.set_mode(Mode::Plan);
+    let (ctx, turns) = (r.ctx.clone(), r.turns.clone());
+    let task = tokio::spawn(async move { run(&ctx, &turns, Some(&agent), true).await });
+    let id = loop {
+        if let Some(id) = r.turns.snapshot().iter().find_map(|t| t["pending"]["id"].as_str().map(String::from)) {
+            break id;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    // the user goes over to Auto meanwhile: what is held still waits for its answer
+    r.ctx.set_mode(Mode::Auto);
+    assert!(r.ctx.decide(&id, Decision::no()));
+    assert_eq!(task.await.unwrap(), Outcome::Done);
+    let t = r.turns.snapshot();
+    assert!(t[2]["content"].as_str().unwrap().starts_with("Error: write is not available in plan mode"), "{}", t[2]);
+    assert_eq!(t[3]["content"], "The user denied this command.");
+    assert!(!r.dir.path().join("b.txt").exists());
 }
 
 /// The engine sends a tool call in one go, so the time between its pieces says nothing about how fast it was written.
@@ -330,8 +361,8 @@ async fn a_write_is_planned_like_an_edit_and_reads_as_wrote() {
 async fn auto_mode_runs_a_command_and_streams_its_output_into_the_step() {
     let cmd = if cfg!(windows) { "echo 3 passed" } else { "echo 'test result: ok. 3 passed; 0 failed'" };
     let call = call_reply(&[("r1", "run", &json!({"command": cmd}).to_string())]);
-    let mut r = rig(vec![&call, &text_reply("ok")]).await;
-    r.ctx = Ctx::new(r.app.clone(), Model { auto: true, ..r.ctx.model.clone() }, Settings::default());
+    let r = rig(vec![&call, &text_reply("ok")]).await;
+    r.ctx.set_mode(Mode::Auto);
     let agent = work_agent(&r);
     assert_eq!(run(&r.ctx, &r.turns, Some(&agent), true).await, Outcome::Done);
     let t = r.turns.snapshot();
@@ -345,8 +376,8 @@ async fn auto_mode_runs_a_command_and_streams_its_output_into_the_step() {
 #[tokio::test]
 async fn stopping_ends_a_running_command_and_the_step_shows_it_stopped() {
     let call = call_reply(&[("r1", "run", r#"{"command":"echo started; sleep 1000"}"#)]);
-    let mut r = rig(vec![&call, &text_reply("never")]).await;
-    r.ctx = Ctx::new(r.app.clone(), Model { auto: true, ..r.ctx.model.clone() }, Settings::default());
+    let r = rig(vec![&call, &text_reply("never")]).await;
+    r.ctx.set_mode(Mode::Auto);
     let agent = work_agent(&r);
     let (ctx, turns) = (r.ctx.clone(), r.turns.clone());
     let task = tokio::spawn(async move { run(&ctx, &turns, Some(&agent), true).await });
@@ -499,29 +530,29 @@ async fn compaction_shortens_old_results_once_the_context_fills() {
         ],
         None,
     );
-    assert_eq!(compact(&turns, 10_000), 0);
-    assert_eq!(compact(&turns, 1000), 1);
+    assert_eq!(shorten(&turns, 10_000), 0);
+    assert_eq!(shorten(&turns, 1000), 1);
     let t = turns.snapshot();
     assert_eq!(t[2]["compacted"], true);
     assert!(t[2]["content"].as_str().unwrap().ends_with("call the tool again for the rest]"));
     assert_eq!(t[4]["content"].as_str().unwrap().len(), 2000);
-    assert_eq!(compact(&turns, 1000), 0);
+    assert_eq!(shorten(&turns, 1000), 0);
 }
 
 #[test]
 fn a_question_goes_with_its_files_as_fenced_text_and_image_parts() {
     let t = json!({"role": "user", "content": "look", "files": [{"name": "a.py", "size": 4, "text": "x=1"}]});
-    assert_eq!(crate::runloop::user_content(&t), json!("look\n\na.py:\n```\nx=1\n```"));
+    assert_eq!(crate::sent::user_content(&t), json!("look\n\na.py:\n```\nx=1\n```"));
     let t = json!({"role": "user", "content": "look", "files": [{"name": "a.py", "text": "x=1"}, {"name": "s.png", "image": "data:image/png;base64,AAA"}]});
     assert_eq!(
-        crate::runloop::user_content(&t),
+        crate::sent::user_content(&t),
         json!([{"type": "text", "text": "look\n\na.py:\n```\nx=1\n```"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}}])
     );
 }
 
 #[test]
 fn results_read_as_the_model_and_the_row_expect() {
-    use crate::tools::describe;
+    use crate::results::describe;
     assert_eq!(
         describe("search", &json!({"hits": [{"path": "a.ts", "line": 3, "text": "legend"}]})),
         ("a.ts:3: legend".into(), "1 match".into())
@@ -646,7 +677,7 @@ async fn the_api_runs_a_chat_end_to_end() {
     assert_eq!(c.get(format!("{base}/a/v1/hello")).send().await.unwrap().status(), 401);
     // the agent says where it starts shortening old tool results, for the composer's context ring
     let hello: Value = call(reqwest::Method::GET, "/a/v1/hello").send().await.unwrap().json().await.unwrap();
-    assert_eq!(hello["compact_at"], json!(crate::runloop::COMPACT_AT));
+    assert_eq!(hello["compact_at"], json!(crate::compact::SHORTEN_AT));
 
     let made: Value =
         call(reqwest::Method::POST, "/a/v1/chats").json(&json!({})).send().await.unwrap().json().await.unwrap();
@@ -1020,11 +1051,8 @@ async fn stop_closes_the_engine_request_whether_it_answered_yet_or_not() {
         let data = tempfile::tempdir().unwrap();
         let a = App::new(Paths::new(data.path().to_path_buf(), None), "box".into(), "tok".into()).unwrap();
         let ep = Endpoint { host: "127.0.0.1".into(), port, fingerprint: None, token: "t".into() };
-        let ctx = Ctx::new(
-            a,
-            Model { ep, name: "m".into(), think: None, max_context: 1000, tz_min: 0, auto: false },
-            Settings::default(),
-        );
+        let ctx =
+            Ctx::new(a, Model { ep, name: "m".into(), think: None, max_context: 1000, tz_min: 0 }, Settings::default());
         let turns = Turns::new(vec![json!({"role": "user", "content": "go"})], None);
         let (c, t) = (ctx.clone(), turns.clone());
         let task = tokio::spawn(async move { run(&c, &t, None, true).await });
@@ -1058,14 +1086,12 @@ fn tool_names(a: &agents::Agent) -> Vec<String> {
 async fn view_image_is_offered_only_to_a_model_that_takes_images() {
     let r = rig(vec![]).await;
     let f = r.app.work.add(r.dir.path().to_str().unwrap()).unwrap();
-    assert!(
-        !tool_names(&agents::work(&f, "box", false, false, &Settings::default())).contains(&"view_image".to_string())
-    );
-    let with = agents::work(&f, "box", false, true, &Settings::default());
+    assert!(!tool_names(&agents::work(&f, "box", false, &Settings::default())).contains(&"view_image".to_string()));
+    let with = agents::work(&f, "box", true, &Settings::default());
     assert!(tool_names(&with).contains(&"view_image".to_string()));
     assert!(with.prompt.contains("view_image"));
-    assert!(!agents::work(&f, "box", false, false, &Settings::default()).prompt.contains("view_image"));
-    assert!(!tool_names(&agents::subagent(&f, &Settings::default(), false)).contains(&"view_image".to_string()));
+    assert!(!agents::work(&f, "box", false, &Settings::default()).prompt.contains("view_image"));
+    assert!(!tool_names(&agents::subagent(&f, &Settings::default())).contains(&"view_image".to_string()));
     assert!(!tool_names(&agents::salty()).contains(&"view_image".to_string()));
 }
 
@@ -1073,7 +1099,7 @@ async fn view_image_is_offered_only_to_a_model_that_takes_images() {
 async fn the_coding_agent_has_write_and_edit_as_two_tools() {
     let r = rig(vec![]).await;
     let f = r.app.work.add(r.dir.path().to_str().unwrap()).unwrap();
-    let a = agents::work(&f, "box", false, false, &Settings::default());
+    let a = agents::work(&f, "box", false, &Settings::default());
     let folder = format!("The folder is {}. ", f.path.display());
     assert!(a.prompt.contains(&folder), "nothing that reads as part of the path follows it: {}", a.prompt);
     let names = tool_names(&a);
@@ -1083,7 +1109,7 @@ async fn the_coding_agent_has_write_and_edit_as_two_tools() {
     };
     assert_eq!(req("write"), json!(["path", "content"]));
     assert_eq!(req("edit"), json!(["path", "old", "new"]));
-    assert!(!tool_names(&agents::subagent(&f, &Settings::default(), false)).contains(&"write".to_string()));
+    assert!(!tool_names(&agents::subagent(&f, &Settings::default())).contains(&"write".to_string()));
 }
 
 #[tokio::test]
@@ -1104,7 +1130,7 @@ async fn a_viewed_image_goes_to_the_model_in_its_tool_result() {
     let r = rig(vec![&call, &text_reply("I see blue")]).await;
     png_file(r.dir.path(), "big.png", 3000, 1000);
     let f = r.app.work.add(r.dir.path().to_str().unwrap()).unwrap();
-    let agent = agents::work(&f, "box", false, true, &Settings::default());
+    let agent = agents::work(&f, "box", true, &Settings::default());
     assert_eq!(run(&r.ctx, &r.turns, Some(&agent), true).await, Outcome::Done);
     let t = r.turns.snapshot();
     assert_eq!(t[2]["content"], "Image attached below: big.png (1568\u{d7}523, scaled down from 3000\u{d7}1000)");
@@ -1136,17 +1162,17 @@ fn an_old_image_result_is_shortened_to_its_line_and_its_picture_is_not_sent_agai
         None,
     );
     let f = crate::work::Folder { id: "f".into(), path: ".".into(), name: "x".into(), allow: vec![] };
-    let a = agents::work(&f, "box", false, true, &Settings::default());
+    let a = agents::work(&f, "box", true, &Settings::default());
     let before = turns.read(|t| messages(t, Some(&a)));
     assert_eq!(before.iter().filter(|m| m["role"] == "tool" && m["content"].is_array()).count(), 1);
-    assert_eq!(compact(&turns, 1000), 1);
+    assert_eq!(shorten(&turns, 1000), 1);
     let t = turns.snapshot();
     assert_eq!(t[2]["compacted"], true);
     assert!(t[2]["content"].as_str().unwrap().starts_with("Image shown earlier: p.png (4\u{d7}4)"));
     assert_eq!(t[2]["image"], "data:image/png;base64,AAA", "the step on screen keeps its thumbnail");
     let after = turns.read(|t| messages(t, Some(&a)));
     assert!(after.iter().all(|m| !m["content"].is_array()), "the picture is gone from what is sent");
-    assert_eq!(compact(&turns, 1000), 0);
+    assert_eq!(shorten(&turns, 1000), 0);
 }
 
 /// The check set's "Can Qwen 4 use images?": the docs name the vision setting and its dynamic mode, and the live state

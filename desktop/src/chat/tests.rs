@@ -1,0 +1,313 @@
+use super::*;
+#[test]
+fn stopped_reply_restores_queue_ahead_of_the_new_draft() {
+    let mut s = State::default();
+    s.chat.id = "c".into();
+    s.chat.streaming = true;
+    s.chat.queued = Some(json!({"text":"queued","files":[{"name":"old"}]}));
+    s.chat.files.push(json!({"name":"new"}));
+    s.fields.insert("message", "draft".into());
+    s.agent_event(&json!({"type":"status","chat":"c","streaming":false,"stopped":true}));
+    assert_eq!(s.field("message"), "queued\ndraft");
+    assert_eq!(s.chat.files.len(), 2);
+    assert_eq!(s.chat.files[0]["name"], "old");
+    assert!(s.chat.queued.is_none());
+}
+#[test]
+fn follow_only_new_successful_writes_and_respect_other_panels() {
+    let mut s = State::default();
+    s.chat.id = "c".into();
+    s.chat.folder = json!({"id":"f"});
+    s.page = Page::Chat;
+    let patch = |id, content| json!({"type":"turns","chat":"c","from":0,"len":1,"turns":[{"role":"tool","tool_call_id":id,"edit":{"path":"a.rs"},"content":content}]});
+    s.agent_event(&patch("1", "Error writing"));
+    assert!(s.outbox.is_empty());
+    s.panel = Panel::Changes;
+    s.agent_event(&patch("2", "ok"));
+    s.panel = Panel::Closed;
+    s.agent_event(&patch("2", "ok"));
+    assert!(s.outbox.is_empty());
+    s.agent_event(&patch("3", "ok"));
+    s.agent_event(&patch("3", "ok"));
+    assert_eq!(s.outbox.len(), 1);
+    assert_eq!(s.field("view-path"), "a.rs");
+}
+#[test]
+fn patches_replace_only_the_changed_tail() {
+    let mut t = vec![json!(1), json!(2)];
+    assert!(patch(&mut t, &json!({"from":1,"len":3,"turns":[3,4]})));
+    assert_eq!(t, vec![json!(1), json!(3), json!(4)]);
+    assert!(!patch(&mut t, &json!({"from":6,"len":7,"turns":[1]})));
+}
+#[test]
+fn held_tools_include_workers_and_never_answer_twice() {
+    let mut s = State::default();
+    s.chat.id = "c".into();
+    s.chat.turns = vec![json!({"role":"tool","steps":[{"res":{"role":"tool","pending":{"id":"one"}}}]})];
+    s.decide(false, "one".into(), false, None);
+    s.decide(false, "one".into(), true, None);
+    assert_eq!(s.outbox.len(), 1);
+    assert_eq!(s.outbox[0]["args"][2]["approve"], false);
+}
+fn requests(s: &State) -> Vec<String> {
+    let line = |r: &V| format!("{} {}", r["args"][0].as_str().unwrap_or_default(), text(&r["args"][1]));
+    let reloads = ["GET /a/v1/chats", "GET /a/v1/folders"];
+    s.outbox.iter().map(line).filter(|r| !reloads.contains(&r.as_str())).collect()
+}
+/// Answer the oldest request that asked for `route` with `value`.
+fn answer(s: &mut State, route: &str, value: V) {
+    let at = s.outbox.iter().position(|r| r["args"][1] == route).unwrap_or_else(|| panic!("no request for {route}"));
+    let id = s.outbox.remove(at)["id"].clone();
+    s.receive(json!({"id":id,"reply":{"ok":true,"value":value}}));
+}
+fn ready(s: &mut State) {
+    s.server = json!({"state":"running"});
+    s.frame = json!({"models":[{"id":"ready","status":{"value":"loaded"}}]});
+}
+fn status(chat: &str, seq: u64, streaming: bool) -> V {
+    json!({"type":"status","chat":chat,"seq":seq,"streaming":streaming})
+}
+fn say(chat: &str, seq: u64, content: &str) -> V {
+    json!({"type":"turns","chat":chat,"seq":seq,"from":1,"len":2,"turns":[{"role":"assistant","content":content}]})
+}
+fn snapshot(id: &str, seq: u64, streaming: bool, content: &str) -> V {
+    let turns = [json!({"role":"user","content":"q"}), json!({"role":"assistant","content":content})];
+    json!({"id":id,"title":"T","folder":{"id":"f"},"turns":turns,"streaming":streaming,"seq":seq})
+}
+#[test]
+fn opening_another_chat_or_a_new_one_never_stops_a_reply() {
+    let mut s = State::default();
+    s.chat.id = "a".into();
+    s.chat.streaming = true;
+    s.open_chat("b".into());
+    answer(&mut s, "/a/v1/chats/b", snapshot("b", 0, false, "x"));
+    s.open_chat(String::new());
+    assert!(!requests(&s).iter().any(|r| r.ends_with("/stop")), "{:?}", requests(&s));
+}
+#[test]
+fn a_reply_that_ends_while_its_chat_is_being_reopened_leaves_the_composer_usable() {
+    let mut s = State::default();
+    s.chat.id = "a".into();
+    s.chat.streaming = true;
+    s.open_chat("b".into());
+    answer(&mut s, "/a/v1/chats/b", snapshot("b", 0, false, "x"));
+    s.open_chat("a".into());
+    // The end of the reply reaches the app before the answer that was read while it still ran.
+    s.agent_event(&status("a", 6, false));
+    answer(&mut s, "/a/v1/chats/a", snapshot("a", 5, true, "ab"));
+    assert!(!s.chat.streaming);
+    assert_eq!(s.chat.id, "a");
+}
+#[test]
+fn coming_back_continues_the_live_text_without_loss_or_repeats() {
+    let mut s = State::default();
+    s.chat.id = "b".into();
+    s.open_chat("a".into());
+    // before the snapshot (stale), after it, and the end
+    s.agent_event(&say("a", 4, "a"));
+    s.agent_event(&say("a", 6, "abc"));
+    s.agent_event(&say("a", 7, "abcd"));
+    answer(&mut s, "/a/v1/chats/a", snapshot("a", 5, true, "ab"));
+    assert_eq!(s.chat.turns.len(), 2);
+    assert_eq!(s.chat.turns[1]["content"], "abcd");
+    assert!(s.chat.streaming);
+    // a duplicate or an old patch never takes text back
+    s.agent_event(&say("a", 6, "abc"));
+    assert_eq!(s.chat.turns[1]["content"], "abcd");
+    s.agent_event(&say("a", 8, "abcde"));
+    s.agent_event(&status("a", 9, false));
+    assert_eq!(s.chat.turns[1]["content"], "abcde");
+    assert!(!s.chat.streaming);
+}
+#[test]
+fn a_missed_event_reads_the_chat_again() {
+    let mut s = State::default();
+    s.chat.id = "a".into();
+    s.chat.streaming = true;
+    s.open_chat("b".into());
+    answer(&mut s, "/a/v1/chats/b", snapshot("b", 0, false, "x"));
+    s.open_chat("a".into());
+    answer(&mut s, "/a/v1/chats/a", snapshot("a", 5, true, "ab"));
+    s.agent_event(&say("a", 6, "abc"));
+    // 7 is lost
+    s.agent_event(&say("a", 8, "abcde"));
+    assert_eq!(requests(&s), ["GET /a/v1/chats/a"]);
+    s.agent_event(&status("a", 9, false));
+    answer(&mut s, "/a/v1/chats/a", snapshot("a", 8, true, "abcde"));
+    assert_eq!(s.chat.turns[1]["content"], "abcde");
+    assert!(!s.chat.streaming, "the end that came while it was read is applied after");
+}
+#[test]
+fn a_new_connection_to_the_agent_reads_the_open_chat_again() {
+    let mut s = State::default();
+    s.chat.id = "a".into();
+    s.chat.streaming = true;
+    // the Agent stopped and came back: its replies are gone
+    s.agent_event(&json!({"type":"resync"}));
+    assert!(requests(&s).contains(&"GET /a/v1/chats/a".to_string()), "{:?}", requests(&s));
+    answer(&mut s, "/a/v1/chats/a", snapshot("a", 0, false, "ab"));
+    assert!(!s.chat.streaming);
+    assert_eq!(s.chat.turns[1]["content"], "ab");
+}
+#[test]
+fn switching_chats_keeps_the_screen_until_the_other_one_is_read() {
+    let mut s = State::default();
+    s.chat.id = "a".into();
+    s.chat.turns = vec![json!({"role":"user","content":"q"})];
+    s.open_chat("b".into());
+    assert_eq!((s.chat.id.as_str(), s.chat.turns.len()), ("a", 1));
+    answer(&mut s, "/a/v1/chats/b", snapshot("b", 0, false, "x"));
+    assert_eq!((s.chat.id.as_str(), s.chat.turns.len()), ("b", 2));
+    // two clicks in a row: the one read last wins, an older answer is dropped
+    s.open_chat("c".into());
+    s.open_chat("a".into());
+    answer(&mut s, "/a/v1/chats/c", snapshot("c", 0, false, "x"));
+    assert_eq!(s.chat.id, "b");
+    answer(&mut s, "/a/v1/chats/a", snapshot("a", 0, false, "x"));
+    assert_eq!(s.chat.id, "a");
+    // a click on the chat that is open drops a pending switch
+    s.open_chat("b".into());
+    s.open_chat("a".into());
+    answer(&mut s, "/a/v1/chats/b", snapshot("b", 0, false, "x"));
+    assert_eq!(s.chat.id, "a");
+}
+#[test]
+fn a_queued_message_is_sent_when_its_chat_ends_in_the_background() {
+    let mut s = State::default();
+    ready(&mut s);
+    s.chat.id = "a".into();
+    s.chat.streaming = true;
+    s.chat.queued = Some(json!({"text":"next","files":[],"agent":"work"}));
+    s.open_chat("b".into());
+    answer(&mut s, "/a/v1/chats/b", snapshot("b", 0, false, "x"));
+    assert!(requests(&s).is_empty(), "{:?}", requests(&s));
+    s.agent_event(&status("a", 3, false));
+    let sent = requests(&s);
+    assert!(sent.contains(&"POST /a/v1/chats/a/send".to_string()), "{sent:?}");
+    let send = s.outbox.iter().find(|r| r["args"][1] == "/a/v1/chats/a/send").unwrap();
+    assert_eq!(send["args"][2]["text"], "next");
+    assert_eq!(s.chat.id, "b");
+}
+#[test]
+fn a_message_whose_chat_is_still_being_created_goes_out_after_leaving() {
+    let mut s = State::default();
+    ready(&mut s);
+    s.chat.folder = json!({"id":"f"});
+    s.fields.insert("message", "hello".into());
+    s.send(false);
+    assert_eq!(requests(&s), ["POST /a/v1/chats"]);
+    s.open_chat(String::new());
+    answer(&mut s, "/a/v1/chats", json!({"id":"n"}));
+    assert!(requests(&s).contains(&"POST /a/v1/chats/n/send".to_string()), "{:?}", requests(&s));
+}
+#[test]
+fn running_chats_in_the_background_hold_back_a_restart() {
+    let mut s = State::default();
+    s.receive(json!({"event":"update","data":{"state":"ready","version":"1.1.0"}}));
+    s.chat.id = "b".into();
+    s.agent_event(&status("a", 1, true));
+    s.restart_updated();
+    assert!(s.outbox.is_empty());
+    assert!(!s.error.is_empty());
+    s.agent_event(&status("a", 2, false));
+    s.error.clear();
+    s.restart_updated();
+    assert_eq!(s.outbox.iter().filter(|r| r["channel"] == "update:restart").count(), 1);
+}
+#[test]
+fn an_approval_in_a_chat_that_is_not_open_waits_there() {
+    let mut s = State::default();
+    s.chat.id = "b".into();
+    let asked = json!({"role":"tool","content":"","pending":{"id":"p","kind":"edit"}});
+    s.agent_event(&json!({"type":"turns","chat":"a","seq":4,"from":0,"len":1,"turns":[asked]}));
+    assert!(s.chat.turns.is_empty() && s.chat.approval.id.is_empty());
+    s.open_chat("a".into());
+    let turns = [asked.clone()];
+    answer(&mut s, "/a/v1/chats/a", json!({"id":"a","turns":turns,"streaming":true,"seq":4,"folder":{"id":"f"}}));
+    assert_eq!(s.chat.approval.id, "p");
+    s.decide(false, "p".into(), true, None);
+    assert_eq!(requests(&s), ["POST /a/v1/chats/a/decide"]);
+}
+#[test]
+fn a_message_of_a_chat_that_was_stopped_in_the_background_comes_back_as_a_draft() {
+    let mut s = State::default();
+    ready(&mut s);
+    s.chat.id = "a".into();
+    s.chat.streaming = true;
+    s.chat.queued = Some(json!({"text":"next","files":[]}));
+    s.open_chat("b".into());
+    answer(&mut s, "/a/v1/chats/b", snapshot("b", 0, false, "x"));
+    s.agent_event(&json!({"type":"status","chat":"a","seq":3,"streaming":false,"stopped":true}));
+    assert!(requests(&s).is_empty(), "{:?}", requests(&s));
+    s.open_chat("a".into());
+    answer(&mut s, "/a/v1/chats/a", snapshot("a", 3, false, "ab"));
+    assert_eq!(s.field("message"), "next");
+    assert!(s.chat.queued.is_none() && !s.chat.streaming);
+}
+#[test]
+fn the_list_never_takes_a_chat_back_to_an_older_state_and_deleting_forgets_it() {
+    let mut s = State::default();
+    s.agent_event(&status("a", 7, true));
+    s.merge_listed(&json!([{"id":"a","streaming":false,"seq":5},{"id":"b","streaming":true,"seq":2}]));
+    assert!(s.replies_running());
+    s.agent_event(&status("a", 8, false));
+    assert!(s.replies_running(), "b runs");
+    s.cache.insert("selected-chat".into(), json!({"id":"b"}));
+    s.modal = Some("delete-chat".into());
+    s.confirm_chat_action();
+    let deleting = s.outbox.iter().find(|r| r["args"][0] == "DELETE").unwrap()["id"].clone();
+    s.receive(json!({"id":deleting,"reply":{"ok":true,"value":{}}}));
+    assert!(!s.replies_running());
+    // a new connection starts from what the Agent lists now
+    s.agent_event(&status("a", 9, true));
+    s.agent_event(&json!({"type":"resync"}));
+    assert!(!s.replies_running());
+}
+#[test]
+fn a_new_connection_ends_a_conversation_with_salty_the_agent_no_longer_runs() {
+    let mut s = State::default();
+    s.salty.id = "e_1".into();
+    s.salty.streaming = true;
+    s.agent_event(&json!({"type":"resync"}));
+    s.receive(json!({"id":s.outbox.iter().find(|r| r["args"][1] == "/a/v1/chats/e_1").unwrap()["id"],
+        "reply":{"ok":false,"error":"no chat"}}));
+    assert!(!s.salty.streaming);
+}
+#[test]
+fn queued_chat_waits_for_a_loaded_model() {
+    let mut s = State::default();
+    s.chat.folder = json!({"id":"folder"});
+    s.server = json!({"state":"starting"});
+    s.fields.insert("message", "hi".into());
+    s.send(false);
+    assert!(s.outbox.is_empty());
+    s.server = json!({"state":"running"});
+    s.frame = json!({"models":[{"id":"ready","status":{"value":"loaded"}}]});
+    s.send_queued();
+    s.send_queued();
+    assert_eq!(s.outbox.len(), 1);
+    s.receive(json!({"id":1,"reply":{"ok":true,"value":{"id":"abc"}}}));
+    assert_eq!(s.outbox[1]["args"][1], "/a/v1/chats/abc/send");
+    assert_eq!(s.outbox[1]["args"][3], true);
+}
+#[test]
+fn a_chat_opened_from_another_page_brings_the_chat_page_once_it_is_read() {
+    let mut s = State::default();
+    s.page = Page::Chat;
+    s.chat.id = "a".into();
+    s.show_panel(Panel::Files);
+    s.go(Page::Models);
+    s.open_chat("b".into());
+    assert_eq!((s.page, s.chat.id.as_str()), (Page::Models, "a"));
+    s.outbox.retain(|r| r["args"][1] == "/a/v1/chats/b");
+    answer(&mut s, "/a/v1/chats/b", snapshot("b", 0, false, "x"));
+    // the Files panel is back, and reads the folder of the chat that opened
+    assert_eq!((s.page, s.panel, s.chat.id.as_str()), (Page::Chat, Panel::Files, "b"));
+    assert!(requests(&s).iter().any(|r| r.contains("/tree?path=")), "{:?}", requests(&s));
+    // another page opened while the chat is read stays
+    s.go(Page::Models);
+    s.open_chat("a".into());
+    s.go(Page::Engine);
+    answer(&mut s, "/a/v1/chats/a", snapshot("a", 0, false, "x"));
+    assert_eq!((s.page, s.chat.id.as_str()), (Page::Engine, "a"));
+}

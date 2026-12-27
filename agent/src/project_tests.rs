@@ -113,6 +113,34 @@ fn names(v: &[Value]) -> Vec<&str> {
 
 const EDIT: &str = r#"{"path":"a.txt","old":"old","new":"new"}"#;
 
+/// "resume" answers what a chat ends with, here a notice, and adds no question; after a finished reply there is nothing to
+/// answer.
+#[tokio::test]
+async fn a_reply_can_go_on_from_a_notice_without_a_new_question() {
+    let r = Rig::new().await;
+    let (ep, script) = fake_model(vec![&text_reply("one"), &text_reply("The build is through.")]).await;
+    let id = r.ask(0, &ep, "ask").await;
+    r.settled().await;
+    let ep = json!({"host": ep.host, "port": ep.port, "token": ep.token});
+    let resume = json!({"agent": "work", "resume": true, "model": "m", "max_context": 8192, "endpoint": ep});
+    let route = format!("/chats/{id}/send");
+    let (code, v) = r.call(Method::POST, &route, resume.clone()).await;
+    assert_eq!((code, v["error"].as_str()), (409, Some("there is nothing to answer in this chat")));
+    r.app.session(&id).unwrap().turns.push(json!({"role": "notice", "content": "The build ended: exit 0"}));
+    r.ok(Method::POST, &route, resume).await;
+    r.settled().await;
+    let c = r.ok(Method::GET, &format!("/chats/{id}"), json!({})).await;
+    let turns = c["turns"].as_array().unwrap();
+    assert_eq!(
+        turns.iter().map(|t| t["role"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["user", "assistant", "notice", "assistant"]
+    );
+    assert_eq!(turns[3]["content"], "The build is through.");
+    let sent = script.lock().unwrap().1.iter().rfind(|b| b["stream"] == true).cloned().unwrap();
+    let last = sent["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!((&last["role"], &last["content"]), (&json!("user"), &json!("The build ended: exit 0")));
+}
+
 #[tokio::test]
 async fn a_removed_project_takes_its_running_chats_and_nothing_brings_it_back() {
     let r = Rig::new().await;
