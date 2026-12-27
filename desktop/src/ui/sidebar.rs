@@ -159,6 +159,7 @@ impl Desktop {
         let key = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
         let body = icon_control("side", 36., 36., 20., CARD)
             .when(show, |d| d.mr(px(4.)))
+            .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         tab_stop(
             action(cx, if show { "expand" } else { "hide" }, body, State::toggle_sidebar),
@@ -171,6 +172,8 @@ impl Desktop {
         let keyboard = self.sidebar_keys.keyboard;
         let show_logo = !cfg!(target_os = "macos") || window.is_fullscreen();
         let header = drag()
+            // Windows moves and maximizes the window itself, where this says so; the button occludes it
+            .when(cfg!(windows), |d| d.window_control_area(WindowControlArea::Drag))
             .pl(px(if show_logo { 6. } else { 88. }))
             .gap(px(10.))
             .when(show_logo, |d| d.child(img(self.logo.clone()).size(px(20.))))
@@ -326,6 +329,11 @@ impl Desktop {
             slot().measure(format!("mark-{id}"), cx).child(match mark {
                 Mark::Waiting => steps::pulsing_hexagon(WARN, 10., 11.),
                 Mark::Running => steps::small_spinner().into_any_element(),
+                Mark::Commands(n) => row()
+                    .gap(px(1.))
+                    .child(icon("run").size(px(14.)).text_color(rgb(DIM)))
+                    .when(n > 1, |d| d.child(label(n.to_string(), 12., DIM)))
+                    .into_any_element(),
             })
         });
         div()
@@ -477,11 +485,16 @@ impl Desktop {
     pub(super) fn history_dialog(&self, mode: &str, cx: &Cx) -> Div {
         let deleting = mode == "delete-chat";
         let title = text(&self.s.data("selected-chat")["title"]);
+        let ends = match self.s.jobs_of(text(&self.s.data("selected-chat")["id"])).len() {
+            0 => String::new(),
+            1 => " The command it runs in the background ends.".into(),
+            n => format!(" The {n} commands it runs in the background end."),
+        };
         let (heading, body, yes) = if deleting {
             let title = if title.is_empty() { "this chat" } else { title };
             (
                 "Delete this chat?",
-                format!("\"{title}\" and its replies are deleted. Files it changed stay as they are."),
+                format!("\"{title}\" and its replies are deleted. Files it changed stay as they are.{ends}"),
                 "Delete",
             )
         } else {

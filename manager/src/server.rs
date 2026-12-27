@@ -70,6 +70,8 @@ pub struct Launch {
     pub libs: PathBuf,
     /// The folder for the engine's conversation files, when the config names none (the Manager's own).
     pub conversation_dir: Option<PathBuf>,
+    /// Start without loading the config's first model: the app loads another one next.
+    pub lazy: bool,
 }
 
 /// The engine's command line: the wrapper, then `bin/basalt serve` bound as the launch's binding says.
@@ -85,6 +87,9 @@ pub fn command_line(l: &Launch) -> Vec<String> {
     if let Some(k) = &l.binding.key_file {
         v.push("--api-key-file".into());
         v.push(k.display().to_string());
+    }
+    if l.lazy {
+        v.push("--lazy".into());
     }
     v.extend(["--host".to_string(), l.binding.host.clone(), "--port".to_string(), l.binding.port.to_string()]);
     v
@@ -690,6 +695,7 @@ mod tests {
             wrapper: vec!["systemd-run".into(), "--user".into(), "--scope".into(), "--".into()],
             libs: "/d/cuda/13.1.0.3".into(),
             conversation_dir: Some("/d/cache/conversations".into()),
+            lazy: false,
         }
     }
 
@@ -709,6 +715,10 @@ mod tests {
         let argv = command_line(&launch("0.0.0.0", 8080, false));
         assert_eq!(argv[argv.len() - 4..], ["--host", "0.0.0.0", "--port", "8080"]);
         assert!(!argv.contains(&"--api-key-file".to_string()));
+        assert!(!argv.contains(&"--lazy".to_string()));
+
+        let argv = command_line(&Launch { lazy: true, ..launch("127.0.0.1", 18080, true) });
+        assert!(argv.contains(&"--lazy".to_string()));
     }
 
     /// An engine folder whose binary only sleeps, and the launch that starts it on `port`.
@@ -729,6 +739,7 @@ mod tests {
             wrapper: Vec::new(),
             libs: libs.clone(),
             conversation_dir: None,
+            lazy: false,
         }
     }
 

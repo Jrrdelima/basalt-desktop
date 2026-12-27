@@ -18,6 +18,9 @@ pub fn command(path: impl AsRef<std::ffi::OsStr>) -> Command {
 pub fn service(path: impl AsRef<std::ffi::OsStr>, profile: &Path) -> Command {
     let mut c = command(path);
     c.current_dir(profile);
+    // a Manager asks GitHub for the engine versions as it starts, and GitHub counts requests per network
+    #[cfg(test)]
+    c.env("HTTPS_PROXY", "http://127.0.0.1:9").env("NO_PROXY", "127.0.0.1,localhost");
     c
 }
 /// Tie `child` to this app's lifetime: the OS ends it when the app exits, also when the app is killed or crashes.
@@ -88,6 +91,12 @@ impl Default for LocalManager {
         Self { port: 7443, options: Vec::new() }
     }
 }
+/// Why the Manager ended, if its log says so.
+fn last_error(log: &Path) -> Option<String> {
+    let text = std::fs::read(log).ok()?;
+    let text = String::from_utf8_lossy(&text);
+    text.lines().rev().find_map(|l| l.strip_prefix("basalt-manager: error: ")).map(str::to_owned)
+}
 pub struct Agent {
     pub(super) child: Child,
     port: u16,
@@ -129,7 +138,9 @@ impl Host {
                 })
                 .await
                 .context("Agent startup timed out.")??;
-                let token = tokio::fs::read_to_string(text(&hello["token_file"])).await?.trim().to_owned();
+                let file = text(&hello["token_file"]);
+                let token = tokio::fs::read_to_string(file).await.with_context(|| format!("Could not read {file}."))?;
+                let token = token.trim().to_owned();
                 ensure!(!token.is_empty(), "The Agent did not supply a token.");
                 *slot =
                     Some(Agent { child, port: port(&hello["agent_port"])?, token, client: transport::http().build()? });
@@ -176,6 +187,7 @@ impl Host {
         let mut slot = self.local.lock().await;
         let bin = asset(&self.profile, "manager", LOCAL).await?;
         let port = self.local_manager.port;
+        let log = self.profile.join("manager.log");
         let probe = Remote::new(json!({"host":"127.0.0.1","port":port}))?;
         let running = || async {
             matches!(
@@ -190,13 +202,21 @@ impl Host {
                 *slot = None;
             }
             if slot.is_none() {
-                let child = service(&bin, &self.profile).args(&self.local_manager.options).arg("serve").spawn()?;
+                let mut manager = service(&bin, &self.profile);
+                // A file, not a pipe: the Manager may outlive this app, and writing to a closed pipe would end it.
+                if let Ok(file) = std::fs::File::create(&log) {
+                    manager.stderr(file);
+                }
+                let child = manager.args(&self.local_manager.options).arg("serve").spawn()?;
                 bind(&child);
                 *slot = Some(child);
             }
             for _ in 0..100 {
                 if let Some(status) = slot.as_mut().unwrap().try_wait()? {
                     *slot = None;
+                    if let Some(why) = last_error(&log) {
+                        bail!("The local Manager stopped. {why}")
+                    }
                     bail!("The local Manager stopped ({status}).")
                 }
                 if running().await {

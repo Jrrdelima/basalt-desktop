@@ -1,12 +1,20 @@
 use crate::state::*;
 use serde_json::{Value as V, json};
-use std::collections::{BTreeSet, HashMap};
+use std::{
+    cell::RefCell,
+    collections::{BTreeSet, HashMap},
+    rc::Rc,
+};
 
 #[derive(Default)]
 pub struct Project {
     open: BTreeSet<String>,
     pub changes: crate::changes::Changes,
     pub viewer_generation: u64,
+    /// The files that replies name.
+    pub named: Rc<RefCell<crate::file_links::Named>>,
+    /// The line to show of the file that is opened.
+    pub line: Option<usize>,
     requests: HashMap<String, u64>,
     serial: u64,
 }
@@ -19,6 +27,7 @@ impl State {
         self.project.open.clear();
         self.project.changes = Default::default();
         self.project.requests.clear();
+        self.project.named.take();
         self.cache.retain(|key, _| {
             !key.starts_with("tree/")
                 && !key.starts_with("diff/")
@@ -133,6 +142,7 @@ impl State {
         );
         let suffix = if image { "&bytes=true" } else { "" };
         self.project.viewer_generation += 1;
+        self.project.line = None;
         self.clear_project_item("viewer");
         self.cache.remove("view-source");
         self.project_read(&format!("file?path={}{suffix}", encode(&path)), "viewer", |s, r| match r {

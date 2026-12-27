@@ -147,50 +147,6 @@ pub fn head(s: impl Into<SharedString>) -> Div {
 pub fn scroll(id: &'static str) -> Stateful<Div> {
     col().flex_1().min_h_0().min_w_0().id(id).overflow_y_scroll()
 }
-pub(super) fn diff_rows(source: &str) -> impl Iterator<Item = &str> {
-    source.split_terminator('\n').filter(|line| {
-        !["---", "+++", "\\", "diff --git", "index ", "new file mode"].iter().any(|prefix| line.starts_with(prefix))
-    })
-}
-pub(super) fn diff_line(line: &str) -> Div {
-    let (color, tint) = if line.starts_with('+') {
-        (GREEN, 0x7fbf8e14)
-    } else if line.starts_with('-') {
-        (RED, 0xe0786c14)
-    } else if line.starts_with("@@") {
-        (0x74777e, 0)
-    } else {
-        (SOFT, 0)
-    };
-    label(if line.is_empty() { " " } else { line }.to_owned(), 12.5, color)
-        .line_height(px(21.25))
-        .flex_none()
-        .px(px(16.))
-        .bg(rgba(tint))
-}
-
-/// A diff or a command, as one text: lines of a diff have their color.
-pub fn code_block(body: &str) -> Div {
-    let mut text = String::with_capacity(body.len());
-    let mut colors = vec![];
-    for (i, line) in body.lines().enumerate() {
-        if i > 0 {
-            text.push('\n');
-        }
-        let start = text.len();
-        text.push_str(line);
-        if let Some(color) = [('+', GREEN), ('-', RED)].iter().find(|(c, _)| line.starts_with(*c)).map(|(_, c)| *c) {
-            colors.push((start..text.len(), HighlightStyle { color: Some(rgb(color).into()), ..Default::default() }));
-        }
-    }
-    div().w_full().bg(rgb(0x121315)).rounded_md().p(px(10.)).when(!text.is_empty(), |d| {
-        d.font_family("Geist Mono")
-            .text_size(px(13.))
-            .line_height(px(19.5))
-            .text_color(rgb(FG))
-            .child(StyledText::new(text).with_highlights(colors))
-    })
-}
 #[cfg(not(target_os = "linux"))]
 pub(super) fn drag() -> Div {
     row().h(px(52.)).flex_none().on_mouse_down(MouseButton::Left, |_, w, _| w.start_window_move())
@@ -303,12 +259,18 @@ impl Desktop {
         if s.modal.as_deref() == Some("salty-menu") {
             root = root.children(self.buddy_menu(window, cx));
         }
+        if s.modal.as_deref() == Some("select-menu") {
+            root = root.children(self.select_menu_view(cx));
+        }
         if let Some(mode) = s.modal.as_deref() {
             if is_menu(mode) {
                 return root;
             }
             if matches!(mode, "rename-chat" | "delete-chat") {
                 return root.child(self.history_dialog(mode, cx));
+            }
+            if mode == basalt_desktop::jobs::QUIT {
+                return root.child(self.quit_dialog(cx));
             }
             if mode == "remove-project" {
                 return root.child(self.remove_project_dialog(cx));
@@ -378,6 +340,7 @@ pub(super) fn is_menu(mode: &str) -> bool {
             | "project-menu"
             | "engine-model-menu"
             | "salty-menu"
+            | "select-menu"
     )
 }
 

@@ -387,7 +387,7 @@ async fn steps(app: &Arc<App>, p: &Plan, snap: &mut Value) -> Result<(), String>
     if matches!(app.sup.status().state, crate::server::State::Running | crate::server::State::Starting) {
         app.sup.stop().await?;
     }
-    api::start_engine(app).await?;
+    api::start_engine(app, false).await?;
     snap["step"] = json!("load");
     publish(app, snap.clone());
     app.sup.wait_loaded(LOAD_TIMEOUT).await

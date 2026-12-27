@@ -808,6 +808,7 @@ dependencies = [
  "clap",
  "futures-util",
  "hex",
+ "ignore",
  "image",
  "libc",
  "reqwest",
@@ -821,6 +822,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tokio-util",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -864,6 +866,7 @@ dependencies = [
  "hmac 0.13.0",
  "http",
  "image",
+ "libc",
  "lol_html",
  "mdns-sd",
  "minisign",
@@ -2788,6 +2791,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
+name = "globset"
+version = "0.4.22"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "71217a07f20b48b4938c14203b77b610f8a7fa6762c3f75394a10c5f31e5aee0"
+dependencies = [
+ "aho-corasick",
+ "bstr",
+ "log",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
 name = "glow"
 version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3776,6 +3792,22 @@ checksum = "66e27d2dfde140aa27f47efd755d684f7149e8144084b1ccca0c09870b1fca05"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "ignore"
+version = "0.4.35"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df0a7d5f105e76bda602bed0a44af048542d3c9af12ec35aaf16f106c6f34270"
+dependencies = [
+ "crossbeam-deque",
+ "globset",
+ "log",
+ "memchr",
+ "regex-automata",
+ "same-file",
+ "walkdir",
+ "winapi-util",
 ]
 
 [[package]]

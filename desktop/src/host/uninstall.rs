@@ -410,6 +410,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_local_manager_that_cannot_start_says_why() {
+        let t = tempfile::tempdir().unwrap();
+        let p = profile(t.path());
+        let (manager, _data) = own_manager(t.path());
+        let port = manager.port;
+        let other = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let (host, _events) = host_with(&p, manager);
+        let error = crate::host::message(&host.local().await.unwrap_err());
+        assert_eq!(
+            error,
+            format!(
+                "The local Manager stopped. 127.0.0.1:{port} is already in use. Stop the service using this port \
+                 before starting Basalt Manager."
+            )
+        );
+        // the reason of an earlier start is gone from the next one
+        drop(other);
+        host.local().await.unwrap();
+        host.stop_children().await;
+        assert!(!fs::read_to_string(p.join("manager.log")).unwrap().contains("already in use"));
+    }
+
+    #[tokio::test]
     async fn quitting_ends_the_manager_this_run_started() {
         let t = tempfile::tempdir().unwrap();
         let p = profile(t.path());

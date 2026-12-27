@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 400" width="640" height="400">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#7fb7d6"/>
+      <stop offset="1" stop-color="#f4e3c8"/>
+    </linearGradient>
+    <linearGradient id="bill" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#f6a23c"/>
+      <stop offset="1" stop-color="#e0662e"/>
+    </linearGradient>
+    <filter id="soft"><feGaussianBlur stdDeviation="5"/></filter>
+    <g id="wheel">
+      <circle r="62" fill="none" stroke="#22262b" stroke-width="7"/>
+      <circle r="6" fill="#22262b"/>
+      <path d="M0-62V62M-62 0H62M-44-44L44 44M-44 44L44-44" stroke="#5a626b" stroke-width="2"/>
+    </g>
+    <style>
+      .frame { fill: none; stroke: #c2452d; stroke-width: 8; stroke-linejoin: round; stroke-linecap: round }
+      .feather { fill: #dfe5ea }
+    </style>
+  </defs>
+  <rect width="640" height="400" fill="url(#sky)"/>
+  <circle cx="540" cy="80" r="38" fill="#ffd97a"/>
+  <ellipse cx="150" cy="84" rx="70" ry="18" fill="#fff" opacity=".8" filter="url(#soft)"/>
+  <ellipse cx="390" cy="60" rx="52" ry="14" fill="#fff" opacity=".7" filter="url(#soft)"/>
+  <path d="M0 352h640v48H0z" fill="#6f7f52"/>
+  <path d="M0 352h640" stroke="#55633d" stroke-width="4"/>
+  <ellipse cx="310" cy="364" rx="220" ry="10" fill="#000" opacity=".25" filter="url(#soft)"/>
+  <use href="#wheel" x="190" y="296"/>
+  <use href="#wheel" x="430" y="296"/>
+  <path class="frame" d="M190 296L250 206L382 206L300 296ZM250 206L300 296M382 206L430 296M370 176L382 206"/>
+  <path class="frame" d="M234 188h40"/>
+  <path d="M350 172q22-10 44 4" fill="none" stroke="#22262b" stroke-width="7" stroke-linecap="round"/>
+  <path d="M286 238L312 300L334 300" fill="none" stroke="#e58a2c" stroke-width="7" stroke-linecap="round"/>
+  <path d="M214 176c4-46 60-66 104-44 34 17 34 66-2 82-40 18-106 10-102-38z" fill="#fbfcfd" stroke="#c9d1d8" stroke-width="2"/>
+  <path class="feather" d="M226 172c18-30 62-36 84-12-10 32-58 42-84 12z"/>
+  <path d="M214 176l-34 10 26 10z" fill="#aeb8c1"/>
+  <path d="M300 140c24-8 24-40 20-60-3-20 22-34 40-20 14 12 8 34-6 40-16 8-8 40-28 62z" fill="#fbfcfd" stroke="#c9d1d8" stroke-width="2"/>
+  <path d="M362 68l104 20q-52 38-100 6z" fill="url(#bill)"/>
+  <path d="M362 78l100 12" stroke="#b9531f" stroke-width="2" fill="none"/>
+  <circle cx="346" cy="74" r="4.5" fill="#22262b"/>
+  <path d="M300 170c30 6 52 6 66 2" fill="none" stroke="#dfe5ea" stroke-width="12" stroke-linecap="round"/>
+  <script>document.title = "ran"</script>
+  <text x="320" y="388" text-anchor="middle" font-family="sans-serif" font-size="18" fill="#fff">A pelican on a bicycle</text>
+</svg>

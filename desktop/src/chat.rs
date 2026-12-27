@@ -1,4 +1,9 @@
-use crate::{groups::Live, state::*};
+use crate::{
+    groups::Live,
+    queue::{Queue, box_key},
+    state::*,
+};
+use basalt_common::writing::Writing;
 use serde_json::{Value as V, json};
 
 #[derive(Default)]
@@ -8,12 +13,22 @@ pub struct Conversation {
     pub title: String,
     pub folder: V,
     pub turns: Vec<V>,
+    /// The files the reply that runs is writing.
+    pub writing: Writing,
+    /// A reply runs, or was just asked for.
     pub streaming: bool,
-    pub queued: Option<V>,
+    /// A reply runs, as the Agent last said.
+    pub(crate) replying: bool,
+    /// What waits in the chat, as the Agent has it.
+    pub queue: Queue,
     pub files: Vec<V>,
     pub reading_files: usize,
     pub edit: Option<usize>,
     pub approval: crate::approvals::Approval,
+    pub mode: crate::asking::Mode,
+    /// The mode it had before plan mode: a plan is carried out in it.
+    pub before_plan: crate::asking::Mode,
+    pub asking: crate::asking::Asking,
     pub generation: u64,
     /// The number of the last Agent event this conversation holds (the Agent numbers each chat's events).
     pub seq: u64,
@@ -32,13 +47,6 @@ impl Opening {
     pub(crate) fn id(&self) -> &str {
         &self.id
     }
-}
-/// A message of a chat that is no longer open.
-pub struct Deferred {
-    body: V,
-    picked: String,
-    /// It goes out when the chat's reply ends; otherwise it comes back as a draft when the chat is opened.
-    waiting: bool,
 }
 pub fn edit_key(salty: bool) -> &'static str {
     if salty { "edit-salty" } else { "edit-message" }
@@ -141,35 +149,39 @@ impl State {
         });
     }
     pub(crate) fn clear_chat(&mut self) {
-        self.chat = Conversation { generation: self.chat.generation + 1, ..Default::default() };
+        let (generation, mode) = (self.chat.generation + 1, self.usual_mode());
+        self.chat = Conversation { generation, mode, ..Default::default() };
         self.fields.remove("message");
         self.fields.remove("edit-message");
+        self.recalled = None;
+        self.mention = Default::default();
         self.cache.retain(|key, _| !key.starts_with("work/false/") && !key.starts_with("thought/false/"));
         self.reset_project();
     }
-    /// Show a chat. The one that was open keeps running (and keeps its queued message) in the Agent: only Stop, deleting
+    /// Show a chat. The one that was open keeps running (and keeps its queue) in the Agent: only Stop, deleting
     /// it, or quitting ends a reply.
     pub fn open_chat(&mut self, id: String) {
-        self.go(Page::Chat);
-        if id.is_empty() || self.chat.id == id {
-            self.opening = None;
-            if id.is_empty() {
-                self.new_chat();
-            }
+        let read = !id.is_empty() && self.chat.id != id;
+        if read && self.page != Page::Chat {
+            // the page before stays until the chat is read: the chat open so far would show for a moment
+            self.menu = false;
+            self.modal = None;
+        } else {
+            self.go(Page::Chat);
+        }
+        if read {
+            self.read_chat(id, true);
             return;
         }
-        self.read_chat(id, true);
+        self.opening = None;
+        if id.is_empty() {
+            self.new_chat();
+        }
     }
-    /// The open chat is left: a message that waits for its reply to end goes on waiting there.
+    /// The open chat is left: what is typed stays with it, and what waits in it goes on waiting in the Agent.
     pub(crate) fn leave(&mut self) {
-        let c = &mut self.chat;
-        if c.id.is_empty() {
-            return;
-        }
-        if let Some(body) = c.queued.take() {
-            let parked = Deferred { body, picked: c.picked.clone(), waiting: c.streaming };
-            self.deferred.insert(std::mem::take(&mut c.id), parked);
-        }
+        self.release_queued(false);
+        self.keep_draft();
     }
     /// Read chat `id` from the Agent, and make it the open one (`fresh`) or refresh it in place. The Agent numbers a
     /// chat's events and its answer says the number its state includes: the events that arrive meanwhile wait, and
@@ -179,6 +191,7 @@ impl State {
         let ticket = self.opened;
         self.opening = Some(Opening { id: id.clone(), fresh, ticket, events: vec![] });
         let route = format!("/a/v1/chats/{}", encode(&id));
+        let page = self.page;
         self.request("agent:request", json!(["GET", route]), move |s, r| {
             if s.opening.as_ref().is_none_or(|o| o.ticket != ticket) {
                 return;
@@ -194,6 +207,10 @@ impl State {
             if fresh {
                 s.leave();
                 s.clear_chat();
+                // not when another page was opened meanwhile
+                if s.page == page && page != Page::Chat {
+                    s.go(Page::Chat);
+                }
             } else if s.chat.id != id {
                 return;
             }
@@ -201,15 +218,23 @@ impl State {
             s.chat.title = text(&v["title"]).into();
             s.chat.folder = v["folder"].clone();
             s.chat.turns = list(&v["turns"]).to_vec();
-            s.chat.streaming = v["streaming"] == true;
+            s.chat.writing = Writing::from(&v["writing"]);
+            s.chat.replying = v["streaming"] == true;
+            s.chat.streaming = s.chat.replying;
             s.chat.seq = v["seq"].as_u64().unwrap_or_default();
-            s.sync_approval(false);
-            if let Some(p) = s.deferred.remove(&id) {
-                s.chat.queued = Some(p.body);
-                if !s.chat.streaming || !p.waiting {
-                    s.restore_queue(false);
-                }
+            match crate::asking::Mode::of(&v["mode"]) {
+                Some(mode) if fresh => s.chat.mode = mode,
+                kept => s.confirm_mode(kept),
             }
+            s.set_jobs(&id, &v["jobs"]);
+            s.sync_approval(false);
+            s.sync_question();
+            if fresh {
+                s.show_draft(&v["draft"]);
+            }
+            s.due.remove(&id);
+            s.returned.remove(&id).into_iter().flatten().rev().for_each(|body| s.give_back(false, body));
+            s.queue_changed(false, &v);
             if fresh {
                 s.unfold_for(&s.chat.folder.clone());
                 s.refresh_panel();
@@ -223,22 +248,33 @@ impl State {
     /// The Agent's events have a new connection or missed some: what the screen shows is read again.
     fn resync(&mut self) {
         self.live.clear();
-        for p in self.deferred.values_mut() {
-            p.waiting = false;
-        }
+        self.due.clear();
+        self.forget_jobs();
         self.load_chats();
         if let Some(o) = self.opening.take() {
             self.read_chat(o.id, o.fresh);
         } else if !self.chat.id.is_empty() {
             self.read_chat(self.chat.id.clone(), false);
         }
-        if self.salty.streaming && !self.salty.id.is_empty() {
+        if (self.salty.streaming || self.waits(true)) && !self.salty.id.is_empty() {
             let id = self.salty.id.clone();
             self.request("agent:request", json!(["GET", format!("/a/v1/chats/{}", encode(&id))]), move |s, r| {
-                let gone = r.map_or(true, |v| v["streaming"] != true);
-                if s.salty.id == id && gone {
-                    s.salty.streaming = false;
-                    s.restore_queue(true);
+                if s.salty.id != id {
+                    return;
+                }
+                match r {
+                    Ok(v) => {
+                        s.salty.replying = v["streaming"] == true;
+                        s.salty.streaming = s.salty.replying;
+                        s.queue_changed(true, &v);
+                    }
+                    Err(_) => {
+                        (s.salty.replying, s.salty.streaming) = (false, false);
+                        // the queue went with the conversation: its words come back
+                        for q in std::mem::take(&mut s.salty.queue).items.into_iter().rev() {
+                            s.give_back(true, json!({"text":q["text"]}));
+                        }
+                    }
                 }
             });
         }
@@ -267,6 +303,10 @@ impl State {
             if self.live.get(id).is_none_or(|l| seq > l.seq) {
                 let live = Live { seq, running: c["streaming"] == true, waiting: c["waiting"] == true };
                 self.live.insert(id.into(), live);
+                if id != self.chat.id {
+                    self.note_due(id, &c["due"]);
+                }
+                self.set_jobs(id, &c["jobs"]);
             }
         }
     }
@@ -278,7 +318,7 @@ impl State {
     }
     pub fn begin_edit(&mut self, salty: bool, i: usize) {
         let c = self.conv(salty);
-        if c.streaming || c.queued.is_some() {
+        if c.streaming || self.waits(salty) {
             return;
         }
         let Some(t) = c.turns.get(i).filter(|t| t["role"] == "user") else { return };
@@ -287,28 +327,31 @@ impl State {
         self.focus = Some(edit_key(salty));
     }
     pub fn cancel_edit(&mut self, salty: bool) {
+        self.release_queued(salty);
         self.conv_mut(salty).edit = None;
         self.fields.remove(edit_key(salty));
-        self.focus = Some(if salty { "salty" } else { "message" });
+        self.focus = Some(box_key(salty));
     }
     pub fn can_edit_send(&self, salty: bool) -> bool {
         let c = self.conv(salty);
         let Some(t) = c.edit.and_then(|i| c.turns.get(i)) else { return false };
         let prompt = self.field(edit_key(salty)).trim();
         !c.streaming
-            && c.queued.is_none()
+            && !self.waits(salty)
             && t["role"] == "user"
             && prompt != text(&t["content"]).trim()
             && (!prompt.is_empty() || !list(&t["files"]).is_empty())
     }
     pub fn submit_edit(&mut self, salty: bool) {
-        if self.can_edit_send(salty) {
+        if self.conv(salty).queue.editing.is_some() {
+            self.save_queued(salty);
+        } else if self.can_edit_send(salty) {
             self.enqueue(salty, self.field(edit_key(salty)).trim().into(), self.conv(salty).edit);
         }
     }
     pub fn regenerate(&mut self, salty: bool, i: usize) {
         let c = self.conv(salty);
-        if c.streaming || c.turns.get(i).is_none_or(|t| t["role"] != "assistant") {
+        if c.streaming || self.waits(salty) || c.turns.get(i).is_none_or(|t| t["role"] != "assistant") {
             return;
         }
         if let Some(u) = c.turns[..i].iter().rposition(|t| t["role"] == "user") {
@@ -320,200 +363,9 @@ impl State {
         if i < files.len() {
             files.remove(i);
         }
-    }
-    pub fn send(&mut self, salty: bool) {
-        if self.conv(salty).reading_files > 0 {
-            return;
+        if !salty {
+            self.keep_draft();
         }
-        let key = if salty { "salty" } else { "message" };
-        self.enqueue(salty, self.field(key).trim().into(), None);
-    }
-    fn enqueue(&mut self, salty: bool, prompt: String, from: Option<usize>) {
-        let c = self.conv(salty);
-        let files = match from {
-            Some(i) => list(&c.turns[i]["files"]),
-            None => &c.files,
-        };
-        if (prompt.is_empty() && files.is_empty()) || (!salty && c.folder.is_null()) || !held(&c.turns).is_empty() {
-            return;
-        }
-        if c.queued.is_some() {
-            self.error = "There is already a message waiting.".into();
-            return;
-        }
-        let mut body = json!({"text":prompt,"files":files,"agent":if salty{"salty"}else{"work"},
-            "mode":if !salty&&self.field("mode")=="auto"{"auto"}else{"ask"},
-            "tz_min":-chrono::Local::now().offset().local_minus_utc()/60});
-        if let Some(i) = from {
-            body["from"] = json!(i)
-        }
-        let model = if salty { self.model() } else { self.chat_model() };
-        if model.is_empty() && !self.model_coming() {
-            self.error = "Choose a model in Models or start the engine before sending.".into();
-            return;
-        }
-        if files.iter().any(|f| f["image"].is_string()) && self.model_images(model) == Some(false) {
-            self.error = self.no_images(model);
-            return;
-        }
-        if from.is_none() {
-            self.fields.remove(if salty { "salty" } else { "message" });
-            self.conv_mut(salty).files.clear();
-        }
-        if self.conv(salty).edit.is_some() {
-            self.cancel_edit(salty);
-        }
-        self.conv_mut(salty).queued = Some(body);
-        self.send_queued();
-    }
-    pub fn send_queued(&mut self) {
-        for salty in [false, true] {
-            if (if salty { self.model() } else { self.chat_model() }).is_empty() {
-                continue;
-            }
-            let c = self.conv_mut(salty);
-            if c.streaming || c.queued.is_none() {
-                continue;
-            }
-            c.streaming = true;
-            let generation = c.generation;
-            if c.id.is_empty() {
-                let body = if salty { json!({"ephemeral":true}) } else { json!({"folder":c.folder}) };
-                // the message goes on when another chat is opened before this one exists
-                let leaving = c.queued.clone().map(|body| (body, c.picked.clone()));
-                self.request("agent:request", json!(["POST", "/a/v1/chats", body]), move |s, r| {
-                    if s.conv(salty).generation != generation {
-                        match r {
-                            Ok(v) if salty => s.discard_salty(text(&v["id"])),
-                            Ok(v) => {
-                                if let Some((body, picked)) = leaving {
-                                    s.send_unopened(text(&v["id"]).into(), picked, body);
-                                }
-                            }
-                            Err(e) if !salty => s.error = e,
-                            Err(_) => {}
-                        }
-                        return;
-                    }
-                    match r {
-                        Ok(v) => {
-                            s.conv_mut(salty).id = text(&v["id"]).into();
-                            s.conv_mut(salty).seq = v["seq"].as_u64().unwrap_or_default();
-                            if !salty {
-                                s.unfold_for(&s.chat.folder.clone());
-                            }
-                            s.transmit(salty);
-                        }
-                        Err(e) => s.unsent(salty, e),
-                    }
-                });
-            } else {
-                self.transmit(salty)
-            }
-        }
-    }
-    fn unsent(&mut self, salty: bool, error: String) {
-        self.error = error;
-        self.conv_mut(salty).streaming = false;
-        self.restore_queue(salty);
-    }
-    pub fn restore_queue(&mut self, salty: bool) {
-        let key = if salty { "salty" } else { "message" };
-        if let Some(i) = self.conv(salty).queued.as_ref().and_then(|v| v["from"].as_u64()) {
-            let v = self.conv_mut(salty).queued.take().unwrap();
-            self.begin_edit(salty, i as usize);
-            if self.conv(salty).edit.is_some() {
-                self.fields.insert(edit_key(salty), text(&v["text"]).into());
-            }
-            return;
-        }
-        if let Some(v) = self.conv_mut(salty).queued.take() {
-            let draft = [text(&v["text"]), self.field(key)]
-                .into_iter()
-                .filter(|part| !part.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n");
-            self.fields.insert(key, draft);
-            self.conv_mut(salty).files.splice(..0, list(&v["files"]).iter().cloned());
-        }
-    }
-    fn transmit(&mut self, salty: bool) {
-        let c = self.conv_mut(salty);
-        let id = c.id.clone();
-        let Some(mut body) = c.queued.take() else {
-            c.streaming = false;
-            return;
-        };
-        let model = if salty { self.model() } else { self.chat_model() };
-        if model.is_empty() {
-            self.conv_mut(salty).queued = Some(body);
-            self.conv_mut(salty).streaming = false;
-            return;
-        }
-        let vision = self.model_images(model).unwrap_or_default();
-        if !vision && list(&body["files"]).iter().any(|f| f["image"].is_string()) {
-            let error = self.no_images(model);
-            self.conv_mut(salty).queued = Some(body);
-            self.unsent(salty, error);
-            return;
-        }
-        self.complete(salty, model.to_owned(), vision, &mut body);
-        let picked = self.conv(salty).picked.clone();
-        let args = json!(["POST", format!("/a/v1/chats/{id}/send"), body, true]);
-        self.request("agent:request", args, move |s, r| {
-            let Err(e) = r else {
-                // the chat is the newest of its project now
-                return if !salty {
-                    s.load_chats()
-                };
-            };
-            if s.conv(salty).id == id {
-                s.conv_mut(salty).queued = Some(body);
-                s.unsent(salty, e)
-            } else if !salty {
-                // another chat is open now: the message waits to be opened again
-                s.error = e;
-                s.deferred.insert(id, Deferred { body, picked, waiting: false });
-            }
-        });
-    }
-    /// What the Agent needs to run the question besides the question: the model and how it is asked.
-    fn complete(&self, salty: bool, model: String, vision: bool, body: &mut V) {
-        body["model"] = json!(model);
-        if !salty && let Some(think) = self.think_value() {
-            body["think"] = think;
-        }
-        body["max_context"] = json!(self.frame["engine"]["max_context"].as_u64().unwrap_or_default());
-        body["vision"] = json!(vision);
-    }
-    /// Send a question in a chat that is not the open one (it was left while its first message was being created).
-    fn send_unopened(&mut self, id: String, picked: String, mut body: V) {
-        let model = self.model_of(&picked).to_owned();
-        let vision = self.model_images(&model).unwrap_or_default();
-        let error = if model.is_empty() && !self.model_coming() {
-            "Choose a model in Models or start the engine before sending.".into()
-        } else if !vision && list(&body["files"]).iter().any(|f| f["image"].is_string()) {
-            self.no_images(&model)
-        } else {
-            String::new()
-        };
-        if !error.is_empty() {
-            self.error = error;
-            self.deferred.insert(id, Deferred { body, picked, waiting: false });
-            return;
-        }
-        self.complete(false, model, vision, &mut body);
-        let args = json!(["POST", format!("/a/v1/chats/{id}/send"), body, true]);
-        self.request("agent:request", args, move |s, r| {
-            let Err(e) = r else { return s.load_chats() };
-            if s.chat.id == id {
-                s.chat.queued = Some(body);
-                s.unsent(false, e)
-            } else {
-                s.error = e;
-                s.deferred.insert(id, Deferred { body, picked, waiting: false });
-            }
-        });
     }
     pub fn answer_now(&mut self) {
         if self.chat.answering || !self.chat.streaming || self.chat.id.is_empty() {
@@ -577,6 +429,7 @@ impl State {
             return;
         }
         if id == self.salty.id {
+            self.salty.seq = v["seq"].as_u64().unwrap_or(self.salty.seq);
             self.conversation_event(true, v);
             return;
         }
@@ -603,28 +456,31 @@ impl State {
             self.unopened_event(id, v);
         }
     }
-    /// An event of a chat that is not open: the sidebar follows it, and a message that waited for the end of its reply
-    /// goes out. The chat itself is read when it is opened.
+    /// An event of a chat that is not open: the sidebar follows it, and what waits in it gets its reply. The chat itself
+    /// is read when it is opened.
     fn unopened_event(&mut self, id: &str, v: &V) {
         match text(&v["type"]) {
-            "status" if v["streaming"] != true => {
-                self.load_chats();
-                if let Some(held) = self.deferred.remove(id) {
-                    if v["stopped"] == true {
-                        self.deferred.insert(id.into(), Deferred { waiting: false, ..held });
-                    } else {
-                        self.send_unopened(id.into(), held.picked, held.body);
-                    }
-                }
-            }
+            "status" if v["streaming"] != true => self.load_chats(),
             "title" => self.load_chats(),
+            "queue" => self.note_due(id, &v["due"]),
+            "jobs" => self.set_jobs(id, &v["jobs"]),
             _ => {}
         }
     }
     fn conversation_event(&mut self, salty: bool, v: &V) {
+        self.follow_event(salty, v);
+        if !salty {
+            self.sync_question();
+        }
+    }
+    fn follow_event(&mut self, salty: bool, v: &V) {
         let kind = text(&v["type"]);
         let id = text(&v["chat"]);
         let c = self.conv_mut(salty);
+        if v["seq"].is_number() {
+            // an event says which turns still write: with the one that brings its calls, a file is gone
+            c.writing.keep(&v["writing"]);
+        }
         match kind {
             "turns" => {
                 if !patch(&mut c.turns, v) {
@@ -645,21 +501,27 @@ impl State {
                     }
                 }
             }
+            "writing" => {
+                let turn = v["turn"].as_u64().unwrap_or_default() as usize;
+                if !c.writing.grow(turn, list(&v["calls"])) && !salty {
+                    self.read_chat(id.to_owned(), false);
+                }
+            }
             "status" => {
                 let was = c.streaming;
-                c.streaming = v["streaming"] == true;
+                c.replying = v["streaming"] == true;
+                c.streaming = c.replying;
                 if was && !c.streaming {
                     c.answering = false;
-                    if v["stopped"] == true {
-                        self.restore_queue(salty);
-                    }
                     self.load_chats();
+                    self.project.named.borrow_mut().look_again();
                     if self.panel != Panel::Salty {
                         self.refresh_panel();
                     }
-                    self.send_queued()
                 }
             }
+            "queue" => self.queue_changed(salty, v),
+            "jobs" => self.set_jobs(id, &v["jobs"]),
             "title" => {
                 c.title = text(&v["title"]).into();
                 self.load_chats()
@@ -669,298 +531,4 @@ impl State {
     }
 }
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn stopped_reply_restores_queue_ahead_of_the_new_draft() {
-        let mut s = State::default();
-        s.chat.id = "c".into();
-        s.chat.streaming = true;
-        s.chat.queued = Some(json!({"text":"queued","files":[{"name":"old"}]}));
-        s.chat.files.push(json!({"name":"new"}));
-        s.fields.insert("message", "draft".into());
-        s.agent_event(&json!({"type":"status","chat":"c","streaming":false,"stopped":true}));
-        assert_eq!(s.field("message"), "queued\ndraft");
-        assert_eq!(s.chat.files.len(), 2);
-        assert_eq!(s.chat.files[0]["name"], "old");
-        assert!(s.chat.queued.is_none());
-    }
-    #[test]
-    fn follow_only_new_successful_writes_and_respect_other_panels() {
-        let mut s = State::default();
-        s.chat.id = "c".into();
-        s.chat.folder = json!({"id":"f"});
-        s.page = Page::Chat;
-        let patch = |id, content| json!({"type":"turns","chat":"c","from":0,"len":1,"turns":[{"role":"tool","tool_call_id":id,"edit":{"path":"a.rs"},"content":content}]});
-        s.agent_event(&patch("1", "Error writing"));
-        assert!(s.outbox.is_empty());
-        s.panel = Panel::Changes;
-        s.agent_event(&patch("2", "ok"));
-        s.panel = Panel::Closed;
-        s.agent_event(&patch("2", "ok"));
-        assert!(s.outbox.is_empty());
-        s.agent_event(&patch("3", "ok"));
-        s.agent_event(&patch("3", "ok"));
-        assert_eq!(s.outbox.len(), 1);
-        assert_eq!(s.field("view-path"), "a.rs");
-    }
-    #[test]
-    fn patches_replace_only_the_changed_tail() {
-        let mut t = vec![json!(1), json!(2)];
-        assert!(patch(&mut t, &json!({"from":1,"len":3,"turns":[3,4]})));
-        assert_eq!(t, vec![json!(1), json!(3), json!(4)]);
-        assert!(!patch(&mut t, &json!({"from":6,"len":7,"turns":[1]})));
-    }
-    #[test]
-    fn held_tools_include_workers_and_never_answer_twice() {
-        let mut s = State::default();
-        s.chat.id = "c".into();
-        s.chat.turns = vec![json!({"role":"tool","steps":[{"res":{"role":"tool","pending":{"id":"one"}}}]})];
-        s.decide(false, "one".into(), false, None);
-        s.decide(false, "one".into(), true, None);
-        assert_eq!(s.outbox.len(), 1);
-        assert_eq!(s.outbox[0]["args"][2]["approve"], false);
-    }
-    fn requests(s: &State) -> Vec<String> {
-        let line = |r: &V| format!("{} {}", r["args"][0].as_str().unwrap_or_default(), text(&r["args"][1]));
-        let reloads = ["GET /a/v1/chats", "GET /a/v1/folders"];
-        s.outbox.iter().map(line).filter(|r| !reloads.contains(&r.as_str())).collect()
-    }
-    /// Answer the oldest request that asked for `route` with `value`.
-    fn answer(s: &mut State, route: &str, value: V) {
-        let at =
-            s.outbox.iter().position(|r| r["args"][1] == route).unwrap_or_else(|| panic!("no request for {route}"));
-        let id = s.outbox.remove(at)["id"].clone();
-        s.receive(json!({"id":id,"reply":{"ok":true,"value":value}}));
-    }
-    fn ready(s: &mut State) {
-        s.server = json!({"state":"running"});
-        s.frame = json!({"models":[{"id":"ready","status":{"value":"loaded"}}]});
-    }
-    fn status(chat: &str, seq: u64, streaming: bool) -> V {
-        json!({"type":"status","chat":chat,"seq":seq,"streaming":streaming})
-    }
-    fn say(chat: &str, seq: u64, content: &str) -> V {
-        json!({"type":"turns","chat":chat,"seq":seq,"from":1,"len":2,"turns":[{"role":"assistant","content":content}]})
-    }
-    fn snapshot(id: &str, seq: u64, streaming: bool, content: &str) -> V {
-        let turns = [json!({"role":"user","content":"q"}), json!({"role":"assistant","content":content})];
-        json!({"id":id,"title":"T","folder":{"id":"f"},"turns":turns,"streaming":streaming,"seq":seq})
-    }
-    #[test]
-    fn opening_another_chat_or_a_new_one_never_stops_a_reply() {
-        let mut s = State::default();
-        s.chat.id = "a".into();
-        s.chat.streaming = true;
-        s.open_chat("b".into());
-        answer(&mut s, "/a/v1/chats/b", snapshot("b", 0, false, "x"));
-        s.open_chat(String::new());
-        assert!(!requests(&s).iter().any(|r| r.ends_with("/stop")), "{:?}", requests(&s));
-    }
-    #[test]
-    fn a_reply_that_ends_while_its_chat_is_being_reopened_leaves_the_composer_usable() {
-        let mut s = State::default();
-        s.chat.id = "a".into();
-        s.chat.streaming = true;
-        s.open_chat("b".into());
-        answer(&mut s, "/a/v1/chats/b", snapshot("b", 0, false, "x"));
-        s.open_chat("a".into());
-        // The end of the reply reaches the app before the answer that was read while it still ran.
-        s.agent_event(&status("a", 6, false));
-        answer(&mut s, "/a/v1/chats/a", snapshot("a", 5, true, "ab"));
-        assert!(!s.chat.streaming);
-        assert_eq!(s.chat.id, "a");
-    }
-    #[test]
-    fn coming_back_continues_the_live_text_without_loss_or_repeats() {
-        let mut s = State::default();
-        s.chat.id = "b".into();
-        s.open_chat("a".into());
-        // before the snapshot (stale), after it, and the end
-        s.agent_event(&say("a", 4, "a"));
-        s.agent_event(&say("a", 6, "abc"));
-        s.agent_event(&say("a", 7, "abcd"));
-        answer(&mut s, "/a/v1/chats/a", snapshot("a", 5, true, "ab"));
-        assert_eq!(s.chat.turns.len(), 2);
-        assert_eq!(s.chat.turns[1]["content"], "abcd");
-        assert!(s.chat.streaming);
-        // a duplicate or an old patch never takes text back
-        s.agent_event(&say("a", 6, "abc"));
-        assert_eq!(s.chat.turns[1]["content"], "abcd");
-        s.agent_event(&say("a", 8, "abcde"));
-        s.agent_event(&status("a", 9, false));
-        assert_eq!(s.chat.turns[1]["content"], "abcde");
-        assert!(!s.chat.streaming);
-    }
-    #[test]
-    fn a_missed_event_reads_the_chat_again() {
-        let mut s = State::default();
-        s.chat.id = "a".into();
-        s.chat.streaming = true;
-        s.open_chat("b".into());
-        answer(&mut s, "/a/v1/chats/b", snapshot("b", 0, false, "x"));
-        s.open_chat("a".into());
-        answer(&mut s, "/a/v1/chats/a", snapshot("a", 5, true, "ab"));
-        s.agent_event(&say("a", 6, "abc"));
-        // 7 is lost
-        s.agent_event(&say("a", 8, "abcde"));
-        assert_eq!(requests(&s), ["GET /a/v1/chats/a"]);
-        s.agent_event(&status("a", 9, false));
-        answer(&mut s, "/a/v1/chats/a", snapshot("a", 8, true, "abcde"));
-        assert_eq!(s.chat.turns[1]["content"], "abcde");
-        assert!(!s.chat.streaming, "the end that came while it was read is applied after");
-    }
-    #[test]
-    fn a_new_connection_to_the_agent_reads_the_open_chat_again() {
-        let mut s = State::default();
-        s.chat.id = "a".into();
-        s.chat.streaming = true;
-        // the Agent stopped and came back: its replies are gone
-        s.agent_event(&json!({"type":"resync"}));
-        assert!(requests(&s).contains(&"GET /a/v1/chats/a".to_string()), "{:?}", requests(&s));
-        answer(&mut s, "/a/v1/chats/a", snapshot("a", 0, false, "ab"));
-        assert!(!s.chat.streaming);
-        assert_eq!(s.chat.turns[1]["content"], "ab");
-    }
-    #[test]
-    fn switching_chats_keeps_the_screen_until_the_other_one_is_read() {
-        let mut s = State::default();
-        s.chat.id = "a".into();
-        s.chat.turns = vec![json!({"role":"user","content":"q"})];
-        s.open_chat("b".into());
-        assert_eq!((s.chat.id.as_str(), s.chat.turns.len()), ("a", 1));
-        answer(&mut s, "/a/v1/chats/b", snapshot("b", 0, false, "x"));
-        assert_eq!((s.chat.id.as_str(), s.chat.turns.len()), ("b", 2));
-        // two clicks in a row: the one read last wins, an older answer is dropped
-        s.open_chat("c".into());
-        s.open_chat("a".into());
-        answer(&mut s, "/a/v1/chats/c", snapshot("c", 0, false, "x"));
-        assert_eq!(s.chat.id, "b");
-        answer(&mut s, "/a/v1/chats/a", snapshot("a", 0, false, "x"));
-        assert_eq!(s.chat.id, "a");
-        // a click on the chat that is open drops a pending switch
-        s.open_chat("b".into());
-        s.open_chat("a".into());
-        answer(&mut s, "/a/v1/chats/b", snapshot("b", 0, false, "x"));
-        assert_eq!(s.chat.id, "a");
-    }
-    #[test]
-    fn a_queued_message_is_sent_when_its_chat_ends_in_the_background() {
-        let mut s = State::default();
-        ready(&mut s);
-        s.chat.id = "a".into();
-        s.chat.streaming = true;
-        s.chat.queued = Some(json!({"text":"next","files":[],"agent":"work"}));
-        s.open_chat("b".into());
-        answer(&mut s, "/a/v1/chats/b", snapshot("b", 0, false, "x"));
-        assert!(requests(&s).is_empty(), "{:?}", requests(&s));
-        s.agent_event(&status("a", 3, false));
-        let sent = requests(&s);
-        assert!(sent.contains(&"POST /a/v1/chats/a/send".to_string()), "{sent:?}");
-        let send = s.outbox.iter().find(|r| r["args"][1] == "/a/v1/chats/a/send").unwrap();
-        assert_eq!(send["args"][2]["text"], "next");
-        assert_eq!(s.chat.id, "b");
-    }
-    #[test]
-    fn a_message_whose_chat_is_still_being_created_goes_out_after_leaving() {
-        let mut s = State::default();
-        ready(&mut s);
-        s.chat.folder = json!({"id":"f"});
-        s.fields.insert("message", "hello".into());
-        s.send(false);
-        assert_eq!(requests(&s), ["POST /a/v1/chats"]);
-        s.open_chat(String::new());
-        answer(&mut s, "/a/v1/chats", json!({"id":"n"}));
-        assert!(requests(&s).contains(&"POST /a/v1/chats/n/send".to_string()), "{:?}", requests(&s));
-    }
-    #[test]
-    fn running_chats_in_the_background_hold_back_a_restart() {
-        let mut s = State::default();
-        s.receive(json!({"event":"update","data":{"state":"ready","version":"1.1.0"}}));
-        s.chat.id = "b".into();
-        s.agent_event(&status("a", 1, true));
-        s.restart_updated();
-        assert!(s.outbox.is_empty());
-        assert!(!s.error.is_empty());
-        s.agent_event(&status("a", 2, false));
-        s.error.clear();
-        s.restart_updated();
-        assert_eq!(s.outbox.iter().filter(|r| r["channel"] == "update:restart").count(), 1);
-    }
-    #[test]
-    fn an_approval_in_a_chat_that_is_not_open_waits_there() {
-        let mut s = State::default();
-        s.chat.id = "b".into();
-        let asked = json!({"role":"tool","content":"","pending":{"id":"p","kind":"edit"}});
-        s.agent_event(&json!({"type":"turns","chat":"a","seq":4,"from":0,"len":1,"turns":[asked]}));
-        assert!(s.chat.turns.is_empty() && s.chat.approval.id.is_empty());
-        s.open_chat("a".into());
-        let turns = [asked.clone()];
-        answer(&mut s, "/a/v1/chats/a", json!({"id":"a","turns":turns,"streaming":true,"seq":4,"folder":{"id":"f"}}));
-        assert_eq!(s.chat.approval.id, "p");
-        s.decide(false, "p".into(), true, None);
-        assert_eq!(requests(&s), ["POST /a/v1/chats/a/decide"]);
-    }
-    #[test]
-    fn a_message_of_a_chat_that_was_stopped_in_the_background_comes_back_as_a_draft() {
-        let mut s = State::default();
-        ready(&mut s);
-        s.chat.id = "a".into();
-        s.chat.streaming = true;
-        s.chat.queued = Some(json!({"text":"next","files":[]}));
-        s.open_chat("b".into());
-        answer(&mut s, "/a/v1/chats/b", snapshot("b", 0, false, "x"));
-        s.agent_event(&json!({"type":"status","chat":"a","seq":3,"streaming":false,"stopped":true}));
-        assert!(requests(&s).is_empty(), "{:?}", requests(&s));
-        s.open_chat("a".into());
-        answer(&mut s, "/a/v1/chats/a", snapshot("a", 3, false, "ab"));
-        assert_eq!(s.field("message"), "next");
-        assert!(s.chat.queued.is_none() && !s.chat.streaming);
-    }
-    #[test]
-    fn the_list_never_takes_a_chat_back_to_an_older_state_and_deleting_forgets_it() {
-        let mut s = State::default();
-        s.agent_event(&status("a", 7, true));
-        s.merge_listed(&json!([{"id":"a","streaming":false,"seq":5},{"id":"b","streaming":true,"seq":2}]));
-        assert!(s.replies_running());
-        s.agent_event(&status("a", 8, false));
-        assert!(s.replies_running(), "b runs");
-        s.cache.insert("selected-chat".into(), json!({"id":"b"}));
-        s.modal = Some("delete-chat".into());
-        s.confirm_chat_action();
-        let deleting = s.outbox.iter().find(|r| r["args"][0] == "DELETE").unwrap()["id"].clone();
-        s.receive(json!({"id":deleting,"reply":{"ok":true,"value":{}}}));
-        assert!(!s.replies_running());
-        // a new connection starts from what the Agent lists now
-        s.agent_event(&status("a", 9, true));
-        s.agent_event(&json!({"type":"resync"}));
-        assert!(!s.replies_running());
-    }
-    #[test]
-    fn a_new_connection_ends_a_conversation_with_salty_the_agent_no_longer_runs() {
-        let mut s = State::default();
-        s.salty.id = "e_1".into();
-        s.salty.streaming = true;
-        s.agent_event(&json!({"type":"resync"}));
-        s.receive(json!({"id":s.outbox.iter().find(|r| r["args"][1] == "/a/v1/chats/e_1").unwrap()["id"],
-            "reply":{"ok":false,"error":"no chat"}}));
-        assert!(!s.salty.streaming);
-    }
-    #[test]
-    fn queued_chat_waits_for_a_loaded_model() {
-        let mut s = State::default();
-        s.chat.folder = json!({"id":"folder"});
-        s.server = json!({"state":"starting"});
-        s.fields.insert("message", "hi".into());
-        s.send(false);
-        assert!(s.outbox.is_empty());
-        s.server = json!({"state":"running"});
-        s.frame = json!({"models":[{"id":"ready","status":{"value":"loaded"}}]});
-        s.send_queued();
-        s.send_queued();
-        assert_eq!(s.outbox.len(), 1);
-        s.receive(json!({"id":1,"reply":{"ok":true,"value":{"id":"abc"}}}));
-        assert_eq!(s.outbox[1]["args"][1], "/a/v1/chats/abc/send");
-        assert_eq!(s.outbox[1]["args"][3], true);
-    }
-}
+mod tests;

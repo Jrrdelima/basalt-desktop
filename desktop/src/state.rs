@@ -103,6 +103,8 @@ pub struct State {
     pub removal: Option<crate::preferences::Removal>,
     pub uninstall: crate::uninstall::Uninstall,
     pub update: V,
+    /// The app said once that its own check for engine versions failed.
+    pub(crate) versions_warned: bool,
     /// Updates keep running when the user selects another machine.
     pub(crate) manager_updates: HashMap<String, V>,
     pub manual_updates: bool,
@@ -115,11 +117,25 @@ pub struct State {
     pub setup: Setup,
     pub bench: crate::benchmark::Benchmark,
     pub composer: crate::composer::Composer,
+    pub mention: crate::message_box::Mention,
+    /// Which question the message box shows again, counted from the newest.
+    pub recalled: Option<usize>,
     pub chat: Conversation,
     /// Every chat the Agent has told this app about, as of the last event seen.
     pub(crate) live: HashMap<String, crate::groups::Live>,
-    /// What was typed in chats that are no longer open.
-    pub(crate) deferred: HashMap<String, crate::chat::Deferred>,
+    /// Chats that are not open and wait for a reply to start, with the model they were asked of.
+    pub(crate) due: HashMap<String, String>,
+    /// Messages on their way to the Agent, by the conversation they were written in (Salty's or the chat, and its
+    /// generation): the first is being sent, the others follow.
+    pub sending: HashMap<(bool, u64), Vec<V>>,
+    /// Changes to waiting messages on their way to the Agent, by chat: the first is being sent, the others follow.
+    pub(crate) changing: HashMap<String, Vec<crate::queue::Change>>,
+    /// Messages the Agent refused after their chat was left: drafts when it is opened again.
+    pub(crate) returned: HashMap<String, Vec<V>>,
+    /// The commands in the background of every chat.
+    pub(crate) jobs: crate::jobs::Jobs,
+    pub(crate) drafts: HashMap<String, crate::drafts::Kept>,
+    pub(crate) draft_typed: u64,
     /// The chat being read from the Agent.
     pub(crate) opening: Option<crate::chat::Opening>,
     pub(crate) opened: u64,
@@ -305,7 +321,7 @@ impl State {
                     self.plans.waiting_frame = v["state"] == "running";
                     self.invalidate_fit(!self.plans.waiting_frame);
                 }
-                self.send_queued();
+                self.resume_due();
                 self.drive_model();
             }
             "setup" => self.setup_update(v.clone()),
@@ -326,7 +342,7 @@ impl State {
             _ => {}
         }
         if v["type"] == "state" {
-            self.send_queued()
+            self.resume_due()
         }
         if matches!(text(&v["type"]), "state" | "server") {
             self.sync_engine_models();
@@ -426,7 +442,10 @@ impl State {
         self.discard_salty(&old_salty);
         self.reset_project();
         self.opening = None;
+        self.forget_saving();
         self.leave();
+        self.sending.clear();
+        self.changing.clear();
         self.chat = Conversation { generation: self.chat.generation + 1, ..Default::default() };
         self.set_chats(V::Null);
         self.set_folders(V::Null);
@@ -469,6 +488,7 @@ impl State {
         }
         self.call("stream:subscribe", json!([]), |_, _| {});
         self.load_chats();
+        self.reread_drafts();
         self.fetch("/a/v1/hello");
         self.connecting = 4;
         for key in ["engine", "server", "config", "setup"] {

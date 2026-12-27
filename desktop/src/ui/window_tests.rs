@@ -1,7 +1,10 @@
 use super::{CODES, Desktop, Page, V, input, json};
 use gpui::{Entity, TestAppContext, VisualTestContext};
 pub(super) fn window(cx: &mut TestAppContext, page: Page) -> (Entity<Desktop>, &mut VisualTestContext) {
-    cx.update(input::bindings);
+    cx.update(|cx| {
+        input::bindings(cx);
+        super::select::bindings(cx)
+    });
     let (view, cx) = cx.add_window_view(|w, cx| {
         let mut ui = Desktop::build(w, cx);
         ui.s.go(page);
@@ -238,6 +241,173 @@ fn clicking_a_turn_button_does_not_focus_the_composer(cx: &mut TestAppContext) {
     cx.simulate_mouse_up(position, MouseButton::Left, Default::default());
     cx.run_until_parked();
     cx.update(|w, app| assert!(!view.read(app).inputs["message"].read(app).focus_handle(app).is_focused(w)));
+}
+
+#[gpui::test]
+fn switching_chats_keeps_the_old_chat_until_the_reply_lands(cx: &mut TestAppContext) {
+    let (view, cx) = window(cx, Page::Chat);
+    cx.update(|w, app| {
+        view.update(app, |ui, cx| {
+            ui.s.chat.id = "old".into();
+            ui.s.chat.folder = json!({"id":"f","path":"/work/demo","name":"demo"});
+            ui.s.chat.turns =
+                vec![json!({"role":"user","content":"first"}), json!({"role":"assistant","content":"answer"})];
+            ui.sync(w, cx)
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|w, app| {
+        view.update(app, |ui, cx| {
+            ui.s.open_chat("new".into());
+            ui.sync(w, cx)
+        })
+    });
+    cx.run_until_parked();
+    // The fetch is still in flight: the old chat stays, the empty picker does not flash.
+    cx.update(|_, app| {
+        let s = &view.read(app).s;
+        assert_eq!(s.chat.id, "old");
+        assert_eq!(s.chat.turns.len(), 2);
+        assert!(s.outbox.iter().any(|r| r["args"][1] == "/a/v1/chats/new"));
+    });
+    assert!(cx.debug_bounds("chat-stack").is_some());
+    assert!(cx.debug_bounds("pick-title").is_none());
+    cx.update(|w, app| {
+        view.update(app, |ui, cx| {
+            let req = ui.s.outbox.iter().find(|r| r["args"][1] == "/a/v1/chats/new").cloned().unwrap();
+            ui.s.receive(json!({"id":req["id"],"reply":{"ok":true,"value":{"id":"new","title":"Second","folder":{"id":"f","path":"/work/demo","name":"demo"},"turns":[{"role":"user","content":"next"}]}}}));
+            ui.sync(w, cx)
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let s = &view.read(app).s;
+        assert_eq!(s.chat.id, "new");
+        assert_eq!(s.chat.turns.len(), 1);
+        assert_eq!(s.focus, None);
+    });
+    assert!(cx.debug_bounds("chat-stack").is_some());
+}
+
+#[gpui::test]
+fn switching_from_another_page_stays_until_the_reply_lands(cx: &mut TestAppContext) {
+    // From Models or Engine the page must not flip to Chat (rendering the
+    // stale or empty conversation) before the fetch resolves.
+    let (view, cx) = window(cx, Page::Models);
+    cx.update(|w, app| {
+        view.update(app, |ui, cx| {
+            ui.s.chat.id = "old".into();
+            ui.s.chat.turns = vec![json!({"role":"user","content":"first"})];
+            ui.sync(w, cx)
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|w, app| {
+        view.update(app, |ui, cx| {
+            ui.s.open_chat("new".into());
+            ui.sync(w, cx)
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let s = &view.read(app).s;
+        assert_eq!(s.page, Page::Models);
+        assert_eq!(s.chat.id, "old");
+    });
+    assert!(cx.debug_bounds("chat-stack").is_none());
+    cx.update(|w, app| {
+        view.update(app, |ui, cx| {
+            let req = ui.s.outbox.iter().find(|r| r["args"][1] == "/a/v1/chats/new").cloned().unwrap();
+            ui.s.receive(json!({"id":req["id"],"reply":{"ok":true,"value":{"id":"new","turns":[{"role":"user","content":"next"}]}}}));
+            ui.sync(w, cx)
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let s = &view.read(app).s;
+        assert_eq!(s.page, Page::Chat);
+        assert_eq!(s.chat.id, "new");
+    });
+    assert!(cx.debug_bounds("chat-stack").is_some());
+}
+
+#[gpui::test]
+fn switching_from_a_fresh_chat_keeps_the_picker_until_the_reply_lands(cx: &mut TestAppContext) {
+    // A chat with no turns has nothing to keep on screen; the picker stays
+    // put while the fetch runs instead of collapsing to an empty transcript.
+    let (view, cx) = window(cx, Page::Chat);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("pick-title").is_some());
+    cx.update(|w, app| {
+        view.update(app, |ui, cx| {
+            ui.s.open_chat("new".into());
+            ui.sync(w, cx)
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let s = &view.read(app).s;
+        assert!(s.chat.id.is_empty());
+        assert!(s.chat.turns.is_empty());
+    });
+    assert!(cx.debug_bounds("pick-title").is_some());
+    assert!(cx.debug_bounds("chat-stack").is_none());
+    cx.update(|w, app| {
+        view.update(app, |ui, cx| {
+            let req = ui.s.outbox.iter().find(|r| r["args"][1] == "/a/v1/chats/new").cloned().unwrap();
+            ui.s.receive(json!({"id":req["id"],"reply":{"ok":true,"value":{"id":"new","turns":[{"role":"user","content":"next"}]}}}));
+            ui.sync(w, cx)
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let s = &view.read(app).s;
+        assert_eq!(s.chat.id, "new");
+    });
+    assert!(cx.debug_bounds("chat-stack").is_some());
+    assert!(cx.debug_bounds("pick-title").is_none());
+}
+
+#[gpui::test]
+fn a_stale_chat_reply_does_not_replace_the_newer_switch(cx: &mut TestAppContext) {
+    let (view, cx) = window(cx, Page::Chat);
+    cx.update(|w, app| {
+        view.update(app, |ui, cx| {
+            ui.s.chat.id = "old".into();
+            ui.s.chat.turns = vec![json!({"role":"user","content":"first"})];
+            ui.s.open_chat("first".into());
+            ui.s.open_chat("second".into());
+            ui.sync(w, cx)
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|w, app| {
+        view.update(app, |ui, cx| {
+            // The reply for the first switch arrives after the second was made.
+            let req = ui.s.outbox.iter().find(|r| r["args"][1] == "/a/v1/chats/first").cloned().unwrap();
+            ui.s.receive(json!({"id":req["id"],"reply":{"ok":true,"value":{"id":"first","turns":[{"role":"user","content":"stale"}]}}}));
+            ui.sync(w, cx)
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let s = &view.read(app).s;
+        assert_eq!(s.chat.id, "old");
+        assert_eq!(s.chat.turns.len(), 1);
+    });
+    cx.update(|w, app| {
+        view.update(app, |ui, cx| {
+            let req = ui.s.outbox.iter().find(|r| r["args"][1] == "/a/v1/chats/second").cloned().unwrap();
+            ui.s.receive(json!({"id":req["id"],"reply":{"ok":true,"value":{"id":"second","turns":[{"role":"user","content":"fresh"}]}}}));
+            ui.sync(w, cx)
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let s = &view.read(app).s;
+        assert_eq!(s.chat.id, "second");
+        assert_eq!(s.chat.turns[0]["content"], "fresh");
+    });
 }
 
 #[gpui::test]
@@ -1352,10 +1522,10 @@ fn replay_salty(cx: &mut TestAppContext) {
                             }
                             "#drawer [data-ask]" => {
                                 assert_eq!(
-                                    ui.s.salty.queued.as_ref().unwrap()["text"],
+                                    ui.s.sending[&(true, ui.s.salty.generation)][0]["text"],
                                     fixture["exchange"][0]["content"]
                                 );
-                                ui.s.salty.queued = None;
+                                ui.s.sending.clear();
                                 ui.s.salty.id = "salty".into();
                             }
                             "#drawer textarea" => assert!(ui.inputs["salty"].read(cx).focus_handle(cx).is_focused(w)),
@@ -1685,4 +1855,31 @@ fn a_blocked_local_pc_can_still_pair_by_address_code_and_ssh() {
     assert_eq!(s.outbox.last().unwrap()["channel"], "machines:select");
     answer(&mut s, V::Null);
     assert_eq!(s.machine["id"], "ssh");
+}
+
+/// What is typed is given to the Agent once the typing pauses, not at every key.
+#[gpui::test]
+fn a_pause_in_the_typing_keeps_the_draft(cx: &mut TestAppContext) {
+    let (view, cx) = window(cx, Page::Chat);
+    cx.update(|w, app| {
+        view.update(app, |ui, cx| {
+            ui.s.chat.id = "c".into();
+            ui.s.chat.folder = json!({"id":"f"});
+            ui.s.focus = Some("message");
+            ui.sync(w, cx);
+        })
+    });
+    cx.run_until_parked();
+    let asked = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| {
+            let sent = view.read(app).s.outbox.iter().filter(|r| r["args"][0] == "PUT");
+            sent.map(|r| r["args"][2]["text"].clone()).collect::<Vec<_>>()
+        })
+    };
+    cx.simulate_keystrokes("h a l");
+    assert!(asked(cx).is_empty());
+    cx.simulate_keystrokes("f");
+    cx.executor().advance_clock(std::time::Duration::from_millis(400));
+    cx.run_until_parked();
+    assert_eq!(asked(cx), [json!("half")]);
 }

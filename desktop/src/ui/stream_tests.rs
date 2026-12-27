@@ -214,3 +214,24 @@ fn stop_errors_and_chat_changes_cannot_leave_a_hidden_answer(cx: &mut TestAppCon
     win.update(|_, app| assert!(view.read(app).streams[0].replies.borrow().contains_key(&1)));
     assert!(win.debug_bounds("chat-last").is_some());
 }
+
+#[gpui::test]
+fn a_reply_that_waits_for_the_engine_says_so_under_its_half_and_the_new_one_over_it(cx: &mut TestAppContext) {
+    let (view, win) = window(cx, Page::Chat);
+    start(&view, win);
+    // nothing of the reply is here yet: the line stands in the place of "Working"
+    let waits = json!({"why":"The engine stopped. Trying again.","n":1,"waiting":true});
+    frame(&view, win, patch(1, vec![json!({"role":"assistant","content":"","stats":"","retry":waits})]));
+    let alone = win.debug_bounds("reply-retry").unwrap();
+    assert!(win.debug_bounds("chat-last").is_none());
+    let half = json!({"role":"assistant","content":"Half a reply","stats":"","retry":waits});
+    frame(&view, win, patch(1, vec![half]));
+    let (line, text) = (win.debug_bounds("reply-retry").unwrap(), win.debug_bounds("chat-last").unwrap());
+    assert!(line.top() >= text.bottom() && line.top() > alone.top(), "line {line:?} text {text:?}");
+    let again = json!({"why":"The engine stopped during this reply, so it was written again.","n":1,"waiting":false});
+    frame(&view, win, patch(1, vec![json!({"role":"assistant","content":"The whole reply","retry":again})]));
+    advance(win, 200);
+    frame(&view, win, status());
+    let (line, text) = (win.debug_bounds("reply-retry").unwrap(), win.debug_bounds("chat-last").unwrap());
+    assert!(line.bottom() <= text.top(), "line {line:?} text {text:?}");
+}
