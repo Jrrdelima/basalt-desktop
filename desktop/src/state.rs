@@ -119,6 +119,8 @@ pub struct State {
     /// Messages on their way to the Agent, by the conversation they were written in (Salty's or the chat, and its
     /// generation): the first is being sent, the others follow.
     pub sending: HashMap<(bool, u64), Vec<V>>,
+    /// Changes to waiting messages on their way to the Agent, by chat: the first is being sent, the others follow.
+    pub(crate) changing: HashMap<String, Vec<crate::queue::Change>>,
     /// Messages the Agent refused after their chat was left: drafts when it is opened again.
     pub(crate) returned: HashMap<String, Vec<V>>,
     /// The commands in the background of every chat.
@@ -406,6 +408,7 @@ impl State {
         self.opening = None;
         self.leave();
         self.sending.clear();
+        self.changing.clear();
         self.chat = Conversation { generation: self.chat.generation + 1, ..Default::default() };
         self.set_chats(V::Null);
         self.set_folders(V::Null);

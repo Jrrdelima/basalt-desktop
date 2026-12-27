@@ -237,6 +237,10 @@ fn a_chat_that_is_due_gets_its_reply_also_in_the_background() {
     s.receive(json!({"id":id,"reply":{"ok":true,"value":{"id":"b","seq":1,"streaming":false}}}));
     assert!(!s.chat.streaming);
 }
+/// The changes to waiting messages that are on their way, taken out of the requests: one of a chat at a time.
+fn changes(s: &mut State) -> Vec<V> {
+    s.outbox.extract_if(.., |r| text(&r["args"][1]).contains("/queue/")).collect()
+}
 #[test]
 fn a_waiting_message_is_changed_in_its_row_while_it_is_held() {
     let mut s = State::default();
@@ -246,15 +250,18 @@ fn a_waiting_message_is_changed_in_its_row_while_it_is_held() {
     s.fields.insert("message", "draft".into());
     s.edit_queued(false, "q_two");
     assert_eq!((s.field("edit-message"), s.focus), ("two", Some("edit-message")));
+    // the Agent takes each change before the next one goes out
     let change = |s: &mut State| {
-        let r = s.outbox.remove(0);
+        let sent = changes(s);
+        let [r] = &sent[..] else { panic!("not one change: {sent:?}") };
+        s.receive(json!({"id":r["id"],"reply":{"ok":true,"value":{}}}));
         (r["args"][0].clone(), text(&r["args"][1]).to_owned(), r["args"][2].clone())
     };
     let route = |id: &str| format!("/a/v1/chats/a/queue/{id}");
     assert_eq!(change(&mut s), (json!("PATCH"), route("q_two"), json!({"held":true})));
     s.fields.insert("edit-message", " ".into());
     s.submit_edit(false);
-    assert!(s.outbox.is_empty(), "never an empty message");
+    assert!(changes(&mut s).is_empty(), "never an empty message");
     s.fields.insert("edit-message", "zwei ".into());
     s.submit_edit(false);
     assert_eq!(change(&mut s), (json!("PATCH"), route("q_two"), json!({"text":"zwei","held":false})));
@@ -270,13 +277,53 @@ fn a_waiting_message_is_changed_in_its_row_while_it_is_held() {
     s.edit_queued(false, "q_one");
     s.agent_event(&queue("a", 2, &["two"], V::Null));
     assert!(s.chat.queue.editing.is_none() && s.field("edit-message").is_empty());
-    s.outbox.clear();
+    change(&mut s);
     s.send_queued_now(false, "q_two");
     s.move_queued(false, "q_two", 0);
     s.delete_queued(false, "q_two");
     assert_eq!(change(&mut s).2, json!({"now":true}));
     assert_eq!(change(&mut s).2, json!({"at":0}));
     assert_eq!(change(&mut s).0, "DELETE");
+}
+#[test]
+fn changes_to_a_waiting_message_go_in_order_and_end_with_its_deletion() {
+    let mut s = State::default();
+    s.chat.id = "a".into();
+    s.agent_event(&queue("a", 1, &["one", "two"], V::Null));
+    s.edit_queued(false, "q_one");
+    s.fields.insert("edit-message", "eins".into());
+    s.submit_edit(false);
+    s.delete_queued(false, "q_one");
+    // clicked again before the Agent answered
+    s.delete_queued(false, "q_one");
+    s.edit_queued(false, "q_one");
+    s.release_queued(false);
+    // another chat has a line of its own, and this one goes on when it is left
+    s.chat.id = "b".into();
+    s.delete_queued(false, "q_x");
+    s.chat.id = "a".into();
+    let answer = |s: &mut State, r: &V, reply: V| {
+        s.receive(json!({"id":r["id"],"reply":reply}));
+        format!("{} {} {}", text(&r["args"][0]), text(&r["args"][1]), r["args"][2])
+    };
+    let ok = json!({"ok":true,"value":{}});
+    let sent = changes(&mut s);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(answer(&mut s, &sent[0], ok.clone()), r#"PATCH /a/v1/chats/a/queue/q_one {"held":true}"#);
+    assert_eq!(answer(&mut s, &sent[1], ok.clone()), "DELETE /a/v1/chats/b/queue/q_x {}");
+    // a refused change is said and holds nothing up
+    let sent = changes(&mut s);
+    assert_eq!(sent.len(), 1);
+    let patch = answer(&mut s, &sent[0], json!({"ok":false,"error":"no"}));
+    assert!(patch.starts_with("PATCH") && patch.contains("eins") && s.error == "no", "{patch}");
+    s.error.clear();
+    let sent = changes(&mut s);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(answer(&mut s, &sent[0], ok), "DELETE /a/v1/chats/a/queue/q_one {}");
+    assert_eq!(s.chat.queue.items.len(), 1, "the row is gone before the Agent's event");
+    assert!(
+        changes(&mut s).is_empty() && s.changing.is_empty() && s.error.is_empty() && s.chat.queue.editing.is_none()
+    );
 }
 #[test]
 fn a_picture_waits_when_the_model_that_came_cannot_read_it() {

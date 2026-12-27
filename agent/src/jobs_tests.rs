@@ -87,6 +87,10 @@ fn a_test_run_is_summed_up_by_its_counts() {
     let of = |out: &str, exit| summary(out, exit, Why::Itself);
     assert_eq!(of("test result: ok. 12 passed; 0 failed; finished", Some(0)), "12 passed");
     assert_eq!(of("Tests:       2 failed, 7 passed, 9 total", Some(1)), "2 failed");
+    assert_eq!(of("==== 3 failed in 0.12s ====", Some(1)), "3 failed");
+    assert_eq!(of(" Tests  2 failed | 7 passed (9)", Some(1)), "2 failed");
+    assert_eq!(of("Running 3 tests\n  3 passed (2.1s)", Some(0)), "3 passed");
+    assert_eq!(of("Compiling part 40\nerror: part 40 failed", Some(1)), "exit 1");
     assert_eq!(of("all good", Some(0)), "exit 0");
     assert_eq!(of("nothing passed here", Some(3)), "exit 3");
     assert_eq!(of("", None), "ended by a signal");

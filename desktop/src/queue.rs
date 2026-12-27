@@ -30,6 +30,13 @@ impl Queue {
         self.items.iter().find(|q| q["id"] == id)
     }
 }
+/// A change to a waiting message.
+pub(crate) struct Change {
+    /// The message it is for.
+    of: String,
+    /// What to change; nothing takes the message back.
+    to: Option<V>,
+}
 /// The field a conversation's messages are written in.
 pub(crate) fn box_key(salty: bool) -> &'static str {
     if salty { "salty" } else { "message" }
@@ -269,11 +276,58 @@ impl State {
     }
 
     fn change_queued(&mut self, salty: bool, id: &str, change: V) {
-        self.queue_request(salty, "PATCH", id, change)
+        self.queue_change(salty, id, Some(change))
     }
-    fn queue_request(&mut self, salty: bool, method: &str, id: &str, body: V) {
-        let route = format!("/a/v1/chats/{}/queue/{}", self.conv(salty).id, encode(id));
-        self.call("agent:request", json!([method, route, body]), |_, _| {});
+    /// Tell the Agent of a change. Those of a chat go one after another, so they arrive in the order they were made.
+    fn queue_change(&mut self, salty: bool, id: &str, to: Option<V>) {
+        let chat = self.conv(salty).id.clone();
+        let line = self.changing.entry(chat.clone()).or_default();
+        // nothing is left to change once it is taken back
+        if line.iter().any(|c| c.of == id && c.to.is_none()) {
+            return;
+        }
+        line.push(Change { of: id.into(), to });
+        if line.len() == 1 {
+            self.change_next(chat)
+        }
+    }
+    /// Send the first change of a chat's line, and the others after it, also when the Agent refuses one.
+    fn change_next(&mut self, chat: String) {
+        let Some(change) = self.changing.get(&chat).and_then(|line| line.first()) else {
+            self.changing.remove(&chat);
+            return;
+        };
+        let route = format!("/a/v1/chats/{chat}/queue/{}", encode(&change.of));
+        let (method, body) = change.to.clone().map_or(("DELETE", json!({})), |to| ("PATCH", to));
+        self.request("agent:request", json!([method, route, body]), move |s, r| {
+            let done = s.changing.get_mut(&chat).map(|line| line.remove(0));
+            match r {
+                // the row goes at once: a click on it before the Agent's word would ask for a message that is gone
+                Ok(_) => {
+                    if let Some(Change { of, to: None }) = done {
+                        s.forget_queued(&chat, &of)
+                    }
+                }
+                Err(e) => s.error = e,
+            }
+            s.change_next(chat)
+        });
+    }
+    fn forget_queued(&mut self, chat: &str, id: &str) {
+        for salty in [false, true] {
+            if self.conv(salty).id == chat {
+                self.conv_mut(salty).queue.items.retain(|q| q["id"] != id);
+                self.end_lost_edit(salty);
+            }
+        }
+    }
+    /// The field of a message that waits no longer closes.
+    fn end_lost_edit(&mut self, salty: bool) {
+        let queue = &mut self.conv_mut(salty).queue;
+        if queue.editing.as_deref().is_some_and(|id| queue.get(id).is_none()) {
+            queue.editing = None;
+            self.cancel_edit(salty);
+        }
     }
     /// Change a waiting message in its row. It does not go out meanwhile.
     pub fn edit_queued(&mut self, salty: bool, id: &str) {
@@ -306,7 +360,7 @@ impl State {
         }
     }
     pub fn delete_queued(&mut self, salty: bool, id: &str) {
-        self.queue_request(salty, "DELETE", id, json!({}));
+        self.queue_change(salty, id, None);
     }
     pub fn send_queued_now(&mut self, salty: bool, id: &str) {
         self.change_queued(salty, id, json!({"now":true}));
@@ -317,12 +371,8 @@ impl State {
     }
     /// Take the queue of an event or of the chat as it was read.
     pub(crate) fn queue_changed(&mut self, salty: bool, v: &V) {
-        let c = self.conv_mut(salty);
-        c.queue.update(v);
-        if c.queue.editing.as_deref().is_some_and(|id| c.queue.get(id).is_none()) {
-            c.queue.editing = None;
-            self.cancel_edit(salty);
-        }
+        self.conv_mut(salty).queue.update(v);
+        self.end_lost_edit(salty);
         self.resume_due();
     }
 }

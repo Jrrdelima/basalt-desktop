@@ -163,8 +163,23 @@ fn queue(waiting: &[&str], paused: bool) -> serde_json::Value {
     json!({"type":"queue","chat":"a","streaming":!paused,"queue":waiting.iter().map(row).collect::<Vec<_>>(),
         "paused":paused,"due":null})
 }
+/// The last message or change to a waiting one. The Agent takes every change, so the next one follows.
 fn last(view: &Entity<Desktop>, win: &mut VisualTestContext) -> (String, String, serde_json::Value) {
-    let r = edit(view, win, |ui| ui.s.outbox.drain(..).next_back().unwrap());
+    let r = edit(view, win, |ui| {
+        let mut last = None;
+        while !ui.s.outbox.is_empty() {
+            for r in std::mem::take(&mut ui.s.outbox) {
+                let route = r["args"][1].as_str().unwrap_or_default();
+                if route.contains("/queue/") {
+                    ui.s.receive(json!({"id":r["id"],"reply":{"ok":true,"value":{}}}));
+                } else if !route.ends_with("/send") {
+                    continue;
+                }
+                last = Some(r);
+            }
+        }
+        last.unwrap()
+    });
     let word = |i: usize| r["args"][i].as_str().unwrap().to_owned();
     (word(0), word(1).replace("/a/v1/chats/a/", ""), r["args"][2].clone())
 }
@@ -192,6 +207,9 @@ fn messages_that_wait_are_sent_changed_moved_and_deleted_in_their_rows(cx: &mut 
     assert_eq!(last(&view, win), ("PATCH".into(), "queue/q_two".into(), json!({"now":true})));
     click(win, "queued-delete-2");
     assert_eq!(last(&view, win).0, "DELETE");
+    win.run_until_parked();
+    assert!(win.debug_bounds("queued-2").is_none(), "its row is gone");
+    edit(&view, win, |ui| ui.s.agent_event(&queue(&["one", "two", "three"], false)));
     // in place, the draft in the message box is not touched
     win.simulate_input("draft");
     click(win, "queued-edit-0");

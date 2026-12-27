@@ -143,11 +143,18 @@ fn summary(output: &str, exit: Option<i32>, why: Why) -> String {
 }
 
 /// The number before the last `word` in `text` ("12 passed;" in cargo, "Tests: 3 passed" in jest, "5 passed" in pytest).
+/// A number that belongs to the word before it is no count: "part 40 failed".
 fn last_count(text: &str, word: &str) -> Option<u64> {
     let at = text.rmatch_indices(word).find_map(|(i, _)| {
         let before = text[..i].trim_end();
         let digits: String = before.chars().rev().take_while(char::is_ascii_digit).collect();
-        (!digits.is_empty() && before.len() < i).then(|| digits.chars().rev().collect::<String>())
+        let line = before[..before.len() - digits.len()].rsplit('\n').next().unwrap_or_default();
+        let named = line.split_whitespace().next_back().is_some_and(|w| {
+            line.ends_with(char::is_whitespace)
+                && w.ends_with(char::is_alphanumeric)
+                && !w.eq_ignore_ascii_case("tests")
+        });
+        (!digits.is_empty() && before.len() < i && !named).then(|| digits.chars().rev().collect::<String>())
     })?;
     at.parse().ok()
 }
