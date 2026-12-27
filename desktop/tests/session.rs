@@ -684,6 +684,8 @@ fn local_machine_to_approval() {
     let machine = &s.uninstall.plan["machines"][0];
     assert_eq!(machine["reachable"], true, "{machine}");
     assert!(machine["parts"]["engine"].as_f64().unwrap() > 0.);
+    // the fixture's packs were put in the models folder, not downloaded
+    assert!(machine["foreign"].as_u64().unwrap() >= 3, "{machine}");
     s.start_uninstall();
     assert!(s.uninstall.locked());
     wait(&mut s, "removal done", |s| s.uninstall.phase == basalt_desktop::uninstall::Phase::Done);

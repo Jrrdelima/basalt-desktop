@@ -89,6 +89,17 @@ fn downloaded_elsewhere(paths: &Paths, dirs: &[ModelDir]) -> Vec<PathBuf> {
     out
 }
 
+/// How many packs in the Manager's own models folder Basalt did not download. Removing the models deletes that whole
+/// folder, so they go too. A link to a pack elsewhere does not count: only the link goes.
+fn foreign(paths: &Paths) -> usize {
+    let own = ModelDir { path: paths.default_models(), writable: true };
+    let recorded = crate::models::recorded(&paths.downloaded());
+    crate::models::local(std::slice::from_ref(&own), &Value::Null)
+        .iter()
+        .filter(|p| is_file(&p.path) && !recorded.contains(&p.path))
+        .count()
+}
+
 /// What a removal deletes here, part by part, with the bytes each takes on disk. `models` adds the Manager's own
 /// models folder and the packs it downloaded elsewhere; without it the models folder stays. Folders the person picked
 /// stay with everything Basalt did not download, and so does `exe` (a running program Windows will not delete).
@@ -222,7 +233,7 @@ async fn preview(State(app): S) -> Result<Json<Value>, ApiError> {
         json!({
             "os": crate::hw::os(), "root": paths.root,
             "parts": PARTS.iter().map(|n| (n.to_string(), json!(p.bytes(n)))).collect::<serde_json::Map<_, _>>(),
-            "model_dirs": folders,
+            "model_dirs": folders, "foreign": foreign(&paths),
         })
     })
     .await
@@ -413,6 +424,22 @@ mod tests {
         assert_eq!(names(&on, "models"), ["models", "got.basalt", "next.basalt.part"]);
         assert!(on.bytes("models") >= 119_000);
         assert_eq!(on.bytes("engine"), off.bytes("engine"));
+    }
+
+    #[test]
+    fn packs_basalt_did_not_download_are_counted_in_its_own_models_folder() {
+        let t = tempfile::tempdir().unwrap();
+        let (paths, _) = data(t.path());
+        let own = paths.default_models();
+        assert_eq!(foreign(&paths), 1);
+        crate::models::record(&paths.downloaded(), &own.join("own.basalt")).unwrap();
+        assert_eq!(foreign(&paths), 0);
+        fs::create_dir_all(own.join("mine")).unwrap();
+        fs::write(own.join("copied.basalt"), b"x").unwrap();
+        fs::write(own.join("mine/moved.basalt"), b"x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(t.path().join("mnt-models/theirs.basalt"), own.join("link.basalt")).unwrap();
+        assert_eq!(foreign(&paths), 2);
     }
 
     #[test]

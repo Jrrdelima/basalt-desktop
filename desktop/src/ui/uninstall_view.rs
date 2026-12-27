@@ -91,7 +91,7 @@ impl Desktop {
                 cx,
                 "uninstall-models",
                 "Also remove models",
-                size(un::models_bytes(&u.plan)),
+                if measuring { "Measuring…".to_owned() } else { un::models_note(&u.plan) },
                 u.models,
                 locked,
             ))

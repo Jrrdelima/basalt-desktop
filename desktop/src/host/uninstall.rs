@@ -161,7 +161,7 @@ impl Host {
             let ask = async { self.link(text(&m["id"])).await?.call("GET", "/m/v1/remove/plan", &V::Null).await };
             if let Ok(Ok(p)) = tokio::time::timeout(PLAN_WAIT, ask).await {
                 row["reachable"] = json!(true);
-                for k in ["os", "root", "parts", "model_dirs"] {
+                for k in ["os", "root", "parts", "model_dirs", "foreign"] {
                     row[k] = p[k].clone();
                 }
             }
