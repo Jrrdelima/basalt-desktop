@@ -113,6 +113,8 @@ pub struct State {
     pub(crate) live: HashMap<String, crate::groups::Live>,
     /// What was typed in chats that are no longer open.
     pub(crate) deferred: HashMap<String, crate::chat::Deferred>,
+    pub(crate) drafts: HashMap<String, crate::drafts::Kept>,
+    pub(crate) draft_typed: u64,
     /// The chat being read from the Agent.
     pub(crate) opening: Option<crate::chat::Opening>,
     pub(crate) opened: u64,
@@ -394,6 +396,7 @@ impl State {
         self.discard_salty(&old_salty);
         self.reset_project();
         self.opening = None;
+        self.forget_saving();
         self.leave();
         self.chat = Conversation { generation: self.chat.generation + 1, ..Default::default() };
         self.set_chats(V::Null);
@@ -437,6 +440,7 @@ impl State {
         }
         self.call("stream:subscribe", json!([]), |_, _| {});
         self.load_chats();
+        self.reread_drafts();
         self.fetch("/a/v1/hello");
         self.connecting = 4;
         for key in ["engine", "server", "config", "setup"] {
