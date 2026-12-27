@@ -1,6 +1,6 @@
 use super::{fields_view::*, shell::*, *};
 use basalt_desktop::{
-    agent_settings::{OUTPUTS, TIMEOUTS},
+    agent_settings::{ASIDE, LONGEST, OUTPUTS, TIMEOUTS},
     message_box::LONG_PASTE,
 };
 
@@ -130,9 +130,20 @@ impl Desktop {
                 group("Limits")
                     .child(rounds("tool_rounds", "agent-tool", "Tool rounds", "Per message. 0 is no limit."))
                     .child(
-                        item("Command timeout", "A command running longer is ended, with everything it started")
+                        item("Move to the background", "A command running longer goes on there, and so does the agent")
+                            .child(options(s, cx, "background_after_s", "agent-aside", ASIDE)),
+                    )
+                    .child(
+                        item("Command timeout", "Ends a command the agent set no limit for. Servers keep running.")
                             .child(options(s, cx, "command_timeout_s", "agent-timeout", TIMEOUTS)),
                     )
+                    .child(item("Longest timeout", "The most the agent may set for a command").child(options(
+                        s,
+                        cx,
+                        "command_timeout_max_s",
+                        "agent-longest",
+                        LONGEST,
+                    )))
                     .child(item("Command output", "How much of each command's output the model reads").child(options(
                         s,
                         cx,
@@ -196,14 +207,10 @@ impl Desktop {
             })
             .child(dialog_header("Agent settings", "agent-close", close, cx).mx(px(24.)).measure("agent-heading", cx))
             .child(
-                word(
-                    "How the agent works in your folders. Stop always ends a turn and anything it is running.",
-                    14.,
-                    SOFT,
-                )
-                .px(px(24.))
-                .mt(px(4.))
-                .flex_none(),
+                word("How the agent works in your folders. Stop ends a reply and the command it waits for.", 14., SOFT)
+                    .px(px(24.))
+                    .mt(px(4.))
+                    .flex_none(),
             )
             .child(
                 col()

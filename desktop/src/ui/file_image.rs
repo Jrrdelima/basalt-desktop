@@ -157,6 +157,8 @@ struct PreviewKey {
 pub struct Slot {
     recent: Option<(PreviewKey, Picture)>,
     generation: Option<u64>,
+    /// The answer an open output was drawn from.
+    answer: u64,
     zoomed: bool,
     loading: Option<Task<()>>,
     pub result: Option<Result<Picture, String>>,
@@ -190,6 +192,18 @@ impl Desktop {
             if self.file_image.generation.is_some() {
                 self.file_image.reset(None);
                 self.source.update(cx, |input, cx| input.set_text("", cx));
+            }
+            return;
+        }
+        if let Some(answer) = v["answer"].as_u64() {
+            let more = self.file_image.generation == Some(generation);
+            if !more {
+                self.file_image.reset(Some(generation));
+            }
+            if self.file_image.answer != answer {
+                self.file_image.answer = answer;
+                let raw = text(&v["text"]).trim_end().to_owned();
+                self.source.update(cx, |input, cx| input.set_output(raw, more, cx));
             }
             return;
         }

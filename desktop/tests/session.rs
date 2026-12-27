@@ -374,6 +374,20 @@ fn local_machine_to_approval() {
     s.decide(false, id, false, None);
     wait(&mut s, "reply after two denials", |s| !s.chat.streaming);
     assert!(denied(&s) == 3 && !columns.exists());
+    // a command goes on in the background after the reply, and its end starts the next reply by itself
+    s.fields.insert("message", "[bg short] serve".into());
+    s.send(false);
+    wait(&mut s, "approval of the server", |s| !held(&s.chat.turns).is_empty());
+    let id = text(&held(&s.chat.turns)[0]["id"]).to_owned();
+    s.decide(false, id, true, None);
+    wait(&mut s, "server in the background", |s| {
+        s.jobs_of(&s.chat.id).iter().any(|j| j["url"] == "http://localhost:8123/")
+    });
+    wait(&mut s, "reply to its end", |s| {
+        let last = s.chat.turns.last().map_or("", |t| text(&t["content"]));
+        !s.chat.streaming && last.starts_with("I see. The command run-") && last.contains("exit 3 after")
+    });
+    assert!(s.jobs_of(&s.chat.id).is_empty() && s.may_quit());
     s.fields.insert("message", "[edit] greet".into());
     s.send(false);
     wait(&mut s, "edit approval", |s| !held(&s.chat.turns).is_empty());

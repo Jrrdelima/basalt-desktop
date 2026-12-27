@@ -225,6 +225,7 @@ impl State {
                 Some(mode) if fresh => s.chat.mode = mode,
                 kept => s.confirm_mode(kept),
             }
+            s.set_jobs(&id, &v["jobs"]);
             s.sync_approval(false);
             s.sync_question();
             s.due.remove(&id);
@@ -244,6 +245,7 @@ impl State {
     fn resync(&mut self) {
         self.live.clear();
         self.due.clear();
+        self.forget_jobs();
         self.load_chats();
         if let Some(o) = self.opening.take() {
             self.read_chat(o.id, o.fresh);
@@ -300,6 +302,7 @@ impl State {
                 if id != self.chat.id {
                     self.note_due(id, &c["due"]);
                 }
+                self.set_jobs(id, &c["jobs"]);
             }
         }
     }
@@ -453,6 +456,7 @@ impl State {
             "status" if v["streaming"] != true => self.load_chats(),
             "title" => self.load_chats(),
             "queue" => self.note_due(id, &v["due"]),
+            "jobs" => self.set_jobs(id, &v["jobs"]),
             _ => {}
         }
     }
@@ -510,6 +514,7 @@ impl State {
                 }
             }
             "queue" => self.queue_changed(salty, v),
+            "jobs" => self.set_jobs(id, &v["jobs"]),
             "title" => {
                 c.title = text(&v["title"]).into();
                 self.load_chats()

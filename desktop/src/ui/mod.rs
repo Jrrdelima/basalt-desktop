@@ -19,6 +19,7 @@ mod fit_view;
 #[cfg(any(test, debug_assertions))]
 mod frames;
 mod input;
+mod jobs_view;
 mod kept;
 #[cfg(target_os = "linux")]
 mod linux_frame;
@@ -112,6 +113,20 @@ pub(crate) struct Desktop {
     logo: Arc<RenderImage>,
     inputs: HashMap<&'static str, Entity<Input>>,
 }
+/// Whoever closes the window asks this first: commands in the background end with the app.
+struct Closing(WeakEntity<Desktop>);
+impl Global for Closing {}
+fn may_close(window: &mut Window, cx: &mut App) -> bool {
+    let Some(desktop) = cx.try_global::<Closing>().map(|c| c.0.clone()) else { return true };
+    let asked = desktop.update(cx, |ui, cx| {
+        let free = ui.s.may_quit();
+        if !free {
+            ui.sync(window, cx)
+        }
+        free
+    });
+    asked.unwrap_or(true)
+}
 const FIELDS: &[(&str, &str)] = &[
     ("branch-name", "topic"),
     ("agent-rounds", "0 for no limit"),
@@ -162,6 +177,8 @@ impl Desktop {
                 return ui;
             }
         };
+        cx.set_global(Closing(cx.weak_entity()));
+        window.on_window_should_close(cx, may_close);
         let updates = host.updates.clone();
         let quit = host.quit();
         App::on_app_quit(cx, move |_| {
@@ -662,7 +679,11 @@ impl Desktop {
             && self.s.page.shell()
             && matches!(self.s.modal.as_deref(), None | Some("chat-options" | "project-options"));
         match e.keystroke.key.as_str() {
-            "q" if e.keystroke.modifiers.platform => cx.quit(),
+            "q" if e.keystroke.modifiers.platform => {
+                if self.s.may_quit() {
+                    cx.quit()
+                }
+            }
             "k" if shortcut => {
                 self.s.menu = false;
                 self.s.switcher()

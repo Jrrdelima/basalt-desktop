@@ -65,6 +65,10 @@ impl Layout {
         old != self.scroll
     }
 
+    pub fn at_end(&self) -> bool {
+        self.scroll.y + self.height >= self.max_scroll.y
+    }
+
     fn row_for(&self, index: usize) -> usize {
         self.text.rows.partition_point(|row| row.bytes.start <= index).saturating_sub(1)
     }

@@ -3,7 +3,8 @@
 //! last question: [slow], [cut], [diff], [create], [edit], [run], [reads], [sweep], [task], [code], [mix], [fast], [think], [docs], [steady], [ask], [plan]; anything else gets a
 //! short greeting. [die] breaks off half way the first time it is asked, as an engine that died does, and is answered whole
 //! the next time; [die always] breaks off every time; [pages] reads big.txt page by page to its end.
-//! [bg] starts a server in the background and a command that is moved there after a while and fails.
+//! [bg] starts a server in the background and a command that is moved there after a while and fails; [bg short] a server
+//! that ends after three seconds.
 //! BASALT_FAKE_CONTEXT=N refuses a request of more than N tokens (three characters each) in the engine's words. `GET /v1/fake/log` lists every chat request as `{id, started_ms, ended_ms, end}` where `end` is "done" or
 //! "cancelled" (its client went away before the reply was whole), null while it runs. `POST /v1/answer_now` ends a running reply's thinking, by its `x-client-request-id`. A request without streaming that asks for a commit message gets one, and one that asks to compress a long conversation gets a short summary.
 use std::convert::Infallible;
@@ -590,6 +591,12 @@ fn decide(b: &Value) -> Step {
     if let Some(news) = q.strip_prefix("[Not from the user] ") {
         // the end of a command in the background reaches the model in the user's place
         return say(&format!("I see. {}", news.lines().next().unwrap_or_default()));
+    }
+    if tools > 0 && q.contains("[bg short]") {
+        // a server in the background that ends by itself after a moment
+        let pause = if cfg!(windows) { "ping -n 4 127.0.0.1 >nul" } else { "sleep 3" };
+        let command = format!("echo Local: http://localhost:8123/&& {pause}&& exit 3");
+        return Step::Call(vec![("run", json!({"command": command, "background": true}).to_string())]);
     }
     if tools > 0 && q.contains("[bg]") {
         // a server in the background, then a command that is moved there when it takes too long, and fails

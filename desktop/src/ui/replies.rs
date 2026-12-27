@@ -17,15 +17,23 @@ fn config_card_label(target: &str) -> String {
     .into()
 }
 
+/// A notice after an answer: nothing of the reply before it, and the reply it may start is one of its own.
+fn apart(turns: &[V], at: usize) -> bool {
+    let answered = |t: &V| t["role"] != "tool" && list(&t["tool_calls"]).is_empty();
+    turns[at]["role"] == "notice" && at.checked_sub(1).is_none_or(|before| answered(&turns[before]))
+}
 pub(super) fn groups(turns: &[V]) -> impl Iterator<Item = Range<usize>> + '_ {
     let mut at = 0;
     std::iter::from_fn(move || {
         let start = at;
         // a question or a summary of earlier messages stands alone; the reply is what follows a question
-        let alone = matches!(turns.get(at)?["role"].as_str(), Some("user" | "summary"));
+        let alone = matches!(turns.get(at)?["role"].as_str(), Some("user" | "summary")) || apart(turns, at);
         at += 1;
         if !alone {
-            while at < turns.len() && !matches!(turns[at]["role"].as_str(), Some("user" | "summary")) {
+            while at < turns.len()
+                && !matches!(turns[at]["role"].as_str(), Some("user" | "summary"))
+                && !apart(turns, at)
+            {
                 at += 1;
             }
         }
@@ -37,6 +45,8 @@ pub(super) enum Item<'a> {
     Thought(&'a str, usize, bool),
     Note(&'a str),
     Step(&'a V, &'a V),
+    /// A command in the background ended.
+    Notice(&'a V),
 }
 impl Item<'_> {
     fn waits(&self) -> bool {
@@ -55,7 +65,11 @@ fn plan(group: &[V], live: bool) -> Reply<'_> {
     let mut reply = Reply::default();
     let results: HashMap<_, _> =
         group.iter().filter(|t| t["role"] == "tool").filter_map(|t| Some((t["tool_call_id"].as_str()?, t))).collect();
-    for (i, t) in group.iter().enumerate().filter(|(_, t)| t["role"] == "assistant") {
+    for (i, t) in group.iter().enumerate().filter(|(_, t)| t["role"] == "assistant" || t["role"] == "notice") {
+        if t["role"] == "notice" {
+            reply.fold.push(Item::Notice(t));
+            continue;
+        }
         let calls = list(&t["tool_calls"]);
         let (reason, body, _) = markdown::split(text(&t["reasoning"]), text(&t["content"]));
         if !reason.is_empty() {
@@ -86,6 +100,8 @@ fn plan(group: &[V], live: bool) -> Reply<'_> {
     reply
 }
 const ASKING: u32 = 0xd9a35a;
+/// Seconds after which a command the reply waits for shows its time and can be moved aside or stopped.
+const COMMAND_TOOLS: u64 = 3;
 /// The turn is held for the person's decision: it must not look idle, so it says who it waits for.
 fn waiting_label() -> Div {
     row()
@@ -163,6 +179,7 @@ impl Desktop {
         match &a.items[i] {
             Item::Step(call, r) => self.tool_row(call, r, at, a, first_kind(|x| matches!(x, Item::Step(..))), cx),
             Item::Note(note) => markdown::message(note, &key, at.place, true, cx).pt(px(4.)).pb(px(6.)),
+            Item::Notice(t) => self.notice(t, at, a.salty, cx),
             Item::Thought(thought, turn, thinking) => {
                 let open = self.s.data(&key) == true;
                 let stream = &self.streams[usize::from(a.salty)];
@@ -273,6 +290,10 @@ impl Desktop {
         if group[0]["role"] == "summary" {
             return self.summary_marker(salty, first, place, text(&group[0]["content"]), cx);
         }
+        if group[0]["role"] == "notice" {
+            let at = At { key: format!("notice/{}/{first}", c.id), place };
+            return col().w_full().flex_none().child(self.notice(&group[0], at, salty, cx));
+        }
         if group[0]["role"] == "user" {
             return self.turn(salty, first, range.end, place, width, cx);
         }
@@ -299,7 +320,7 @@ impl Desktop {
         let mut told = false;
         if !reply.fold.is_empty() {
             let open = self.s.data(&key) == true;
-            let steps = reply.fold.iter().filter(|x| !matches!(x, Item::Note(_))).count();
+            let steps = reply.fold.iter().filter(|x| !matches!(x, Item::Note(_) | Item::Notice(_))).count();
             let active = live
                 && !waits
                 && reply.waiting.is_empty()
@@ -309,6 +330,14 @@ impl Desktop {
             let running = reply.fold.iter().rev().find_map(|x| match x {
                 Item::Step(call, r) if active && text(&r["content"]).is_empty() => {
                     Some(description(call, r, true, salty, text(&self.s.chat.folder["name"])))
+                }
+                _ => None,
+            });
+            // the command it waits for, once that takes a while: how long it has run, and what the user can do about it
+            let command = reply.fold.iter().rev().find_map(|x| match x {
+                Item::Step(call, r) if active && r["started"].is_u64() => {
+                    let ran = basalt_desktop::jobs::now().saturating_sub(r["started"].as_u64()?) / 1000;
+                    (ran >= COMMAND_TOOLS).then(|| (text(&call["id"]).to_owned(), basalt_desktop::jobs::clock(ran)))
                 }
                 _ => None,
             });
@@ -335,6 +364,7 @@ impl Desktop {
                             .line_height(px(20.15))
                             .group_hover("activity", |d| d.text_color(rgb(0xe9eaec)))
                     })
+                    .when_some(command.as_ref(), |d, (_, ran)| d.child(label(ran.clone(), 13., 0x74777e).flex_none()))
                     .when(!only, |d| d.child(label(count(steps, "step"), 13., 0x74777e).flex_none()))
                     .child(arrow(open));
             } else {
@@ -362,8 +392,11 @@ impl Desktop {
                         .group_hover("activity", |d| d.text_color(rgb(0xe9eaec))),
                 );
             }
-            let header =
-                row().gap(px(16.)).child(toggle(cx, key.clone(), line, open)).when(reply.thinking && !salty, |d| {
+            let header = row()
+                .gap(px(16.))
+                .child(toggle(cx, key.clone(), line, open).when(command.is_some(), |d| d.flex_1().min_w_0()))
+                .when_some(command, |d, (call, _)| d.child(self.command_tools(&call, cx)))
+                .when(reply.thinking && !salty, |d| {
                     let link = div().py(px(2.)).flex_none().measure("answer-now", cx).child(underlined_label(
                         "Answer now",
                         13.,

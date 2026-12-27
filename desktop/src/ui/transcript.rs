@@ -38,7 +38,9 @@ impl Desktop {
                 })
                 .collect();
         }
-        let working = c.streaming && c.turns.last().is_some_and(|t| t["role"] == "user");
+        // nothing of the reply to a question, or to the end of a command, is there yet
+        let begins = |r: &Range<usize>| matches!(c.turns[r.start]["role"].as_str(), Some("user" | "notice"));
+        let working = c.streaming && outline.rows.last().is_some_and(begins);
         // the last answer waits a moment before it shows
         let waiting = count > 0 && stream.waiting(count - 1);
         let writing = self.writing_mark(salty);

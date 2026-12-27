@@ -17,6 +17,8 @@ pub struct Live {
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Mark {
+    /// No reply runs, but this many commands do.
+    Commands(usize),
     Running,
     Waiting,
 }
@@ -216,19 +218,26 @@ impl State {
     }
     /// How many chats a project has, and how many of them run now.
     pub fn project_chats(&self, group: &Group) -> (usize, usize) {
-        let running = group.chats.iter().filter(|at| self.chat_mark(text(&self.chats[**at]["id"])).is_some()).count();
+        let runs = |at: &&usize| self.live.get(text(&self.chats[**at]["id"])).is_some_and(|l| l.running);
+        let running = group.chats.iter().filter(runs).count();
         (group.chats.len(), running)
     }
     /// What a chat's row says besides its title.
     pub fn chat_mark(&self, id: &str) -> Option<Mark> {
-        self.live.get(id).and_then(|l| l.mark())
+        self.live.get(id).and_then(|l| l.mark()).or_else(|| match self.jobs_of(id).len() {
+            0 => None,
+            n => Some(Mark::Commands(n)),
+        })
     }
     /// What the chats of each project say together; one that waits for the user comes first.
     pub fn project_marks(&self) -> Vec<Option<Mark>> {
         let mut marks = vec![None; self.groups.list.len()];
-        for (id, live) in &self.live {
+        for id in self.live.keys() {
             if let Some(slot) = self.groups.of.get(id).and_then(|g| marks.get_mut(*g)) {
-                *slot = live.mark().max(*slot);
+                *slot = match (self.chat_mark(id), *slot) {
+                    (Some(Mark::Commands(a)), Some(Mark::Commands(b))) => Some(Mark::Commands(a + b)),
+                    (a, b) => a.max(b),
+                };
             }
         }
         marks
@@ -363,6 +372,7 @@ impl State {
         }
         self.due.retain(|id, _| !gone(id));
         self.returned.retain(|id, _| !gone(id));
+        self.forget_jobs_of(&gone);
         self.set_chats(list(&self.chats).iter().filter(|c| !gone(text(&c["id"]))).cloned().collect());
     }
 }

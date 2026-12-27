@@ -2,6 +2,12 @@ use crate::state::*;
 use serde_json::{Value as V, json};
 pub const TIMEOUTS: &[(u64, &str)] =
     &[(60, "1 min"), (300, "5 min"), (600, "10 min"), (1800, "30 min"), (3600, "1 hour"), (0, "No limit")];
+/// The longest limit the agent may give a command of its own.
+pub const LONGEST: &[(u64, &str)] =
+    &[(600, "10 min"), (1800, "30 min"), (3600, "1 hour"), (14_400, "4 hours"), (86_400, "1 day"), (0, "No limit")];
+/// When a command goes on in the background.
+pub const ASIDE: &[(u64, &str)] =
+    &[(10, "10 s"), (30, "30 s"), (60, "1 min"), (120, "2 min"), (300, "5 min"), (0, "Never")];
 pub const OUTPUTS: &[(u64, &str)] = &[(4, "4 KB"), (16, "16 KB"), (64, "64 KB"), (256, "256 KB")];
 const ROUTE: &str = "/a/v1/settings";
 
@@ -85,6 +91,8 @@ impl State {
                 self.modal.as_deref() == Some("agent-edit") && self.data("agent-key") == key
             }
             "command_timeout_s" => TIMEOUTS.iter().any(|(n, _)| value == *n),
+            "command_timeout_max_s" => LONGEST.iter().any(|(n, _)| value == *n),
+            "background_after_s" => ASIDE.iter().any(|(n, _)| value == *n),
             "command_output_kb" => OUTPUTS.iter().any(|(n, _)| value == *n),
             "read_agents_md" | "subagents" | "subagents_edit" => value.is_boolean(),
             _ => false,
@@ -193,9 +201,10 @@ mod tests {
         let mut s = settings();
         s.patch_agent("command_output_kb", json!(8));
         s.patch_agent("command_timeout_s", json!(-1));
+        s.patch_agent("background_after_s", json!(31));
         s.patch_agent("anything", json!(true));
         assert!(s.outbox.is_empty());
-        s.patch_agent("subagents", json!(false));
-        assert_eq!(s.outbox[0]["args"][2], json!({"subagents":false}));
+        s.patch_agent("background_after_s", json!(0));
+        assert_eq!(s.outbox[0]["args"][2], json!({"background_after_s":0}));
     }
 }

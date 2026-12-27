@@ -11,7 +11,9 @@ impl Desktop {
         let always = id.clone();
         let edit = p["kind"] == "edit";
         let title = |v: &V| {
-            if v["kind"] != "edit" {
+            if v["background"] == true {
+                "Wants to start a command in the background"
+            } else if v["kind"] != "edit" {
                 "Wants to run a command"
             } else if v["create"] == true {
                 "Wants to create a file"

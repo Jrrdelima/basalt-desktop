@@ -121,6 +121,8 @@ pub struct State {
     pub sending: HashMap<(bool, u64), Vec<V>>,
     /// Messages the Agent refused after their chat was left: drafts when it is opened again.
     pub(crate) returned: HashMap<String, Vec<V>>,
+    /// The commands in the background of every chat.
+    pub(crate) jobs: crate::jobs::Jobs,
     /// The chat being read from the Agent.
     pub(crate) opening: Option<crate::chat::Opening>,
     pub(crate) opened: u64,

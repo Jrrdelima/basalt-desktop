@@ -200,6 +200,18 @@ impl Input {
     pub fn set_long_paste(&mut self, characters: Option<usize>) {
         self.long_paste = characters;
     }
+    /// Text that is read from its end, as the output of a command is: it opens there. When it grew (`more`), the view
+    /// goes along only if it was at the end.
+    pub fn set_output(&mut self, value: impl Into<String>, more: bool, cx: &mut Context<Self>) {
+        let stays = more && self.layout.as_ref().is_some_and(|l| !l.at_end());
+        if self.buffer.reset(value.into()) || !more {
+            if !more {
+                self.layout = None;
+            }
+            self.reveal(cx);
+            self.follow = !stays;
+        }
+    }
 
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
         self.buffer.select(0..self.text().len());

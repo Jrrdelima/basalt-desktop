@@ -137,6 +137,9 @@ impl State {
             self.error = "Save or clear your drafts before restarting Basalt.".into();
             return;
         }
+        if !self.may_restart() {
+            return;
+        }
         self.update["state"] = json!("restarting");
         self.request("update:restart", json!([]), |s, result| match result {
             Ok(_) => s.quit = true,

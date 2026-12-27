@@ -208,7 +208,8 @@ impl Desktop {
                     .child(self.transcript(salty, column, cx).gap(if salty { 16. } else { 15. })),
             );
         }
-        let waits = !pending.is_empty() || !c.queue.items.is_empty();
+        let jobs = !salty && !s.jobs_of(&c.id).is_empty();
+        let waits = jobs || !pending.is_empty() || !c.queue.items.is_empty();
         let docked = waits || !salty && (c.folder.is_null() && !empty || s.asks());
         let composer = self.composer(salty, read.usage, &pending, cx);
         let body = col();

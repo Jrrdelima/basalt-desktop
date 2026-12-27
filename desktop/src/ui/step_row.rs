@@ -79,6 +79,8 @@ pub(super) fn description(call: &V, result: &V, live: bool, salty: bool, folder:
     } else if running {
         // a subagent that waits for the engine says so
         (doing.into(), text(&result["retry"]["why"]).into())
+    } else if in_background(result) {
+        ("Runs".into(), text(&result["note"]).into())
     } else if let Some(n) = result["edit"]["added"].as_u64() {
         let removed = result["edit"]["removed"].as_u64().unwrap_or_default();
         (done.into(), if removed > 0 { format!("+{n} −{removed}") } else { format!("+{n}") })
@@ -88,6 +90,11 @@ pub(super) fn description(call: &V, result: &V, live: bool, salty: bool, folder:
         (done.into(), [note, short].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · "))
     };
     Step { verb, target, symbol, meta, running }
+}
+
+/// A command that went on in the background and has not ended.
+fn in_background(result: &V) -> bool {
+    result["job"].is_string() && result["note"] == "in the background"
 }
 
 pub(super) fn toggle(cx: &Cx, key: String, body: Div, open: bool) -> Stateful<Div> {
@@ -173,6 +180,45 @@ pub(super) struct Activity<'a> {
     pub(super) items: &'a [Item<'a>],
 }
 impl Desktop {
+    /// The end of a command in the background, or what became of them all, as a line that opens.
+    pub(super) fn notice(&self, t: &V, at: At, salty: bool, cx: &Cx) -> Div {
+        let At { key, place } = at;
+        let command = text(&t["command"]).split_whitespace().collect::<Vec<_>>().join(" ");
+        let verb = match (command.is_empty(), text(&t["note"])) {
+            (false, _) => "Ended:",
+            (true, "copied") => "Commands run in the chat this was copied from",
+            _ => "Commands ended with Basalt",
+        };
+        let meta = if command.is_empty() { String::new() } else { text(&t["note"]).to_owned() };
+        let open = self.s.data(&key) == true;
+        let step = Step { verb: verb.into(), target: command, symbol: "run", meta, running: false };
+        // the model's words for it start with whom they are not from, which the user knows
+        let said = text(&t["content"]).split_once("] ").map_or(text(&t["content"]), |(_, said)| said);
+        // and how to read all of it, which is a button here
+        let said = said.replace(&format!(" (all of it: read output:{})", text(&t["job"])), "");
+        col().flex_none().min_w_0().child(toggle(cx, key, row_label(step, salty, open, true), open)).when(open, |d| {
+            let more = t["job"].as_str().map(|name| self.whole_output(name, cx));
+            let said = selectable(&place, said, 12.5, 0xc9ccd1);
+            d.child(detail(col().child(jobs_view::printed(said)).children(more), cx))
+        })
+    }
+
+    /// Leads to all a command printed.
+    fn whole_output(&self, name: &str, cx: &Cx) -> Stateful<Div> {
+        let open = name.to_owned();
+        let face = row()
+            .group("whole-output")
+            .gap(px(8.))
+            .px(px(12.))
+            .h(px(30.))
+            .child(icon("file").size(px(14.)).text_color(rgb(0x5f6268)))
+            .child(
+                label("Open the whole output", 13., SOFT).group_hover("whole-output", |d| d.text_color(rgb(0xe9eaec))),
+            );
+        action(cx, SharedString::from(format!("whole-{name}")), face, move |s| s.open_output(&open))
+            .debug_selector(|| "whole-output".into())
+    }
+
     pub(super) fn tool_row(&self, call: &V, r: &V, at: At, activity: &Activity, first: bool, cx: &Cx) -> Div {
         let key = at.key.clone();
         let salty = activity.salty;
@@ -209,7 +255,8 @@ impl Desktop {
         }
         // after the steps inside this one
         let place = at.place.at(usize::MAX);
-        d.child(detail(block.children(self.step_body(call, r, &key, place, salty, cx)), cx))
+        let whole = r["job"].as_str().or(r["full"].as_str()).map(|name| self.whole_output(name, cx));
+        d.child(detail(block.children(self.step_body(call, r, &key, place, salty, cx)).children(whole), cx))
     }
     /// What an open step shows of its result: the picture, the change, or the output.
     fn step_body(&self, call: &V, r: &V, key: &str, place: Place, salty: bool, cx: &Cx) -> Option<AnyElement> {

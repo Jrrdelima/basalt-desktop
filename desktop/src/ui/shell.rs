@@ -269,6 +269,9 @@ impl Desktop {
             if matches!(mode, "rename-chat" | "delete-chat") {
                 return root.child(self.history_dialog(mode, cx));
             }
+            if mode == basalt_desktop::jobs::QUIT {
+                return root.child(self.quit_dialog(cx));
+            }
             if mode == "remove-project" {
                 return root.child(self.remove_project_dialog(cx));
             }
