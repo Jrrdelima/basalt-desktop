@@ -83,12 +83,9 @@ impl Desktop {
         if diff.is_empty() {
             return view.when(check["valid"] == true, |d| d.child(label("No changes to save.", 14., SOFT).px(px(16.))));
         }
-        let multiple = diff.lines().filter(|l| l.starts_with("@@")).nth(1).is_some();
-        view.children(
-            diff_rows(diff)
-                .filter(|line| multiple || !line.starts_with("@@"))
-                .map(|line| diff_line(line).font_family("Geist Mono")),
-        )
+        let diff = code::Diff::new(diff, "config.json");
+        let multiple = diff.hunks() > 1;
+        view.children((0..diff.len()).filter(|i| multiple || !diff.hunk(*i)).map(|i| diff.line(i)))
     }
 }
 

@@ -12,9 +12,11 @@ pub mod demo;
 pub mod downloads;
 pub mod engine;
 pub mod entry;
+pub mod file_links;
 pub mod fit;
 pub mod git_actions;
 pub mod groups;
+pub mod highlight;
 pub mod html;
 #[cfg(target_os = "linux")]
 pub mod launcher;

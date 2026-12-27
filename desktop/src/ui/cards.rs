@@ -44,12 +44,15 @@ impl Desktop {
                         .child(label(format!("-{}", number(&p["removed"])), 13., RED)),
                 )
             })
-            .child(
-                scroll(if salty { "salty-approval" } else { "approval" })
-                    .flex_initial()
-                    .max_h(px(170.))
-                    .child(code_block(text(&p[if edit { "diff" } else { "command" }]))),
-            );
+            .child(scroll(if salty { "salty-approval" } else { "approval" }).flex_initial().max_h(px(170.)).child(
+                if edit {
+                    let diffs = &self.streams[usize::from(salty)].diffs;
+                    let diff = || code::Diff::new(text(&p["diff"]), text(&p["path"]));
+                    diffs.get(text(&p["id"]), kept::fingerprint(&p["diff"]), diff).block(None)
+                } else {
+                    code::command(text(&p["command"]))
+                },
+            ));
         if a.sending {
             body = body.child(label("Sending decision", 14., SOFT));
         } else {

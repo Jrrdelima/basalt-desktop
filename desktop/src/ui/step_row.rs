@@ -1,5 +1,11 @@
 //! One step of a reply: a tool call in a line, and what it shows when it is opened.
-use super::{replies::Item, shell::*, *};
+use super::{
+    replies::Item,
+    select::{Place, selectable},
+    shell::*,
+    *,
+};
+use basalt_desktop::highlight::Lexer;
 
 /// The block a suggest_config call changes, as its activity row names it: "Engine", "Server", or the entry's pack file.
 fn config_target(target: &str) -> String {
@@ -143,20 +149,31 @@ pub(super) fn detail(content: impl IntoElement, cx: &Cx) -> Div {
         .measure("activity-detail", cx)
         .child(content)
 }
+/// Names a part of a reply, for what is kept about it and for the text in it.
+#[derive(Clone)]
+pub(super) struct At {
+    pub(super) key: String,
+    pub(super) place: Place,
+}
+impl At {
+    pub(super) fn at(&self, i: usize) -> Self {
+        Self { key: format!("{}/{i}", self.key), place: self.place.at(i) }
+    }
+}
 /// The steps of a reply as they are drawn: whose they are, and whether the reply still runs.
 pub(super) struct Activity<'a> {
-    pub(super) key: String,
+    pub(super) at: At,
     pub(super) first: usize,
     pub(super) salty: bool,
     pub(super) live: bool,
     pub(super) items: &'a [Item<'a>],
 }
 impl Desktop {
-    pub(super) fn tool_row(&self, call: &V, r: &V, key: String, activity: &Activity, first: bool, cx: &Cx) -> Div {
+    pub(super) fn tool_row(&self, call: &V, r: &V, at: At, activity: &Activity, first: bool, cx: &Cx) -> Div {
+        let key = at.key.clone();
         let salty = activity.salty;
         let step = description(call, r, activity.live, salty, text(&self.s.chat.folder["name"]));
         let nested = list(&r["steps"]);
-        let name = text(&call["function"]["name"]);
         let result = text(&r["content"]);
         let running = step.running;
         let auto = running && (!nested.is_empty() || r["output"].is_string());
@@ -182,19 +199,26 @@ impl Desktop {
                     nested
                         .iter()
                         .enumerate()
-                        .map(|(i, s)| self.tool_row(&s["call"], &s["res"], format!("{key}/{i}"), activity, false, cx)),
+                        .map(|(i, s)| self.tool_row(&s["call"], &s["res"], at.at(i), activity, false, cx)),
                 ),
             );
         }
-        d.child(detail(block.children(self.step_body(name, r, &key, salty, cx)), cx))
+        // after the steps inside this one
+        let place = at.place.at(usize::MAX);
+        d.child(detail(block.children(self.step_body(call, r, &key, place, salty, cx)), cx))
     }
     /// What an open step shows of its result: the picture, the change, or the output.
-    fn step_body(&self, name: &str, r: &V, key: &str, salty: bool, cx: &Cx) -> Option<AnyElement> {
+    fn step_body(&self, call: &V, r: &V, key: &str, place: Place, salty: bool, cx: &Cx) -> Option<AnyElement> {
+        let (name, stream) = (text(&call["function"]["name"]), &self.streams[usize::from(salty)]);
+        let args: V = serde_json::from_str(text(&call["function"]["arguments"])).unwrap_or_default();
+        let path = text(&args["path"]);
         if r["image"].is_string() {
             return Some(attachments::picture(format!("{key}-image"), r, cx).into_any_element());
         }
         if let Some(diff) = r["edit"]["diff"].as_str() {
-            return Some(code_block(diff).into_any_element());
+            let mark = kept::fingerprint(&r["edit"]["diff"]);
+            let diff = stream.diffs.get(key, mark, || code::Diff::new(diff, path));
+            return Some(diff.block(Some(&place)).into_any_element());
         }
         let result = text(&r["content"]);
         let value = if let Some(out) = r["output"].as_str() {
@@ -225,17 +249,27 @@ impl Desktop {
         let content = div()
             .id(SharedString::from(format!("{key}/detail")))
             .overflow_y_scroll()
-            .track_scroll(&self.streams[usize::from(salty)].opened(key))
+            .track_scroll(&stream.opened(key))
             .max_h(px(12. * line_height + py * 2.))
             .bg(rgb(0x121315))
             .py(px(py))
             .px(px(if compact { 10. } else { 14. }));
         let styled = prose && (value.contains(['#', '*', '`', '[']) || value.contains("\n\n"));
+        let read = (name == "read" && !result.starts_with("Error")).then(|| Lexer::of_file(path)).flatten();
         let content = if styled {
-            content.child(markdown::message(&value, key, true, cx))
+            content.child(markdown::message(&value, key, place, true, cx))
+        } else if let Some(lexer) = read {
+            let code = code::Code::with(Some(lexer.numbered()), &value);
+            place.holds(|| (value.into(), select::Form::Plain));
+            content
+                .text_size(px(font_size))
+                .line_height(px(line_height))
+                .text_color(rgb(0xc9ccd1))
+                .font_family("Geist Mono")
+                .child(code.whole(Some(&place)))
         } else {
             content.child(
-                label(value, font_size, if prose { SOFT } else { 0xc9ccd1 })
+                selectable(&place, value, font_size, if prose { SOFT } else { 0xc9ccd1 })
                     .line_height(px(line_height))
                     .when(!prose, |d| d.font_family("Geist Mono")),
             )

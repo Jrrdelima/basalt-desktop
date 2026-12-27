@@ -25,7 +25,7 @@ fn named(icon: Stateful<Div>, name: &'static str) -> Stateful<Div> {
     icon.debug_selector(move || format!("message-{name}")).tooltip(move |_, cx| cx.new(|_| Tip(name.into())).into())
 }
 impl Desktop {
-    pub fn turn(&self, salty: bool, i: usize, end: usize, width: f32, cx: &Cx) -> Div {
+    pub(super) fn turn(&self, salty: bool, i: usize, end: usize, place: select::Place, width: f32, cx: &Cx) -> Div {
         let c = self.s.conv(salty);
         let t = &c.turns[i];
         let mine = t["role"] == "user";
@@ -57,7 +57,7 @@ impl Desktop {
         if !content.is_empty() || mine || t["error"].is_string() || t["stopped"] == true {
             d = d
                 .child(if mine {
-                    label(content.clone(), if salty { 14. } else { 15. }, 0xe9eaec)
+                    select::selectable(&place, content.clone(), if salty { 14. } else { 15. }, 0xe9eaec)
                         .max_w(relative(if salty { 0.85 } else { 0.86 }))
                         .bg(rgb(0x1e1f23))
                         .px(px(if salty { 12. } else { 16. }))
@@ -66,8 +66,7 @@ impl Desktop {
                         .when(salty && i == 0, |d| d.measure("salty-question", cx))
                         .when(salty, |d| d.line_height(px(21.7)))
                 } else {
-                    let live = c.streaming && i + 1 == c.turns.len();
-                    self.reply_body(salty, i, &content, live, width, cx)
+                    self.reply_body(salty, i, place.at(0), &content, width, cx)
                 })
                 // Keep previous replies and the final line stationary when actions reappear.
                 .when(!mine && c.streaming, |d| d.child(div().h(px(32.)).flex_none()))
@@ -124,7 +123,9 @@ impl Desktop {
                 });
         }
         d.when(!mine && i + 1 == c.turns.len(), |d| d.measure(if salty { "salty-last" } else { "chat-last" }, cx))
-            .when(t["error"].is_string(), |d| d.child(label(text(&t["error"]).to_owned(), 14., RED)))
+            .when(t["error"].is_string(), |d| {
+                d.child(select::selectable(&place.at(1), text(&t["error"]).to_owned(), 14., RED))
+            })
             .when(t["stopped"] == true, |d| d.child(label("Stopped", 13., SOFT)))
     }
     pub fn conversation(&self, salty: bool, window: &Window, cx: &Cx) -> Div {
@@ -140,7 +141,12 @@ impl Desktop {
         let empty = c.turns.is_empty();
         let handle = &self.transcripts[usize::from(salty)];
         let width = if salty { panels::panel_width(compact_panel(s, window)) } else { workspace_width(s, window) };
-        self.streams[usize::from(salty)].follow(handle, size(px(width), px(height)), c.streaming);
+        let selecting = &self.selecting[usize::from(salty)];
+        selecting.begin();
+        // the text stays under the pointer that selects in it
+        if !selecting.dragging() {
+            self.streams[usize::from(salty)].follow(handle, size(px(width), px(height)), c.streaming);
+        }
         // Clicking the chat surface puts the cursor in the composer, unless the
         // press lands on a button, a link or a drag that selects text. Buttons
         // stop the press bubbling here; a press that moves is a selection, so
@@ -148,6 +154,13 @@ impl Desktop {
         // `apply`, which focuses the input itself.
         let mut messages = scroll(if salty { "salty-turns" } else { "turns" })
             .track_scroll(handle)
+            .track_focus(&selecting.focus)
+            .key_context(select::CONTEXT)
+            .on_key_down(cx.listener(move |ui, e: &KeyDownEvent, w, cx| ui.select_key(salty, e, w, cx)))
+            .on_action(cx.listener(move |ui, _: &input::SelectAll, _, cx| {
+                ui.selecting[usize::from(salty)].select_all();
+                cx.notify();
+            }))
             .w_full()
             .items_center()
             .px(px(inset))
@@ -155,9 +168,14 @@ impl Desktop {
             .when(salty, |d| d.pt(px(20.)))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |ui, e: &MouseDownEvent, _, _| {
+                cx.listener(move |ui, e: &MouseDownEvent, w, cx| {
                     ui.chat_press[usize::from(salty)] = Some(e.position);
+                    ui.select_press(salty, e, w, cx);
                 }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |ui, e: &MouseDownEvent, w, cx| ui.select_menu(salty, e, w, cx)),
             )
             .on_mouse_up(MouseButton::Left, {
                 let key: &'static str = if salty { "salty" } else { "message" };
@@ -165,6 +183,7 @@ impl Desktop {
                     if ui.chat_press[usize::from(salty)]
                         .take()
                         .is_some_and(|p| (e.position - p).magnitude() <= f64::from(px(4.)))
+                        && ui.selecting[usize::from(salty)].is_empty()
                     {
                         ui.s.focus = Some(key);
                         ui.sync(w, cx);
@@ -206,6 +225,7 @@ impl Desktop {
             .items_center()
             .child(messages)
             .child(self.stage.field(salty, width, docked, composer))
+            .child(self.select_events(salty, cx))
             .when(!salty, |d| {
                 // GPUI finds nothing under the pointer after a key press until the mouse moves, and a file dragged in
                 // from another app does not count as a move: without one of our own the drop would be lost.

@@ -23,15 +23,9 @@ impl Shaped {
         let mut longest = Pixels::ZERO;
         let mut offset = 0;
         for (i, line) in lines.iter().enumerate() {
-            let mut start = 0;
-            let mut x = Pixels::ZERO;
-            for b in line.wrap_boundaries() {
-                let glyph = &line.runs()[b.run_ix].glyphs[b.glyph_ix];
-                rows.push(Row { line: i, offset, bytes: offset + start..offset + glyph.index, x });
-                start = glyph.index;
-                x = glyph.position.x;
+            for (bytes, x) in super::super::wrapped::rows(line) {
+                rows.push(Row { line: i, offset, bytes: offset + bytes.start..offset + bytes.end, x });
             }
-            rows.push(Row { line: i, offset, bytes: offset + start..offset + line.len(), x });
             offset += line.len() + 1;
             longest = longest.max(line.width());
         }
@@ -97,6 +91,12 @@ impl Layout {
         self.scroll.y = follow(self.scroll.y, p.y, self.height, self.bounds.size.height).min(self.max_scroll.y);
     }
 
+    /// Scrolls so that the row of `index` is in the upper part.
+    fn jump(&mut self, index: usize) {
+        let top = self.height * self.row_for(index) - self.bounds.size.height / 4.;
+        self.scroll = point(px(0.), top.clamp(px(0.), self.max_scroll.y));
+    }
+
     pub fn range_bounds(&self, range: Range<usize>) -> Bounds<Pixels> {
         let start = self.position(range.start);
         let end = self.position(range.end);
@@ -107,7 +107,7 @@ impl Layout {
     fn index_at(&self, i: usize, x: Pixels) -> usize {
         let row = &self.text.rows[i];
         let line = &self.text.lines[row.line].unwrapped_layout;
-        let local = line.closest_index_for_x(row.x + x);
+        let local = super::super::wrapped::nearest(line, row.x + x);
         (row.offset + local).clamp(row.bytes.start, row.bytes.end)
     }
 
@@ -156,7 +156,7 @@ impl Layout {
                 let right = self.x(r, range.end.min(r.bytes.end));
                 let pos = origin + point(left, self.height * i);
                 let selection = Bounds::new(pos, size((right - left).max(px(3.)), self.height));
-                window.paint_quad(fill(selection, rgba(if focused { 0xff7a3d59 } else { 0x59616b85 })));
+                window.paint_quad(fill(selection, super::selection(focused)));
             }
         }
         // start with the line that the first row on screen belongs to
@@ -260,12 +260,11 @@ impl DisplayText {
             run.len = value.len() - marked.end;
         }
         let plain = from.placeholder.is_some() || input.buffer.marked.is_some();
-        if let Some(highlight) = input.highlighter.filter(|_| !plain) {
-            runs = highlight(&value, run);
-        } else {
-            runs.push(run);
+        match &input.language {
+            Some(language) if !plain => runs = super::super::code::runs(&value, language, run),
+            _ => runs.push(run),
         }
-        let multiline = input.buffer.multiline && input.highlighter.is_none();
+        let multiline = input.buffer.multiline && !input.code;
         Self { from, value, runs, multiline, shaped: Default::default() }
     }
 
@@ -370,7 +369,7 @@ impl Element for Field {
         style.size.width = relative(1.).into();
         let text = self.0.update(cx, |input, _| DisplayText::of(input, window));
         let height = self.0.read(cx).line_height;
-        if self.0.read(cx).read_only || self.0.read(cx).highlighter.is_some() {
+        if self.0.read(cx).read_only || self.0.read(cx).code {
             style.size.height = relative(1.).into();
             return (window.request_layout(style, [], cx), text);
         }
@@ -419,6 +418,9 @@ impl Element for Field {
         if input.follow || input.layout.as_ref().is_none_or(|l| l.bounds.size != content.size) {
             layout.reveal(input.buffer.caret());
         }
+        if input.jump {
+            layout.jump(input.buffer.caret());
+        }
         Some(layout)
     }
 
@@ -456,6 +458,7 @@ impl Element for Field {
                 layout.draw(input, window, cx);
                 input.layout = Some(layout);
                 input.follow = false;
+                input.jump = false;
             });
         });
     }

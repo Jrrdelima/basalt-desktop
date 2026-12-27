@@ -162,7 +162,15 @@ impl Desktop {
         if self.file_image.generation != Some(generation) {
             self.file_image.reset(Some(generation));
             let raw = text(&v["text"]);
-            self.source.update(cx, |input, cx| input.set_text(raw.strip_suffix('\n').unwrap_or(raw), cx));
+            let lexer = basalt_desktop::highlight::Lexer::of_file(self.s.field("view-path"));
+            let line = self.s.project.line;
+            self.source.update(cx, |input, cx| {
+                input.set_text(raw.strip_suffix('\n').unwrap_or(raw), cx);
+                input.set_language(lexer);
+                if let Some(line) = line {
+                    input.jump_to_line(line, cx);
+                }
+            });
         } else {
             // Keep the panel image on screen while rendering the larger zoom texture.
             if !zoom || self.file_image.zoomed || svg.is_none() {

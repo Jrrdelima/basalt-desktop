@@ -3,6 +3,7 @@
 pub mod fs;
 pub mod git;
 pub mod image;
+pub mod named;
 pub mod run;
 
 use std::collections::HashMap;

@@ -1,4 +1,9 @@
-use super::{shell::*, step_row::*, *};
+use super::{
+    select::{Place, selectable},
+    shell::*,
+    step_row::*,
+    *,
+};
 use basalt_desktop::entry::Suggestion;
 use std::ops::Range;
 
@@ -84,14 +89,14 @@ fn waiting_label() -> Div {
         .child(steps::pulsing_hexagon(ASKING, 10., 11.))
         .child(label("Waiting for you", 13., ASKING).line_height(px(20.15)))
 }
-fn thought_text(id: &str, thought: &str, nested: bool, stream: &streaming::Stream) -> Stateful<Div> {
+fn thought_text(at: &At, thought: &str, nested: bool, stream: &streaming::Stream) -> Stateful<Div> {
     div()
-        .id(SharedString::from(format!("{id}/thought")))
+        .id(SharedString::from(format!("{}/thought", at.key)))
         .max_h(px(240.))
         .overflow_y_scroll()
-        .track_scroll(&stream.opened(id))
+        .track_scroll(&stream.opened(&at.key))
         .when(nested, |d| d.pl(px(26.)).pt(px(2.)))
-        .child(label(thought.to_owned(), 14., 0x74777e).line_height(px(21.7)))
+        .child(selectable(&at.place, thought.to_owned(), 14., 0x74777e).line_height(px(21.7)))
 }
 
 #[derive(Default)]
@@ -132,19 +137,20 @@ fn duration(t: f64) -> String {
 }
 impl Desktop {
     fn activity_item(&self, a: &Activity, i: usize, cx: &Cx) -> Div {
-        let key = format!("{}/{i}", a.key);
+        let at = a.at.at(i);
+        let key = at.key.clone();
         let first_kind = |test: fn(&Item) -> bool| !a.items[..i].iter().any(test);
         match &a.items[i] {
-            Item::Step(call, r) => self.tool_row(call, r, key, a, first_kind(|x| matches!(x, Item::Step(..))), cx),
-            Item::Note(note) => markdown::message(note, &key, true, cx).pt(px(4.)).pb(px(6.)),
-            Item::Thought(thought, at, thinking) => {
+            Item::Step(call, r) => self.tool_row(call, r, at, a, first_kind(|x| matches!(x, Item::Step(..))), cx),
+            Item::Note(note) => markdown::message(note, &key, at.place, true, cx).pt(px(4.)).pb(px(6.)),
+            Item::Thought(thought, turn, thinking) => {
                 let open = self.s.data(&key) == true;
                 let stream = &self.streams[usize::from(a.salty)];
                 if !open {
                     stream.closed(&key);
                 }
                 let t =
-                    number(self.s.data(&format!("thought/{}/{}/{}", a.salty, self.s.conv(a.salty).id, a.first + at)));
+                    number(self.s.data(&format!("thought/{}/{}/{}", a.salty, self.s.conv(a.salty).id, a.first + turn)));
                 let verb = if *thinking { "Thinking".to_owned() } else { format!("Thought{}", duration(t)) };
                 let line = row_label(
                     Step { verb, target: String::new(), symbol: "bulb", meta: String::new(), running: *thinking },
@@ -157,7 +163,7 @@ impl Desktop {
                     .flex_none()
                     .min_w_0()
                     .child(toggle(cx, key.clone(), line, open))
-                    .when(open, |d| d.child(detail(thought_text(&key, thought, true, stream), cx)))
+                    .when(open, |d| d.child(detail(thought_text(&at, thought, true, stream), cx)))
             }
         }
     }
@@ -169,7 +175,8 @@ impl Desktop {
                 22.
             }));
         if let [Item::Thought(thought, ..)] = a.items {
-            return body.child(thought_text(&a.key, thought, false, &self.streams[usize::from(a.salty)]));
+            let at = At { key: a.at.key.clone(), place: a.at.place.at(0) };
+            return body.child(thought_text(&at, thought, false, &self.streams[usize::from(a.salty)]));
         }
         let grouped = a.items.iter().any(|x| matches!(x, Item::Note(_)));
         let mut i = 0;
@@ -185,7 +192,7 @@ impl Desktop {
                 body = body.child(self.activity_item(a, start, cx));
                 continue;
             }
-            let key = format!("{}/run/{start}", a.key);
+            let key = format!("{}/run/{start}", a.at.key);
             let open = self.s.data(&key).as_bool().unwrap_or(a.live && i == a.items.len());
             let mut names = vec![];
             let mut tools = 0;
@@ -224,7 +231,7 @@ impl Desktop {
         body
     }
     /// Where the model's view of the chat starts from a summary: the messages above it are still here to read.
-    fn summary_marker(&self, salty: bool, at: usize, summary: &str, cx: &Cx) -> Div {
+    fn summary_marker(&self, salty: bool, at: usize, place: Place, summary: &str, cx: &Cx) -> Div {
         let key = format!("summary/{salty}/{}/{at}", self.s.conv(salty).id);
         let open = self.s.data(&key) == true;
         let line = row().group("summary").gap(px(8.)).py(px(2.)).child(arrow(open)).child(
@@ -232,22 +239,22 @@ impl Desktop {
                 .line_height(px(20.15))
                 .group_hover("summary", |d| d.text_color(rgb(0xe9eaec))),
         );
-        col()
-            .w_full()
-            .flex_none()
-            .child(row().child(toggle(cx, key, line, open)))
-            .when(open, |d| d.child(label(summary.to_owned(), 13., SOFT).line_height(px(20.)).pl(px(26.)).pt(px(4.))))
+        col().w_full().flex_none().child(row().child(toggle(cx, key, line, open))).when(open, |d| {
+            let text = selectable(&place, summary.to_owned(), 13., SOFT);
+            d.child(text.line_height(px(20.)).pl(px(26.)).pt(px(4.)))
+        })
     }
     /// One row of the transcript: a question, a summary, or a reply with the steps that led to it.
     pub(super) fn transcript_row(&self, salty: bool, range: Range<usize>, width: f32, cx: &Cx) -> Div {
         let c = self.s.conv(salty);
         let first = range.start;
         let group = &c.turns[range.clone()];
+        let place = self.selecting[usize::from(salty)].place(first);
         if group[0]["role"] == "summary" {
-            return self.summary_marker(salty, first, text(&group[0]["content"]), cx);
+            return self.summary_marker(salty, first, place, text(&group[0]["content"]), cx);
         }
         if group[0]["role"] == "user" {
-            return self.turn(salty, first, range.end, width, cx);
+            return self.turn(salty, first, range.end, place, width, cx);
         }
         let live = c.streaming && range.end == c.turns.len();
         let mut reply = plan(group, live);
@@ -261,7 +268,8 @@ impl Desktop {
             }
         }
         let key = format!("work/{salty}/{}/{first}", c.id);
-        let activity = Activity { key: key.clone(), first, salty, live, items: &reply.fold };
+        let at = At { key: key.clone(), place: place.at(0) };
+        let activity = Activity { at, first, salty, live, items: &reply.fold };
         let mut d = col().w_full().min_w_0().flex_none().gap(px(20.));
         if !reply.fold.is_empty() {
             let open = self.s.data(&key) == true;
@@ -351,7 +359,8 @@ impl Desktop {
         }
         for (i, item) in reply.waiting.iter().enumerate() {
             if let Item::Step(call, r) = item {
-                d = d.child(self.tool_row(call, r, format!("{key}/pending/{i}"), &activity, false, cx));
+                let at = At { key: format!("{key}/pending/{i}"), place: place.at(1).at(i) };
+                d = d.child(self.tool_row(call, r, at, &activity, false, cx));
             }
         }
         if let Some(i) = reply.answer {
@@ -371,6 +380,7 @@ impl Desktop {
                     let edit: V = serde_json::from_str(text(&call["function"]["arguments"])).unwrap_or_default();
                     let card = markdown::code_card(
                         format!("{key}/config/{n}"),
+                        place.at(3).at(n),
                         config_card_label(text(&edit["target"])),
                         format!("{:#}", r["block"]),
                         Some(Suggestion::Edit(edit)),
@@ -384,7 +394,7 @@ impl Desktop {
                 .w_full()
                 .flex_none()
                 .min_w_0()
-                .child(self.turn(salty, first + i, range.end, width, cx))
+                .child(self.turn(salty, first + i, range.end, place.at(2), width, cx))
                 .children(cards)
                 .when(salty && !live && !meta.is_empty(), |d| {
                     d.child(label(meta.join(" · "), 13., 0x74777e).mt(px(12.)).line_height(px(20.15)))

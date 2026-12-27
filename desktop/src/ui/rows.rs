@@ -1,7 +1,18 @@
 //! A column that builds only the rows on screen, inside any scrolling container. It is always as tall as all of its
 //! rows, so scroll offsets, following the end and positions work as they do for a plain column.
 use gpui::*;
-use std::{cell::RefCell, ops::Range, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    ops::Range,
+    rc::Rc,
+};
+
+thread_local!(static MEASURING: Cell<bool> = const { Cell::new(false) });
+
+/// Whether what is built now is only measured and not shown. It may leave out what does not change its height.
+pub(super) fn measuring() -> bool {
+    MEASURING.get()
+}
 
 type Report = Box<dyn Fn(Range<usize>, &mut Window, &mut App)>;
 type Build = Box<dyn Fn(usize, &mut Window, &mut App) -> AnyElement>;
@@ -187,7 +198,9 @@ impl Element for Rows {
             height += if let Some(height) = known.filter(|_| self.even || !on_screen) {
                 height
             } else {
+                let outer = MEASURING.replace(!on_screen || measuring());
                 let (row, size) = self.row(i, self.space(width), window, cx);
+                MEASURING.set(outer);
                 self.heights.0.borrow_mut().rows[i].height = Some(size.height);
                 if on_screen {
                     self.ready.push((i, row));

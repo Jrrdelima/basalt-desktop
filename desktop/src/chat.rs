@@ -465,6 +465,7 @@ impl State {
                         self.restore_queue(salty);
                     }
                     self.load_chats();
+                    self.project.named.borrow_mut().look_again();
                     if self.panel != Panel::Salty {
                         self.refresh_panel();
                     }

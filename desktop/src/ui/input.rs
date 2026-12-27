@@ -2,6 +2,7 @@
 mod buffer;
 mod layout;
 
+use basalt_desktop::highlight::Lexer;
 use buffer::Buffer;
 use gpui::{prelude::*, *};
 use layout::{DisplayText, Field, Layout};
@@ -26,6 +27,12 @@ macro_rules! primary {
         if cfg!(target_os = "macos") { concat!("cmd-", $key) } else { concat!("ctrl-", $key) }
     };
 }
+pub(super) use primary;
+
+/// The colour behind selected text, with and without the focus.
+pub(super) fn selection(focused: bool) -> Rgba {
+    rgba(if focused { 0xff7a3d59 } else { 0x59616b85 })
+}
 
 pub fn bindings(cx: &mut App) {
     let context = Some("BasaltInput");
@@ -42,10 +49,10 @@ pub fn bindings(cx: &mut App) {
     cx.bind_keys([KeyBinding::new("ctrl-y", Redo, context)]);
 }
 
-type Highlighter = fn(&str, TextRun) -> Vec<TextRun>;
-
 pub struct Input {
-    highlighter: Option<Highlighter>,
+    /// A code editor: it does not wrap, and Tab indents.
+    code: bool,
+    language: Option<Lexer>,
     right_aligned: bool,
     focus: FocusHandle,
     buffer: Buffer,
@@ -61,6 +68,8 @@ pub struct Input {
     display: Option<Rc<DisplayText>>,
     dragging: bool,
     follow: bool,
+    /// The caret is on a line that was asked for: it goes to the upper part of the field.
+    jump: bool,
     goal: Option<Pixels>,
     caret_visible: bool,
     blink: Option<Task<()>>,
@@ -81,7 +90,8 @@ impl Input {
             buffer: Buffer::default(),
             placeholder: SharedString::default(),
             read_only: false,
-            highlighter: None,
+            code: false,
+            language: None,
             right_aligned: false,
             newline_on_enter: false,
             mono: false,
@@ -93,6 +103,7 @@ impl Input {
             display: None,
             dragging: false,
             follow: true,
+            jump: false,
             goal: None,
             caret_visible: true,
             blink: None,
@@ -119,7 +130,7 @@ impl Input {
     // Silent writes allow forms to normalize a value in response to Changed.
     pub fn set_text(&mut self, value: impl Into<String>, cx: &mut Context<Self>) {
         if self.buffer.reset(value.into()) {
-            if self.read_only || self.highlighter.is_some() {
+            if self.read_only || self.code {
                 self.buffer.select(0..0);
             }
             self.layout = None;
@@ -142,21 +153,27 @@ impl Input {
     pub fn align_right(&mut self) {
         self.right_aligned = true;
     }
-    pub fn code_editor(&mut self, highlighter: Highlighter) {
+    pub fn code_editor(&mut self, language: &str) {
         self.newline_on_enter();
         self.mono = true;
-        self.highlighter = Some(highlighter);
+        self.code = true;
+        self.language = Lexer::new(language);
+    }
+    /// The colours of the text from now on.
+    pub fn set_language(&mut self, language: Option<Lexer>) {
+        self.language = language;
+        self.display = None;
     }
     pub fn scroll_y(&self) -> Pixels {
         self.layout.as_ref().map_or(px(0.), |l| l.scroll.y)
     }
     pub fn jump_to_line(&mut self, line: usize, cx: &mut Context<Self>) {
-        let offset = self.text().split_inclusive('\n').take(line.saturating_sub(1)).map(str::len).sum();
-        self.buffer.select(offset..offset);
-        if let Some(layout) = self.layout.as_mut() {
-            layout.scroll.y = self.line_height * line.saturating_sub(4);
-        }
+        let start: usize = self.text().split_inclusive('\n').take(line.saturating_sub(1)).map(str::len).sum();
+        // where nothing is typed the caret does not show: the whole line does
+        let long = self.text()[start..].find('\n').unwrap_or(self.text().len() - start);
+        self.buffer.select(if self.read_only { start + long..start } else { start..start });
         self.reveal(cx);
+        self.jump = true;
     }
     pub fn set_row_limits(&mut self, min: usize, max: usize, height: f32) {
         self.line_height = px(height);
@@ -269,7 +286,7 @@ impl Input {
             "enter" if (self.newline_on_enter || m.shift) && self.buffer.multiline => self.insert("\n", cx),
             "enter" => cx.emit(InputEvent::Submit),
             "escape" => cx.emit(InputEvent::Escape),
-            "tab" if self.highlighter.is_some() && !m.shift => self.insert("  ", cx),
+            "tab" if self.code && !m.shift => self.insert("  ", cx),
             "tab" => cx.emit(InputEvent::Tab(m.shift)),
             "backspace" if self.text().is_empty() => cx.emit(InputEvent::EmptyBackspace),
             "backspace" | "delete" => {
@@ -340,11 +357,14 @@ impl Render for Input {
             .font_family(if self.mono { "Geist Mono" } else { "Geist" })
             .text_size(px(self.font_size))
             .text_color(rgb(if self.read_only { 0xd7d9dc } else { 0xe9eaec }))
-            .when(self.read_only || self.highlighter.is_some(), |d| d.h_full())
+            .when(self.read_only || self.code, |d| d.h_full())
             .key_context("BasaltInput")
             .track_focus(&self.focus)
             .on_action(cx.listener(|input, _: &Copy, _, cx| {
-                input.copy(cx);
+                // with nothing selected here, what is selected in the conversation is meant
+                if !input.copy(cx) {
+                    cx.propagate();
+                }
             }))
             .on_action(cx.listener(|input, _: &Cut, _, cx| {
                 if !input.read_only && input.copy(cx) {

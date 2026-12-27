@@ -4,6 +4,11 @@ use serde_json::Value as V;
 use std::{cell::RefCell, time::Duration};
 use support::Memory;
 
+/// The file of the project that a path in a reply names.
+fn named(s: &State, path: &str) -> Option<String> {
+    s.project.named.borrow_mut().find(path)
+}
+
 #[test]
 #[ignore = "run with cargo xtask integration"]
 fn local_machine_to_approval() {
@@ -365,6 +370,15 @@ fn local_machine_to_approval() {
     assert_eq!(s.modal.as_deref(), Some("discard"));
     s.modal = None;
     assert_eq!(read(), "Hi world\n");
+    // a reply names files: the Agent says which of them the project has, and one opens at its line
+    assert_eq!((named(&s, "./greet.txt"), named(&s, "gone.txt")), (None, None));
+    s.ask_named();
+    wait(&mut s, "files that a reply names", |s| named(s, "./greet.txt").as_deref() == Some("greet.txt"));
+    assert_eq!(named(&s, "gone.txt"), None);
+    s.open_file_at("greet.txt".into(), Some(1));
+    wait(&mut s, "the named file", |s| text(&s.data("viewer")["text"]).starts_with("Hi"));
+    assert_eq!((s.panel, s.project.line), (Panel::Files, Some(1)));
+    s.show_panel(Panel::Files);
     let id = s.chat.id.clone();
     s.open_chat(String::new());
     s.open_chat(id);

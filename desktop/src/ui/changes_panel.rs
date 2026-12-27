@@ -206,19 +206,9 @@ impl Desktop {
 }
 
 const DIFF_LINE: f32 = 21.25;
-fn git_line(line: &str) -> Div {
-    diff_line(line).h(px(DIFF_LINE)).whitespace_nowrap()
-}
-/// The lines of a diff that the panel shows.
-pub(super) struct Diff {
-    rows: Vec<String>,
-    longest: Option<usize>,
-}
-impl Diff {
-    fn new(source: &str) -> Self {
-        let rows: Vec<_> = diff_rows(source).map(str::to_owned).collect();
-        Self { longest: rows::longest(rows.iter().map(String::as_str)), rows }
-    }
+/// A line in place of a diff.
+fn git_line(line: String) -> Div {
+    label(line, 12.5, SOFT).line_height(px(DIFF_LINE)).px(px(16.)).flex_none().whitespace_nowrap()
 }
 
 fn age(when: i64, now: i64) -> String {
@@ -375,17 +365,18 @@ impl Desktop {
                     SOFT,
                 )));
             } else if let Some(error) = v["error"].as_str() {
-                diff = diff.child(git_line(&format!("@@ {error}")));
+                diff = diff.child(git_line(error.to_owned()));
             } else {
-                let lines = self.diffs.get(&key, kept::fingerprint(&v["diff"]), || Diff::new(text(&v["diff"])));
-                diff = if lines.rows.is_empty() {
-                    diff.child(git_line("No difference"))
+                let mark = kept::fingerprint(&v["diff"]);
+                let lines = self.diffs.get(&key, mark, || code::Diff::new(text(&v["diff"]), text(&f["path"])));
+                diff = if lines.len() == 0 {
+                    diff.child(git_line("No difference".into()))
                 } else {
-                    let (count, longest) = (lines.rows.len(), lines.longest);
-                    diff.child(
-                        rows::even(count, DIFF_LINE, move |i, _, _| git_line(&lines.rows[i]).into_any_element())
-                            .widest(longest),
-                    )
+                    let (count, longest) = (lines.len(), lines.longest);
+                    let line = move |i, _: &mut Window, _: &mut App| {
+                        lines.line(i).h(px(DIFF_LINE)).whitespace_nowrap().into_any_element()
+                    };
+                    diff.child(rows::even(count, DIFF_LINE, line).widest(longest))
                 };
             }
             d.child(diff)
@@ -741,12 +732,7 @@ impl Desktop {
 
 #[cfg(test)]
 mod tests {
-    use super::{age, diff_rows};
-    #[test]
-    fn diff_hides_metadata_without_losing_blank_lines() {
-        let diff = "diff --git a/file b/file\nindex 111..222\n--- a/file\n+++ b/file\n@@ hunk\n-old\n\n+new\n\\ No newline at end of file\n";
-        assert_eq!(diff_rows(diff).collect::<Vec<_>>(), ["@@ hunk", "-old", "", "+new"]);
-    }
+    use super::age;
     #[test]
     fn commit_ages_round_like_the_history_list() {
         for (seconds, label) in

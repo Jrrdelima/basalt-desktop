@@ -20,12 +20,14 @@ pub(super) struct Stream {
     pub(super) replies: RefCell<HashMap<usize, markdown::Parsed>>,
     pub(super) read: kept::Kept<conversation::Read>,
     pub(super) outline: RefCell<transcript::Outline>,
+    /// The changes that are shown in the turns.
+    pub(super) diffs: kept::Kept<code::Diff>,
     /// Where the boxes inside the turns are scrolled to: a turn off screen is not drawn, and would lose it.
     boxes: RefCell<HashMap<String, ScrollHandle>>,
 }
 
 impl Stream {
-    fn observe(&mut self, chat: &Conversation, pane: usize, cx: &mut Cx) {
+    fn observe(&mut self, chat: &Conversation, pane: usize, selecting: &select::Selecting, cx: &mut Cx) {
         if self.chat != chat.id || self.generation != chat.generation {
             self.chat.clone_from(&chat.id);
             self.generation = chat.generation;
@@ -33,10 +35,12 @@ impl Stream {
             self.hold = None;
             self.replies.get_mut().clear();
             self.boxes.get_mut().clear();
+            selecting.clear();
         }
         let len = chat.turns.len();
         if len < self.len {
             self.replies.get_mut().retain(|i, _| *i < len);
+            selecting.keep_turns(len);
         }
         self.len = len;
         let candidate = chat
@@ -101,7 +105,11 @@ impl Stream {
 impl Desktop {
     pub(super) fn observe_streams(&mut self, cx: &mut Cx) {
         for (pane, stream) in self.streams.iter_mut().enumerate() {
-            stream.observe(self.s.conv(pane == 1), pane, cx);
+            let shown = if pane == 1 { self.s.panel == Panel::Salty } else { self.s.page == Page::Chat };
+            if !shown {
+                self.selecting[pane].clear();
+            }
+            stream.observe(self.s.conv(pane == 1), pane, &self.selecting[pane], cx);
         }
     }
 

@@ -290,6 +290,34 @@ fn conversation_inside_a_huge_code_block(cx: &mut TestAppContext) {
     bench(cx, "conversation, huge block", Page::Chat, (800., 300.), chat).run(30000., limits, |_, _| false);
 }
 
+/// Everything is selected: what is on screen is painted with it, and no more is laid out for that.
+#[gpui::test]
+fn conversation_all_selected(cx: &mut TestAppContext) {
+    let limits = Limits {
+        median_ms: 400.,
+        counts: &[("rows", 60), ("blocks", 40), ("markdown parses", 4), ("image decodes", 1), ("outlines", 0)],
+    };
+    let mut bench = bench(cx, "conversation, all selected", Page::Chat, (800., 300.), chat);
+    bench.win.update(|_, app| bench.view.read(app).selecting[0].select_all());
+    bench.run(4000., limits, |_, _| false);
+    let started = Instant::now();
+    let text = bench.win.update(|_, app| bench.view.update(app, |ui, cx| ui.selected_text(true, cx))).unwrap();
+    if frames_wanted().is_some() {
+        println!("copying all of it: {:.1} ms, {} KB", started.elapsed().as_secs_f64() * 1e3, text.len() / 1000);
+    }
+    assert!(text.starts_with("Question 0") && text.matches("## Step").count() == TURNS - 1);
+}
+
+/// A chat is measured whole when it opens. Its code is read for its colours only where it shows.
+#[gpui::test]
+fn a_long_chat_opens_without_reading_all_its_code(cx: &mut TestAppContext) {
+    frames::take();
+    bench(cx, "opening", Page::Chat, (800., 300.), chat);
+    let (_, _, counts) = frames::take();
+    let count = |what| counts.get(what).copied().unwrap_or_default();
+    assert!(count("rows") > TURNS && count("code reads") < 20, "{counts:?}");
+}
+
 fn stream(n: usize, ui: &mut Desktop, text: &mut String) {
     text.push_str(if n % 12 == 11 { "scheduler.\n\n" } else { "the `scheduler` reads " });
     let last = ui.s.chat.turns.len() - 1;

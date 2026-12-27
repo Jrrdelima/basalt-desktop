@@ -6,6 +6,7 @@ mod caption;
 mod card_view;
 mod cards;
 mod changes_panel;
+mod code;
 mod composer_view;
 mod config_view;
 mod conversation;
@@ -32,6 +33,7 @@ mod picker_view;
 mod preview;
 mod replies;
 mod rows;
+mod select;
 mod settings_view;
 mod share_view;
 mod shell;
@@ -43,6 +45,7 @@ mod streaming;
 mod transcript;
 mod uninstall_view;
 mod welcome;
+mod wrapped;
 use basalt_desktop::{
     onboarding::{ASK, CODES},
     picker::PickerRow,
@@ -68,7 +71,7 @@ pub(crate) struct Desktop {
     changes: u64,
     tree: kept::Kept<Vec<panels::TreeRow>>,
     log: kept::Kept<engine_view::Log>,
-    diffs: kept::Kept<changes_panel::Diff>,
+    diffs: kept::Kept<code::Diff>,
     model_rows: kept::Kept<Vec<model_list::Place>>,
     picker_rows: kept::Kept<Vec<PickerRow>>,
     model_heights: rows::Heights,
@@ -79,6 +82,11 @@ pub(crate) struct Desktop {
     /// Where a press on a chat surface landed, by pane; a release that stays
     /// put focuses that pane's composer, one that travelled selects text.
     chat_press: [Option<Point<Pixels>>; 2],
+    selecting: [select::Selecting; 2],
+    /// A frame is asked for that scrolls while text is selected past the edge.
+    select_scrolls: bool,
+    /// Which conversation the menu of a right click is for, and where it opened.
+    select_menu: Option<(bool, Point<Pixels>)>,
     sidebar_keys: sidebar::Keys,
     pub(crate) transcripts: [ScrollHandle; 2],
     engine_log: ScrollHandle,
@@ -226,7 +234,7 @@ impl Desktop {
                     input.align_right();
                 }
                 if key == "settings-draft" {
-                    input.code_editor(settings_view::highlight);
+                    input.code_editor("json");
                     input.set_font_size(13.5);
                     input.set_row_limits(1, 16, 23.);
                 }
@@ -377,6 +385,8 @@ impl Desktop {
             inputs.insert(key, field);
         }
         let source = cx.new(Input::source);
+        let s = State::default();
+        let selecting = [select::Selecting::new(cx).with_files(&s, cx), select::Selecting::new(cx)];
         let artwork = |format, bytes: &[u8]| {
             Image::from_bytes(format, bytes.to_vec()).to_image_data(cx.svg_renderer()).expect("embedded artwork")
         };
@@ -397,7 +407,7 @@ impl Desktop {
             model_heights: Default::default(),
             git_heights: Default::default(),
             host: None,
-            s: State::default(),
+            s,
             inputs,
             transcripts: Default::default(),
             engine_log: Default::default(),
@@ -410,6 +420,9 @@ impl Desktop {
             focus,
             focused_modal: None,
             chat_press: [None, None],
+            selecting,
+            select_scrolls: false,
+            select_menu: None,
             sidebar_keys: sidebar::Keys::new(cx),
             notifications: Default::default(),
             buddy: None,
@@ -460,6 +473,7 @@ impl Desktop {
                             | "bench-confirm"
                             | "bench-failed"
                             | "bench-running"
+                            | "select-menu"
                     )
                 )
             {
@@ -518,6 +532,10 @@ impl Desktop {
             cx.quit();
             return;
         }
+        self.send_requests();
+        cx.notify()
+    }
+    fn send_requests(&mut self) {
         if let Some(host) = &self.host {
             for packet in self.s.outbox.drain(..) {
                 if host.requests.try_send(packet).is_err() {
@@ -526,7 +544,6 @@ impl Desktop {
                 }
             }
         }
-        cx.notify()
     }
     fn back(&mut self) {
         use Page::*;
@@ -646,6 +663,8 @@ impl Render for Desktop {
             .capture_key_up(cx.listener(Self::sidebar_key_up))
             .capture_key_down(cx.listener(Self::type_ahead))
             .on_key_down(cx.listener(Self::keyboard))
+            .on_action(cx.listener(|ui, _: &input::Copy, _, cx| ui.copy_selected(false, cx)))
+            .on_action(cx.listener(|ui, _: &select::CopyMarkdown, _, cx| ui.copy_selected(true, cx)))
             .child(body)
             .children(linux_edges(w));
         #[cfg(any(test, debug_assertions))]
@@ -769,6 +788,7 @@ pub(crate) fn launch(
 ) {
     gpui_platform::application().with_assets(Icons).run(move |cx: &mut App| {
         input::bindings(cx);
+        select::bindings(cx);
         cx.set_cursor_hide_mode(CursorHideMode::Never);
         // Colour-fringed (subpixel) text is the default on Windows and Linux; Basalt is drawn in greyscale everywhere.
         cx.set_text_rendering_mode(TextRenderingMode::Grayscale);

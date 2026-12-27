@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use crate::app::App;
 use crate::model::Endpoint;
-use crate::work::{fs, git};
+use crate::work::{self, fs, git};
 
 type S = State<Arc<App>>;
 type R = Result<Json<Value>, Bad>;
@@ -37,6 +37,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/a/v1/folders/{id}/allow", delete(unallow))
         .route("/a/v1/folders/{id}/tree", get(tree))
         .route("/a/v1/folders/{id}/file", get(file))
+        .route("/a/v1/folders/{id}/named", post(named))
         .route("/a/v1/folders/{id}/git", get(git_status))
         .route("/a/v1/folders/{id}/git/diff", get(git_diff))
         .route("/a/v1/folders/{id}/git/message", post(git_message))
@@ -95,6 +96,17 @@ async fn tree(State(app): S, UrlPath(id): UrlPath<String>, Query(q): Query<TreeQ
     let f = app.work.folder(&id)?;
     let entries = fs::tree(&f.path, q.path.as_deref().unwrap_or(""), q.depth.unwrap_or(1).min(8))?;
     Ok(Json(json!({"entries": entries})))
+}
+
+#[derive(Deserialize)]
+struct NamedBody {
+    paths: Vec<String>,
+}
+
+/// The files of the folder among paths a reply writes.
+async fn named(State(app): S, UrlPath(id): UrlPath<String>, Json(b): Json<NamedBody>) -> R {
+    let f = app.work.folder(&id)?;
+    Ok(Json(json!({"files": work::named::named(&f.path, &b.paths)})))
 }
 
 #[derive(Deserialize)]

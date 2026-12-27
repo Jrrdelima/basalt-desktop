@@ -135,4 +135,6 @@ carries `Authorization: Bearer <token>`.
 | POST /a/v1/chats/{id}/title | `{endpoint, model}` | names an old chat |
 | GET /a/v1/folders, POST | `{path}` | the projects: folders on this computer, each `{id, path, name, allow[]}`, the newest first; using one does not move it. Every saved chat's folder is among them. POST opens a folder: a new one goes on top, a known one is answered as it is |
 | DELETE /a/v1/folders/{id} | | removes a project: stops its replies, denies what they hold, deletes its chats and its allowed commands, and answers `{chats: [ids]}`. The files in the folder stay. If some chats cannot be deleted the answer is an error, and the project stays with those; the same request finishes it |
+| POST /a/v1/folders/{id}/named | `{paths[]}` | `{files{written: path}}`: which of the paths a reply writes are files of the folder, each with its path in it. A path may have backslashes, or be whole from the root of the disk |
+| GET /a/v1/folders/{id}/files?q= | | `{files[]}`: up to 50 paths that match `q`, the best first, without what `.gitignore` leaves out |
 | /a/v1/folders/{id}/... | | the folder's rules, tree, files and git |
