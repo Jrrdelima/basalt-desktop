@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use basalt_common::util::write_atomic;
 
@@ -20,8 +20,14 @@ pub struct Record {
     pub updated: u64,
     #[serde(default)]
     pub named: bool,
+    /// The mode the user left it in (`Mode::of`).
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub mode: Value,
     #[serde(default)]
     pub turns: Vec<Value>,
+    /// Messages that no reply had taken yet when the chat was saved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queue: Vec<crate::queue::Waiting>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -31,6 +37,8 @@ pub struct Summary {
     pub folder: Value,
     pub updated: u64,
     pub named: bool,
+    /// A question of the model waits in it for an answer.
+    pub waiting: bool,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -44,6 +52,19 @@ struct Cached {
     mtime: u128,
     summary: Summary,
     text: String,
+}
+
+/// The draft of a chat that has not begun.
+pub const NEW: &str = "new";
+/// A draft lies beside the chat's file, under the same name: what is typed, and the attached files as a JSON list.
+const TYPED: &str = "draft";
+const ATTACHED: &str = "draft-files";
+
+fn delete(f: &std::path::Path) -> Result<(), String> {
+    match std::fs::remove_file(f) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {e}", f.display())),
+        _ => Ok(()),
+    }
 }
 
 pub struct ChatStore {
@@ -64,8 +85,8 @@ pub fn new_id() -> String {
 }
 
 /// The first question, squeezed to one line of at most 60 characters: a chat's title until a model names it.
-pub fn title_of(turns: &[Value]) -> String {
-    let q = turns.iter().find(|t| t["role"] == "user").and_then(|t| t["content"].as_str()).unwrap_or("New chat");
+pub fn title_of<'a>(turns: impl IntoIterator<Item = &'a Value>) -> String {
+    let q = turns.into_iter().find(|t| t["role"] == "user").and_then(|t| t["content"].as_str()).unwrap_or("New chat");
     q.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect()
 }
 
@@ -75,7 +96,8 @@ impl ChatStore {
         Ok(ChatStore { dir, cache: Mutex::new(HashMap::new()) })
     }
 
-    fn file(&self, id: &str) -> Result<PathBuf, String> {
+    /// The chat's file, which may not exist.
+    pub fn path(&self, id: &str) -> Result<PathBuf, String> {
         if !valid_id(id) {
             return Err(format!("not a chat id: {id}"));
         }
@@ -113,8 +135,9 @@ impl ChatStore {
                     .filter(|t| t["role"] == "user" || t["role"] == "assistant")
                     .map(|t| t["content"].as_str().unwrap_or("").to_string()),
             );
-            let summary =
-                Summary { id: rec.id, title: rec.title, folder: rec.folder, updated: rec.updated, named: rec.named };
+            let waiting = crate::turns::waiting(&rec.turns, false);
+            let Record { id, title, folder, updated, named, .. } = rec;
+            let summary = Summary { id, title, folder, updated, named, waiting };
             cache.insert(name, Cached { mtime, summary, text: text.join("\n") });
         }
         cache.retain(|k, _| seen.contains(k));
@@ -160,7 +183,7 @@ impl ChatStore {
     }
 
     pub fn get(&self, id: &str) -> Result<Record, String> {
-        let f = self.file(id)?;
+        let f = self.path(id)?;
         let t = std::fs::read_to_string(&f).map_err(|e| format!("{id}: {e}"))?;
         serde_json::from_str(&t).map_err(|e| format!("{}: {e}", f.display()))
     }
@@ -168,17 +191,59 @@ impl ChatStore {
     /// Save a chat, stamping it now.
     pub fn put(&self, mut rec: Record) -> Result<Record, String> {
         rec.updated = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-        let f = self.file(&rec.id)?;
+        let f = self.path(&rec.id)?;
         write_atomic(&f, serde_json::to_string(&rec).map_err(|e| e.to_string())?.as_bytes())?;
         Ok(rec)
     }
 
     pub fn remove(&self, id: &str) -> Result<(), String> {
-        let f = self.file(id)?;
-        match std::fs::remove_file(&f) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {e}", f.display())),
-            _ => Ok(()),
+        let chat = self.path(id)?;
+        for f in [&self.draft_file(id, TYPED)?, &self.draft_file(id, ATTACHED)?, &chat] {
+            delete(f)?;
         }
+        crate::interrupted::remove(&chat);
+        Ok(())
+    }
+
+    pub fn exists(&self, id: &str) -> bool {
+        self.path(id).is_ok_and(|f| f.is_file())
+    }
+
+    fn draft_file(&self, id: &str, part: &str) -> Result<PathBuf, String> {
+        if id != NEW && !valid_id(id) {
+            return Err(format!("not a chat id: {id}"));
+        }
+        Ok(self.dir.join(format!("{id}.{part}")))
+    }
+
+    /// What is typed (`text`) and attached (`files`) in a chat and not sent; empty when there is nothing.
+    pub fn draft(&self, id: &str) -> Result<Value, String> {
+        let read = |part| match std::fs::read_to_string(self.draft_file(id, part)?) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            r => r.map_err(|e| format!("{id}: {e}")),
+        };
+        let files: Value = match read(ATTACHED)? {
+            t if t.is_empty() => json!([]),
+            t => serde_json::from_str(&t).map_err(|e| format!("{id}: {e}"))?,
+        };
+        Ok(json!({"text": read(TYPED)?, "files": files}))
+    }
+
+    /// Keep the text or the files of a chat's draft, each only when given: the files can take megabytes, and the text
+    /// changes with every pause in the typing. Neither touches the chat itself nor its place in the list.
+    pub fn keep_draft(&self, id: &str, text: Option<&str>, files: Option<&[Value]>) -> Result<(), String> {
+        let keep = |part, content: Option<String>| -> Result<(), String> {
+            let Some(content) = content else { return Ok(()) };
+            let f = self.draft_file(id, part)?;
+            if content.is_empty() {
+                delete(&f)
+            } else {
+                write_atomic(&f, content.as_bytes())
+            }
+        };
+        let list = files.map(|f| if f.is_empty() { String::new() } else { json!(f).to_string() });
+        keep(TYPED, text.map(String::from))?;
+        keep(ATTACHED, list)
     }
 }
 
@@ -192,7 +257,6 @@ fn floor(s: &str, mut i: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     fn rec(id: &str, title: &str, q: &str) -> Record {
         Record {
@@ -201,6 +265,37 @@ mod tests {
             turns: vec![json!({"role":"user","content":q})],
             ..Record::default()
         }
+    }
+
+    #[test]
+    fn a_draft_stays_with_its_chat_and_goes_with_it() {
+        let d = tempfile::tempdir().unwrap();
+        let open = || ChatStore::new(d.path().to_path_buf()).unwrap();
+        let s = open();
+        let (a, b) = (new_id(), new_id());
+        s.put(rec(&a, "First", "q")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        s.put(rec(&b, "Second", "q")).unwrap();
+        let none = json!({"text": "", "files": []});
+        assert_eq!(s.draft(&a).unwrap(), none);
+        let long = "words and \u{1f30a} \n".repeat(200_000);
+        let files = [json!({"name": "a.png", "image": "data:image/png;base64,AAAA"})];
+        s.keep_draft(&a, Some(&long), Some(&files)).unwrap();
+        s.keep_draft(NEW, Some("an idea"), None).unwrap();
+        // the text alone changes, the files stay
+        s.keep_draft(&a, Some("short"), None).unwrap();
+        let later = open();
+        assert_eq!(later.draft(&a).unwrap(), json!({"text": "short", "files": files}));
+        assert_eq!(later.draft(NEW).unwrap()["text"], "an idea");
+        // a draft is no chat, is not searched and does not move its chat up
+        assert_eq!(later.list().iter().map(|c| c.title.as_str()).collect::<Vec<_>>(), ["Second", "First"]);
+        assert!(later.search("idea", 30).is_empty() && later.search("short", 30).is_empty());
+        // sent: nothing is left
+        later.keep_draft(NEW, Some(""), Some(&[])).unwrap();
+        assert_eq!(later.draft(NEW).unwrap(), none);
+        later.remove(&a).unwrap();
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1, "only the second chat's file");
+        assert!(later.keep_draft("../x", Some("y"), None).is_err());
     }
 
     #[test]

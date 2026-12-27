@@ -452,8 +452,8 @@ impl Desktop {
         .child(cards.child(l.option(
             cx,
             0,
-            "A computer without Basalt yet",
-            "Set it up over SSH with your keys",
+            "Connect over SSH",
+            "With your keys. Basalt is installed there if it is missing",
             false,
             |s| s.go(Ssh),
         )))
@@ -533,6 +533,23 @@ impl Desktop {
             };
         }
         let multiple = list(&t.machine["gpus"]).len() > 1;
+        let in_use = t.in_use_gib().map(|held| {
+            (
+                format!("Your {} is in use.", t.card()),
+                format!("Other programs hold {held} GB of its memory. Close them, then check again."),
+            )
+        });
+        if s.page == Welcome
+            && let Some((title, lead)) = in_use
+        {
+            return l.intro(title, lead).child(
+                l.actions()
+                    .child(primary(cx, "Check again", State::inspect_machine))
+                    .child(link(cx, "See the models", |s| s.go(Choose)))
+                    .child(other)
+                    .child(link(cx, "Connect to another computer", |s| s.go(Machines))),
+            );
+        }
         if choices.is_empty() || (s.page == Welcome && t.choice()["fit"] == "no") {
             return l
                 .intro(
@@ -574,7 +591,9 @@ impl Desktop {
                     .gap(px(8.))
                     .children(pair.iter().map(|&(i, v)| {
                         let mut detail = vec![];
-                        if v["fit"] == "no" {
+                        if let Some(held) = v["in_use_gib"].as_u64() {
+                            detail.push(format!("No room now. Other programs hold {held} GB of the GPU."))
+                        } else if v["fit"] == "no" {
                             let scope = if multiple { "Too large for one GPU" } else { "Does not fit" };
                             detail.push(format!("{scope}. {}", text(&v["fit_note"])))
                         } else {

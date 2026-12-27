@@ -1,6 +1,6 @@
 //! Model packs: the `.basalt` files in the model folders, the engine's model catalog, pack files on Hugging Face with
 //! their sizes and hashes, and resumable downloads into the writable folder.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -36,28 +36,70 @@ pub(crate) fn inventory_path(path: PathBuf) -> PathBuf {
     path.components().collect()
 }
 
+/// How many folders below a models folder are looked in: a download of Hugging Face keeps a pack three down
+/// (`models--OWNER--NAME/snapshots/REVISION`).
+const DEPTH: usize = 3;
+/// How many folders of a models folder are read at most, so picking a whole disk does not hold up the list.
+const FOLDERS: usize = 500;
+
+/// The folder and the ones below it, nearest first, without hidden ones and without following links to folders.
+fn folders(root: &Path) -> Vec<PathBuf> {
+    let mut all = vec![root.to_path_buf()];
+    let mut level = 0..1;
+    for _ in 0..DEPTH {
+        for i in level.clone() {
+            let mut below: Vec<PathBuf> = std::fs::read_dir(&all[i])
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| {
+                    e.file_type().is_ok_and(|t| t.is_dir()) && !e.file_name().to_string_lossy().starts_with('.')
+                })
+                .map(|e| e.path())
+                .collect();
+            below.sort();
+            all.extend(below);
+            if all.len() >= FOLDERS {
+                all.truncate(FOLDERS);
+                return all;
+            }
+        }
+        level = level.end..all.len();
+    }
+    all
+}
+
+/// The packs in the models folders and in the folders below them. Downloads go to the models folder itself and only
+/// its own packs can be deleted, so one from a folder below is not writable. The same file reached by two names (links to
+/// one download) is listed once.
 pub fn local(dirs: &[ModelDir], catalog: &Value) -> Vec<LocalPack> {
     let mut out = Vec::new();
+    let mut seen = HashSet::new();
     for d in dirs {
-        for e in std::fs::read_dir(&d.path).into_iter().flatten().filter_map(|e| e.ok()) {
-            let file = e.file_name().to_string_lossy().into_owned();
-            if !file.ends_with(".basalt") {
-                continue;
+        for folder in folders(&d.path) {
+            for e in std::fs::read_dir(&folder).into_iter().flatten().filter_map(|e| e.ok()) {
+                let file = e.file_name().to_string_lossy().into_owned();
+                if !file.ends_with(".basalt") {
+                    continue;
+                }
+                let Ok(meta) = e.path().metadata() else { continue };
+                if !meta.is_file() || meta.len() == 0 {
+                    continue;
+                }
+                let new = seen.insert(e.path().canonicalize().unwrap_or(e.path()));
+                if folder != d.path && !new {
+                    continue;
+                }
+                out.push(LocalPack {
+                    model: match_model(&file, catalog),
+                    name: None,
+                    path: inventory_path(e.path()),
+                    dir: folder.clone(),
+                    size: meta.len(),
+                    writable: d.writable && folder == d.path,
+                    file,
+                });
             }
-            let Ok(meta) = e.path().metadata() else { continue };
-            if !meta.is_file() || meta.len() == 0 {
-                continue;
-            }
-            let size = meta.len();
-            out.push(LocalPack {
-                model: match_model(&file, catalog),
-                name: None,
-                path: inventory_path(e.path()),
-                dir: d.path.clone(),
-                size,
-                writable: d.writable,
-                file,
-            });
         }
     }
     out.sort_by(|a, b| a.file.cmp(&b.file));
@@ -75,14 +117,12 @@ fn complete(path: &Path, size: u64) -> bool {
     crate::fit::sections(&head).is_ok_and(|s| s.iter().all(|x| x.offset.saturating_add(x.bytes) <= size))
 }
 
-/// The packs in the Manager's folders: its own models folder, and any folder the person picked. A pack in a picked
-/// (read-only) folder counts when its size is near what the model's pack should be, so a half-copied file does not.
+/// The packs in the Manager's folders: its own models folder, or the folder the person picked, with the folders below. A
+/// pack Basalt cannot write to counts when it holds every section its header lists, so a half-copied file does not.
 /// Nothing outside these folders is looked at.
 pub fn local_found(dirs: &[ModelDir], catalog: &Value) -> Vec<LocalPack> {
-    let mut out: Vec<LocalPack> = local(dirs, catalog)
-        .into_iter()
-        .filter(|p| p.writable || p.model.is_some() && complete(&p.path, p.size))
-        .collect();
+    let mut out: Vec<LocalPack> =
+        local(dirs, catalog).into_iter().filter(|p| p.writable || complete(&p.path, p.size)).collect();
     out.sort_by(|a, b| a.file.cmp(&b.file));
     out
 }
@@ -456,6 +496,63 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].model.as_deref(), Some(id));
         assert!(found[0].path.starts_with(picked.path()) && !found[0].writable);
+    }
+
+    #[test]
+    fn packs_in_folders_below_the_models_folder_are_found_once_and_are_never_deleted() {
+        let id = "Qwen4-35B-A3B";
+        let cat = catalog();
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let dirs = vec![ModelDir { path: root.to_path_buf(), writable: true }];
+        whole_pack(root, "Gemma-4-31B");
+        // a folder per model, a community pack the catalog does not list, and one too deep
+        for (folder, name) in [("Qwen", id), ("mine/packs", "Other-7B"), ("a/b/c/d", "Deep-7B"), (".trash", "Gone-7B")]
+        {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+            whole_pack(&root.join(folder), name);
+        }
+        // half copied
+        std::fs::create_dir(root.join("new")).unwrap();
+        pack(&root.join("new"), "Qwen3.6-35B-A3B", 10);
+        let found = local_found(&dirs, &cat);
+        let names: Vec<_> = found.iter().map(|p| (p.file.as_str(), p.writable)).collect();
+        assert_eq!(
+            names,
+            [
+                ("Gemma-4-31B-NVFP4.basalt", true),
+                ("Other-7B-NVFP4.basalt", false),
+                ("Qwen4-35B-A3B-NVFP4.basalt", false)
+            ]
+        );
+        assert_eq!(found[2].model.as_deref(), Some(id));
+        assert_eq!(found[2].dir, root.join("Qwen"));
+        let below = root.join("Qwen/Qwen4-35B-A3B-NVFP4.basalt");
+        assert!(delete(&dirs, "Qwen4-35B-A3B-NVFP4.basalt", &root.join("downloads.json")).is_err());
+        assert!(below.exists());
+    }
+
+    /// Hugging Face's cache: each revision's folder links to one blob.
+    #[cfg(unix)]
+    #[test]
+    fn a_hugging_face_cache_lists_a_pack_once_and_links_to_folders_are_not_followed() {
+        use std::os::unix::fs::symlink;
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("models--jesdga--Qwen4-35B-A3B-Basalt");
+        std::fs::create_dir_all(repo.join("blobs")).unwrap();
+        whole_pack(&repo.join("blobs"), "x");
+        std::fs::rename(repo.join("blobs/x-NVFP4.basalt"), repo.join("blobs/abc")).unwrap();
+        for rev in ["r1", "r2"] {
+            std::fs::create_dir_all(repo.join("snapshots").join(rev)).unwrap();
+            symlink(repo.join("blobs/abc"), repo.join("snapshots").join(rev).join("Qwen4-35B-A3B-NVFP4.basalt"))
+                .unwrap();
+        }
+        symlink(t.path(), t.path().join("again")).unwrap();
+        let dirs = vec![ModelDir { path: t.path().to_path_buf(), writable: true }];
+        let found = local_found(&dirs, &catalog());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].model.as_deref(), Some("Qwen4-35B-A3B"));
+        assert!(found[0].path.ends_with("snapshots/r1/Qwen4-35B-A3B-NVFP4.basalt"));
     }
 
     #[test]

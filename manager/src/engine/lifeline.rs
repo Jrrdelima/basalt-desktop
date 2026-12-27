@@ -14,58 +14,13 @@
 //! The startup sweep recognises an engine by what it runs, not by a stored pid: a server process of this user, run
 //! from this install's engines folder, with no live Manager above it. A recycled pid can't match that, and the sweep
 //! also finds engines that Managers without the lifeline left behind.
-use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
-use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+use basalt_common::tree::{alive, find, snapshot, tree, Proc};
 
 /// How long a stopped engine gets to end on its own before it is killed.
 pub const GRACE: Duration = Duration::from_secs(10);
-
-/// One process as the sweep sees it.
-#[derive(Debug, Clone, Default)]
-pub struct Proc {
-    pub pid: u32,
-    pub parent: Option<u32>,
-    /// Seconds since the epoch: with the pid it names one process, whatever reuses the pid later.
-    pub start: u64,
-    /// The user it runs as, as the system names users.
-    pub user: Option<String>,
-    pub name: OsString,
-    pub exe: Option<PathBuf>,
-    pub cmd: Vec<OsString>,
-}
-
-/// Every process of this machine (threads left out).
-pub fn snapshot() -> Vec<Proc> {
-    let Ok(mut sys) = System::new() else { return Vec::new() };
-    sys.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        true,
-        ProcessRefreshKind::nothing()
-            .with_cmd(UpdateKind::Always)
-            .with_exe(UpdateKind::Always)
-            .with_user(UpdateKind::Always),
-    );
-    sys.processes()
-        .values()
-        .filter(|p| p.thread_kind().is_none())
-        .map(|p| Proc {
-            pid: p.pid().as_u32(),
-            parent: p.parent().map(|pp| pp.as_u32()),
-            start: p.start_time(),
-            user: p.user_id().map(|u| format!("{u:?}")),
-            name: p.name().to_os_string(),
-            exe: p.exe().map(Path::to_path_buf),
-            cmd: p.cmd().to_vec(),
-        })
-        .collect()
-}
-
-fn find(procs: &[Proc], pid: u32) -> Option<&Proc> {
-    procs.iter().find(|p| p.pid == pid)
-}
 
 /// Its program, or one of its first two words (a venv's Python resolves outside the folder, so its command's first
 /// word is what lies there), is in `engines`.
@@ -115,27 +70,6 @@ pub fn stale_roots<'a>(procs: &'a [Proc], engines: &Path, user: Option<&str>) ->
         .collect()
 }
 
-/// `root` and everything under it, as (pid, start time), whatever process group each one is in.
-pub fn tree(procs: &[Proc], root: u32) -> Vec<(u32, u64)> {
-    let Some(r) = find(procs, root) else { return Vec::new() };
-    let mut out = vec![(r.pid, r.start)];
-    let mut i = 0;
-    while i < out.len() {
-        let (pid, start) = out[i];
-        for c in procs {
-            if c.parent == Some(pid) && c.start >= start && !out.iter().any(|(p, _)| *p == c.pid) {
-                out.push((c.pid, c.start));
-            }
-        }
-        i += 1;
-    }
-    out
-}
-
-fn alive(procs: &[Proc], (pid, start): (u32, u64)) -> bool {
-    find(procs, pid).is_some_and(|p| p.start == start)
-}
-
 fn signal(pid: u32, force: bool) {
     #[cfg(unix)]
     // SAFETY: kill(2) on a pid checked against its start time just before.
@@ -145,6 +79,7 @@ fn signal(pid: u32, force: bool) {
     // Windows has no polite signal for a windowless console process: only the forced end
     #[cfg(windows)]
     if force {
+        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
         if let Ok(mut sys) = System::new() {
             let p = sysinfo::Pid::from_u32(pid);
             sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[p]), true, ProcessRefreshKind::nothing());
@@ -280,17 +215,14 @@ pub fn spawn(mut cmd: tokio::process::Command) -> std::io::Result<(tokio::proces
         cmd.process_group(0);
         let child = cmd.spawn()?;
         let root = root_of(&child);
-        let watcher = match child.id() {
-            Some(pid) => std::env::current_exe().and_then(|me| watcher(&me, &[], pid)).ok(),
-            None => None,
-        };
+        let watcher = root.and_then(|root| std::env::current_exe().and_then(|me| watcher(&me, &[], root)).ok());
         Ok((child, Guard { _watcher: watcher, root }))
     }
     #[cfg(windows)]
     {
-        cmd.creation_flags(0x0800_0000 | 0x0000_0004); // CREATE_NO_WINDOW | CREATE_SUSPENDED
+        cmd.creation_flags(basalt_common::tree::IN_A_JOB);
         let mut child = cmd.spawn()?;
-        let job = engine_job(&child).and_then(|job| resume(child.id().unwrap_or(0)).map(|()| job));
+        let job = basalt_common::tree::job(&child);
         match job {
             Ok(job) => Ok((child, Guard { job })),
             Err(e) => {
@@ -301,14 +233,14 @@ pub fn spawn(mut cmd: tokio::process::Command) -> std::io::Result<(tokio::proces
     }
 }
 
-/// Start the watcher for the engine `pid`: `program args… engine-watch PID` with a pipe on its stdin that only this
-/// process holds. Returns the pipe's end; dropping it (or this process ending) closes the pipe.
+/// Start the watcher for the engine `pid`, started at `start`: `program args… engine-watch PID START` with a pipe on its
+/// stdin that only this process holds. Returns the pipe's end; dropping it (or this process ending) closes the pipe.
 #[cfg(unix)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub fn watcher(program: &Path, args: &[&str], pid: u32) -> std::io::Result<tokio::process::ChildStdin> {
+pub fn watcher(program: &Path, args: &[&str], (pid, start): (u32, u64)) -> std::io::Result<tokio::process::ChildStdin> {
     let mut w = tokio::process::Command::new(program);
     w.args(args)
-        .args(["engine-watch", &pid.to_string()])
+        .args(["engine-watch", &pid.to_string(), &start.to_string()])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -321,16 +253,11 @@ pub fn watcher(program: &Path, args: &[&str], pid: u32) -> std::io::Result<tokio
     Ok(pipe)
 }
 
-/// The watcher's body (`basalt-manager engine-watch PID`): note the engine `pid`, which must be a child of the
-/// process that started the watcher, wait until stdin closes, then stop the engine if it still runs.
+/// The watcher's body (`basalt-manager engine-watch PID START`): wait until stdin closes, then stop the engine if it still
+/// runs. The Manager says which process that is: it may be gone before the watcher could look.
 #[cfg(unix)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub fn watch(pid: u32) {
-    // SAFETY: getppid has no preconditions.
-    let manager = unsafe { libc::getppid() } as u32;
-    let Some(engine) = find(&snapshot(), pid).filter(|p| p.parent == Some(manager)).map(|p| (p.pid, p.start)) else {
-        return;
-    };
+pub fn watch(pid: u32, start: u64) {
     let mut buf = [0u8; 64];
     loop {
         match std::io::Read::read(&mut std::io::stdin(), &mut buf) {
@@ -340,7 +267,7 @@ pub fn watch(pid: u32) {
             Err(_) => break,
         }
     }
-    stop_tree(engine.0, engine.1, GRACE);
+    stop_tree(pid, start, GRACE);
 }
 
 /// The one thread that starts engines, so the death signal they get is tied to a thread that never ends.
@@ -369,79 +296,6 @@ mod anchor {
         let (back, answer) = mpsc::sync_channel(1);
         tx.lock().unwrap().send(Box::new(move || drop(back.send(f())))).expect("engine anchor thread");
         answer.recv().expect("engine anchor thread")
-    }
-}
-
-/// A private kill-on-close job holding `child`. The child is still suspended, so nothing it starts escapes the job.
-#[cfg(windows)]
-pub fn engine_job(child: &tokio::process::Child) -> std::io::Result<std::os::windows::io::OwnedHandle> {
-    use std::io::Error;
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use windows_sys::Win32::System::JobObjects::*;
-
-    let process = child.raw_handle().ok_or_else(|| Error::other("engine already exited"))?;
-    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    // no BREAKAWAY_OK: nothing under the engine can leave the job
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    // SAFETY: the job is unnamed and non-inheritable. Transfer its only handle to OwnedHandle.
-    // The child owns the borrowed process handle and limits lives through SetInformationJobObject.
-    unsafe {
-        let raw = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-        if raw.is_null() {
-            return Err(Error::last_os_error());
-        }
-        let job = OwnedHandle::from_raw_handle(raw);
-        if SetInformationJobObject(
-            job.as_raw_handle(),
-            JobObjectExtendedLimitInformation,
-            std::ptr::from_ref(&limits).cast(),
-            std::mem::size_of_val(&limits) as u32,
-        ) == 0
-            || AssignProcessToJobObject(job.as_raw_handle(), process) == 0
-        {
-            return Err(Error::last_os_error());
-        }
-        Ok(job)
-    }
-}
-
-/// Resume the threads of the suspended process `pid` (a new process has one).
-#[cfg(windows)]
-fn resume(pid: u32) -> std::io::Result<()> {
-    use std::io::Error;
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
-    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
-
-    // SAFETY: every handle is checked and owned; the entry's size is set before the first call.
-    unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-        if snap == INVALID_HANDLE_VALUE {
-            return Err(Error::last_os_error());
-        }
-        let snap = OwnedHandle::from_raw_handle(snap);
-        let mut e = THREADENTRY32 { dwSize: std::mem::size_of::<THREADENTRY32>() as u32, ..Default::default() };
-        let mut resumed = 0;
-        let mut more = Thread32First(snap.as_raw_handle(), &mut e) != 0;
-        while more {
-            if e.th32OwnerProcessID == pid {
-                let t = OpenThread(THREAD_SUSPEND_RESUME, 0, e.th32ThreadID);
-                if t.is_null() {
-                    return Err(Error::last_os_error());
-                }
-                let t = OwnedHandle::from_raw_handle(t);
-                if ResumeThread(t.as_raw_handle()) == u32::MAX {
-                    return Err(Error::last_os_error());
-                }
-                resumed += 1;
-            }
-            more = Thread32Next(snap.as_raw_handle(), &mut e) != 0;
-        }
-        if resumed == 0 {
-            return Err(Error::other("the engine has no thread to resume"));
-        }
-        Ok(())
     }
 }
 

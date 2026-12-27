@@ -2,7 +2,7 @@ use super::{panels::file_size, shell::*, sidebar::icon_control, *};
 use basalt_common::packs;
 use basalt_desktop::{
     downloads::progress,
-    fit::{card_name, context, rejected, restart_warning, verdict},
+    fit::{card_name, context, memory_size, rejected, restart_warning, verdict},
     recommendation::inputs,
 };
 
@@ -10,8 +10,8 @@ mod places;
 pub(super) use places::Place;
 
 const INK: u32 = 0xe9eaec;
-const DIM: u32 = 0x74777e;
-const ICON: u32 = 0x5f6268;
+const DIM: u32 = 0x84878e;
+const ICON: u32 = 0x6c6f76;
 const WARN: u32 = 0xd9a35a;
 
 #[derive(Default)]
@@ -154,6 +154,16 @@ fn paused_word(done: f64, size: f64) -> String {
 pub(super) const SPILL: u32 = 0xd9763f;
 pub(super) const READS_SSD: &str = "Reads from SSD";
 
+/// A model that has no room now and would have it without the other programs on the card.
+pub(super) const GPU_IN_USE: &str = "GPU in use";
+fn in_use_line(plan: &V, held: u64) -> String {
+    let card = match list(&plan["memory"]["cards"]) {
+        [one] => format!("the {}", card_name(plan, one)),
+        _ => "these cards".to_owned(),
+    };
+    format!("Other programs hold {} of {card}. Without them this model fits.", memory_size(held as f64))
+}
+
 /// Where a plan keeps the experts the cards do not hold: "106 GB in RAM · 175 GB from SSD".
 pub(super) fn experts_line(plan: &V) -> Option<String> {
     let tier = packs::fit(plan)?.tier;
@@ -200,7 +210,12 @@ pub(super) fn fit_description(plan: &V) -> (String, String, u32) {
         "ram" if reduced && !across => (WARN, at),
         "fits" if across => (GREEN, format!("Fits across {count} GPUs")),
         "ram" if across => (WARN, format!("Fits across {count} GPUs")),
-        "no" => return ("Doesn't fit".into(), "Doesn't fit".into(), RED),
+        "no" => {
+            return match packs::in_use(plan) {
+                Some(held) => (GPU_IN_USE.into(), in_use_line(plan, held), WARN),
+                None => ("Doesn't fit".into(), "Doesn't fit".into(), RED),
+            };
+        }
         "ram" => (WARN, "Fits, some experts in RAM".into()),
         "fits" => {
             let cards = list(&memory["cards"]);
@@ -266,6 +281,7 @@ fn fit_cell(i: usize, s: &State, r: &Model, cx: &Cx) -> AnyElement {
         GREEN if title.starts_with("Fits across ") => "Across GPUs",
         RED if single => "Too large for 1 GPU",
         GREEN => "Fits on GPU",
+        WARN if word == GPU_IN_USE => GPU_IN_USE,
         WARN if restart_warning(plan).is_none() => "Experts in RAM",
         SPILL => READS_SSD,
         RED => "Too large",
@@ -368,7 +384,7 @@ fn visible_models(s: &State) -> Vec<Model<'_>> {
         _ => rows.sort_by_cached_key(|m| {
             fastest(if m.loaded {
                 m.speed(s).map_or(0., |v| v.0)
-            } else if s.plans.ranked_out.contains(m.id()) || m.paused.is_some() && m.local.is_none() {
+            } else if s.plans.ranked_out.contains(m.id()) {
                 0.
             } else {
                 s.placing_speed(m.id())
@@ -726,8 +742,8 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::{
-        GREEN, ICON, Page, RED, SPILL, State, WARN, experts_line, fit_description, inventory, json, paused_word,
-        visible_models,
+        GPU_IN_USE, GREEN, ICON, Page, RED, SPILL, State, WARN, experts_line, fit_description, inventory, json,
+        paused_word, visible_models,
     };
 
     /// DeepSeek's NVFP4 pack on two cards and 128 GB of RAM: 24.7 GB of its 305.8 GB of experts on the cards.
@@ -1004,6 +1020,18 @@ mod tests {
         );
         assert_eq!(paused_word(159., 1000.), "Paused at 15%");
         assert_eq!(paused_word(1500000., 0.), "Paused, 1.5 MB here");
+    }
+
+    #[test]
+    fn a_card_another_program_fills_is_in_use_and_the_model_is_not_called_too_large() {
+        const GIB: u64 = 1 << 30;
+        let mut plan = json!({"cards":[{"visible":0,"name":"NVIDIA GeForce RTX 5090"}],"memory":{"verdict":"no",
+            "cards":[{"visible":0,"used":6 * GIB,"reserve":GIB,"free":4 * GIB,"total":32 * GIB}]}});
+        let (word, title, color) = fit_description(&plan);
+        assert_eq!((word.as_str(), color), (GPU_IN_USE, WARN));
+        assert_eq!(title, "Other programs hold 28 GB of the RTX 5090. Without them this model fits.");
+        plan["memory"]["cards"][0]["used"] = json!(40 * GIB);
+        assert_eq!(fit_description(&plan).2, RED);
     }
 
     #[test]

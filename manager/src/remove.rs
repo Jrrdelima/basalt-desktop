@@ -213,9 +213,9 @@ async fn preview(State(app): S) -> Result<Json<Value>, ApiError> {
             .map(|d| {
                 // packs here that Basalt did not download stay even when models are removed
                 let others = d.path != own
-                    && entries(&d.path)
+                    && crate::models::local(std::slice::from_ref(d), &Value::Null)
                         .iter()
-                        .any(|f| f.extension().is_some_and(|e| e == "basalt") && !recorded.contains(f) && is_file(f));
+                        .any(|p| !recorded.contains(&p.path));
                 json!({"path": d.path, "own": d.path == own, "others": others})
             })
             .collect();

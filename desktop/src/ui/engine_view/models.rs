@@ -71,6 +71,36 @@ fn pack_name(s: &State, id: &str, file: &str) -> String {
     PACK.replace(base, "").split(['-', '_']).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
+/// What the engine confirmation asks: its title, what happens, and the word on its button.
+pub(super) fn question(s: &State) -> (String, String, &'static str) {
+    let request = s.data("engine-confirm");
+    let model = request["target"].as_str().unwrap_or("the model");
+    match text(&request["op"]) {
+        "sleep" => (
+            format!("Put {model} to sleep?"),
+            "This frees VRAM. The model wakes on the next request, which may take a little longer.".into(),
+            "Sleep",
+        ),
+        "unload" => (
+            format!("Unload {model}?"),
+            "The engine stays running. This model will need to load again before it can respond.".into(),
+            "Unload",
+        ),
+        "restart" => {
+            let running = text(&request["model"]);
+            let effect = if running.is_empty() {
+                "This interrupts active requests.".into()
+            } else {
+                format!("This unloads {} and interrupts active requests.", display_name(s, running, ""))
+            };
+            (format!("Restart the engine with {}?", text(&request["name"])), effect, "Restart")
+        }
+        _ => {
+            ("Stop the engine?".into(), "This interrupts active requests and unloads all models.".into(), "Stop engine")
+        }
+    }
+}
+
 /// A running engine's model state in words, as the Engine page and the composer's model menu show it.
 pub(in super::super) fn model_status(m: &V) -> &'static str {
     match text(&m["status"]["value"]) {
@@ -252,6 +282,11 @@ pub(super) fn row_actions(status: &str) -> &'static [&'static str] {
     }
 }
 
+/// A model is being loaded: the engine says so, or it was just asked.
+pub(super) fn loading(s: &State) -> bool {
+    list(&s.frame["models"]).iter().any(|m| model_status(m) == "Loading") || !s.loading_model().is_empty()
+}
+
 /// The caption under the running mark: "N MODELS" with a dropdown listing every model and its actions.
 pub(super) fn controls(s: &State, cx: &Cx) -> Div {
     let open = s.modal.as_deref() == Some("engine-model-menu");
@@ -260,9 +295,7 @@ pub(super) fn controls(s: &State, cx: &Cx) -> Div {
     }
     let count = list(&s.frame["models"]).iter().filter(|m| !text(&m["id"]).is_empty()).count();
     let count = if count == 0 && !s.model().is_empty() { 1 } else { count };
-    let loading =
-        list(&s.frame["models"]).iter().any(|m| model_status(m) == "Loading") || !s.loading_model().is_empty();
-    let word = if loading { "Loading".to_owned() } else { models_caption(count) };
+    let word = if loading(s) { "Loading".to_owned() } else { models_caption(count) };
     let trigger =
         row().gap(px(5.)).pt(px(3.)).h(px(17.)).child(super::core::caption_text(&word)).child(fields_view::chevron());
     let trigger = overlays::menu_trigger(cx, "engine-model-toggle", trigger, open, |s| {
@@ -318,7 +351,26 @@ pub(super) fn controls(s: &State, cx: &Cx) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::{Power, State, display_name, json, models_caption, row_actions, rows_for};
+    use super::{Power, State, display_name, json, models_caption, question, row_actions, rows_for};
+
+    /// A model the running engine does not know needs a restart: the dialog says that it starts again, and with what.
+    #[test]
+    fn a_restart_for_another_model_names_it_and_the_one_it_unloads() {
+        let mut s = State::default();
+        s.config = json!({"text":r#"{"models":[{"alias":"qwen4","model":"/m/Qwen4-35B-A3B-NVFP4.basalt"}]}"#});
+        s.cache.insert(
+            "engine-confirm".into(),
+            json!({"op":"restart","name":"Inkling 2 Mini","model":"qwen4","target":null}),
+        );
+        let (title, effect, verb) = question(&s);
+        assert_eq!(title, "Restart the engine with Inkling 2 Mini?");
+        assert_eq!(effect, "This unloads Qwen4 35B A3B and interrupts active requests.");
+        assert_eq!(verb, "Restart");
+        s.cache.get_mut("engine-confirm").unwrap()["model"] = json!("");
+        assert_eq!(question(&s).1, "This interrupts active requests.");
+        s.cache.insert("engine-confirm".into(), json!({"op":"stop","model":"qwen4","target":null}));
+        assert_eq!(question(&s).0, "Stop the engine?");
+    }
 
     #[test]
     fn caption_counts_models() {

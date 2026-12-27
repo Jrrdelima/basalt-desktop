@@ -517,6 +517,7 @@ fn apply_replaces_the_same_pack_and_keeps_the_rest() {
         reasons: json!({}),
         fit: "vram".into(),
         fit_note: String::new(),
+        in_use_gib: None,
         pack_gib: 0.,
         vram_gib: 0,
         ram_gib: 0,

@@ -84,7 +84,7 @@ pub(super) fn dialog_danger(title: &'static str) -> Div {
 }
 
 pub(super) fn dialog_disabled(title: &'static str) -> Div {
-    page_button(title, 0x74777e).bg(rgb(0x26272c)).border_color(rgb(0x26272c))
+    page_button(title, 0x84878e).bg(rgb(0x26272c)).border_color(rgb(0x26272c))
 }
 
 pub(super) fn prompt_card() -> Div {

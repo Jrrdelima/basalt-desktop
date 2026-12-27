@@ -1,7 +1,7 @@
 use super::{shell::*, *};
 use base64::{Engine, engine::general_purpose::STANDARD};
 
-const DIM: u32 = 0x74777e;
+const DIM: u32 = 0x84878e;
 
 pub fn panel_width(compact: bool) -> f32 {
     if compact { 360. } else { 400. }
@@ -36,9 +36,14 @@ fn save_file(s: &State, cx: &mut Cx) {
     let viewer = s.data("viewer");
     let name = s.field("view-path").rsplit('/').next().unwrap_or_default();
     let dir = dirs::download_dir().or_else(dirs::home_dir).unwrap_or_default();
-    let path = cx.prompt_for_new_path(&dir, Some(name));
-    let data = if let Some(raw) = viewer["base64"].as_str() {
-        STANDARD.decode(raw)
+    // an output shows its end only: what is saved is all of it, from the Agent's file
+    let whole = s.open_output_name().and(viewer["path"].as_str());
+    let name = whole.map_or(name.to_owned(), |_| format!("{}.txt", name.trim_start_matches("output:")));
+    let path = cx.prompt_for_new_path(&dir, Some(&name));
+    let data = if let Some(file) = whole {
+        std::fs::read(file).map_err(|e| e.to_string())
+    } else if let Some(raw) = viewer["base64"].as_str() {
+        STANDARD.decode(raw).map_err(|e| e.to_string())
     } else {
         Ok(text(&viewer["text"]).as_bytes().to_vec())
     };
@@ -46,10 +51,7 @@ fn save_file(s: &State, cx: &mut Cx) {
         let result = match path.await {
             Ok(Ok(Some(path))) => {
                 cx.background_executor()
-                    .spawn(async move {
-                        let bytes = data.map_err(|e| e.to_string())?;
-                        std::fs::write(path, bytes).map_err(|e| e.to_string())
-                    })
+                    .spawn(async move { std::fs::write(path, data?).map_err(|e| e.to_string()) })
                     .await
             }
             Ok(Err(e)) => Err(e.to_string()),
@@ -124,6 +126,10 @@ impl Desktop {
         let name = parts.pop().unwrap_or_default();
         parts.insert(0, text(&s.chat.folder["name"]));
         let dir = parts.join(" / ");
+        let (dir, name) = match s.open_output_name() {
+            Some(run) => ("Output".to_owned(), run),
+            None => (dir, name),
+        };
         let full = format!("{dir} / {name}");
         let crumb = row()
             .flex_1()

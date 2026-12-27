@@ -1,7 +1,10 @@
 use super::{CODES, Desktop, Page, V, input, json};
 use gpui::{Entity, TestAppContext, VisualTestContext};
 pub(super) fn window(cx: &mut TestAppContext, page: Page) -> (Entity<Desktop>, &mut VisualTestContext) {
-    cx.update(input::bindings);
+    cx.update(|cx| {
+        input::bindings(cx);
+        super::select::bindings(cx)
+    });
     let (view, cx) = cx.add_window_view(|w, cx| {
         let mut ui = Desktop::build(w, cx);
         ui.s.go(page);
@@ -1630,10 +1633,10 @@ fn replay_salty(cx: &mut TestAppContext) {
                             }
                             "#drawer [data-ask]" => {
                                 assert_eq!(
-                                    ui.s.salty.queued.as_ref().unwrap()["text"],
+                                    ui.s.sending[&(true, ui.s.salty.generation)][0]["text"],
                                     fixture["exchange"][0]["content"]
                                 );
-                                ui.s.salty.queued = None;
+                                ui.s.sending.clear();
                                 ui.s.salty.id = "salty".into();
                             }
                             "#drawer textarea" => assert!(ui.inputs["salty"].read(cx).focus_handle(cx).is_focused(w)),
@@ -1963,4 +1966,31 @@ fn a_blocked_local_pc_can_still_pair_by_address_code_and_ssh() {
     assert_eq!(s.outbox.last().unwrap()["channel"], "machines:select");
     answer(&mut s, V::Null);
     assert_eq!(s.machine["id"], "ssh");
+}
+
+/// What is typed is given to the Agent once the typing pauses, not at every key.
+#[gpui::test]
+fn a_pause_in_the_typing_keeps_the_draft(cx: &mut TestAppContext) {
+    let (view, cx) = window(cx, Page::Chat);
+    cx.update(|w, app| {
+        view.update(app, |ui, cx| {
+            ui.s.chat.id = "c".into();
+            ui.s.chat.folder = json!({"id":"f"});
+            ui.s.focus = Some("message");
+            ui.sync(w, cx);
+        })
+    });
+    cx.run_until_parked();
+    let asked = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| {
+            let sent = view.read(app).s.outbox.iter().filter(|r| r["args"][0] == "PUT");
+            sent.map(|r| r["args"][2]["text"].clone()).collect::<Vec<_>>()
+        })
+    };
+    cx.simulate_keystrokes("h a l");
+    assert!(asked(cx).is_empty());
+    cx.simulate_keystrokes("f");
+    cx.executor().advance_clock(std::time::Duration::from_millis(400));
+    cx.run_until_parked();
+    assert_eq!(asked(cx), [json!("half")]);
 }

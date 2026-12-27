@@ -114,7 +114,7 @@ impl State {
         if self.model().is_empty() {
             return;
         }
-        if self.salty.queued.is_some()
+        if self.waits(true)
             || !self.salty.files.is_empty()
             || !self.field("salty").is_empty()
             || !held(&self.salty.turns).is_empty()

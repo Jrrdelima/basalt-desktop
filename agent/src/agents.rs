@@ -16,6 +16,8 @@ const READ_TOOLS: [&str; 3] = ["read", "search", "list"];
 const EDIT_TOOLS: [&str; 3] = ["write", "edit", "run"];
 /// What the tools list leaves out for a model that takes no images.
 pub const VIEW_TOOL: &str = "view_image";
+/// Looks at, waits for and stops commands in the background. A subagent has none there.
+pub const JOBS_TOOL: &str = "jobs";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
@@ -39,6 +41,11 @@ pub struct Agent {
 }
 
 impl Agent {
+    /// Whether it can read on in a file it got the start of.
+    pub fn reads(&self) -> bool {
+        self.tools.iter().any(|t| t["function"]["name"] == "read")
+    }
+
     /// Whether a call may run at the same time as its neighbours: reads and read-only subagents, never edits or commands.
     pub fn parallel(&self, c: &Value) -> bool {
         let n = c["function"]["name"].as_str().unwrap_or("");
@@ -71,12 +78,16 @@ fn work_tools() -> Vec<Value> {
             json!({"path": {"type": "string", "description": "Path relative to the folder"}, "old": {"type": "string", "description": "The exact text to replace, with enough lines around it to occur once"}, "new": {"type": "string", "description": "What to put in its place. Empty deletes the text."}}), &["path", "old", "new"]),
         tool("task", "Hand a self-contained task to a subagent and wait for its result. Use it for wide searches, so your own context stays small.",
             json!({"task": {"type": "string", "description": "What to do or find out, with everything the subagent needs to know"}}), &["task"]),
+        tool(crate::ask::TOOL, "Ask the user when a choice is theirs to make. They pick one of your options or answer in their own words.",
+            json!({"question": {"type": "string"}, "options": {"type": "array", "items": {"type": "string"}, "description": "One to four short answers"}, "multiple": {"type": "boolean", "description": "Several may be picked"}}), &["question", "options"]),
         tool("run", if cfg!(windows) {
-            "Run a command in the folder with cmd, such as a build or the tests. One line only: join commands with &&, or write a script file and run that. The user approves it first. Output is cut to the start and the end when long."
+            "Run a command in the folder with cmd, such as a build or the tests. One line only: join commands with &&, or write a script file and run that. The user approves it first. Output is cut to the start and the end when long. A long command moves to the background by itself; its end comes as a message."
         } else {
-            "Run a shell command in the folder, such as a build or the tests. The user approves it first. Output is cut to the start and the end when long."
+            "Run a shell command in the folder, such as a build or the tests. The user approves it first. Output is cut to the start and the end when long. A long command moves to the background by itself; its end comes as a message."
         },
-            json!({"command": {"type": "string"}}), &["command"]),
+            json!({"command": {"type": "string"}, "background": {"type": "boolean", "description": "Start it there: for servers"}, "timeout": {"type": "integer", "description": "Seconds until it is stopped"}}), &["command"]),
+        tool(JOBS_TOOL, "Commands in the background: look at one or all, wait for one, or stop it.",
+            json!({"id": {"type": "string"}, "do": {"type": "string", "enum": ["look", "wait", "stop"]}, "seconds": {"type": "integer", "description": "How long to wait"}}), &[]),
     ]
 }
 
@@ -118,10 +129,10 @@ pub fn agents_md_of(f: &Folder) -> Option<String> {
     Some(text)
 }
 
-/// The workspace agent in folder `f`; with `auto`, its edits and commands run without waiting for the user; with
-/// `vision` (the model takes images), it can look at the folder's images. The settings set its rounds, whether it has
+/// The workspace agent in folder `f`; with `vision` (the model takes images), it can look at the folder's images. The
+/// prompt is the same in every mode: a chat that changes its mode keeps the engine's cache. The settings set its rounds, whether it has
 /// subagents and the instructions added to its prompt.
-pub fn work(f: &Folder, machine: &str, auto: bool, vision: bool, st: &Settings) -> Agent {
+pub fn work(f: &Folder, machine: &str, vision: bool, st: &Settings) -> Agent {
     let prompt = [
         vec![
             "You are a coding assistant working in a folder on the user's computer, inside Basalt Desktop.".to_string(),
@@ -132,11 +143,7 @@ pub fn work(f: &Folder, machine: &str, auto: bool, vision: bool, st: &Settings) 
             } else {
                 "Reads and searches you call together run at the same time.".into()
             },
-            if auto {
-                "Edits and commands run as you make them, and git keeps every change for the user to review.".into()
-            } else {
-                "Edits and commands wait for the user's approval. If the user denies one, do not retry it the same way; ask what they want instead.".into()
-            },
+            "The user decides whether edits and commands run at once or wait for approval. If the user denies one, do not retry it the same way; ask what they want instead.".into(),
             "The app shows the folder's files in its Files panel, images included: a file you write or edit opens there as you save it. Point the user to it; never tell them to open a file in a browser or an image viewer.".into(),
             if vision {
                 "You can look at images in the folder with view_image, including ones you just wrote, to check your work.".into()
@@ -171,7 +178,7 @@ pub fn work(f: &Folder, machine: &str, auto: bool, vision: bool, st: &Settings) 
 
 /// The subagent the task tool starts: the folder's read tools and a prompt to report back; with the settings' "Subagents
 /// can edit" it also has write, edit and run, which ask the user like the assistant's do.
-pub fn subagent(f: &Folder, st: &Settings, auto: bool) -> Agent {
+pub fn subagent(f: &Folder, st: &Settings) -> Agent {
     let edits = st.subagents_edit;
     let prompt = [
         vec![
@@ -181,12 +188,10 @@ pub fn subagent(f: &Folder, st: &Settings, auto: bool) -> Agent {
             } else {
                 "You can list, search and read files, not change them. Answer with what you found: the files and lines that matter, and short quotes. Be brief.".to_string()
             },
-            if !edits {
-                String::new()
-            } else if auto {
-                "Edits and commands run as you make them, and git keeps every change for the user to review.".into()
+            if edits {
+                "The user decides whether edits and commands run at once or wait for approval. If the user denies one, do not retry it the same way; say so in your answer.".into()
             } else {
-                "Edits and commands wait for the user's approval. If the user denies one, do not retry it the same way; say so in your answer.".into()
+                String::new()
             },
         ],
         instructions(f, st, edits),
@@ -299,4 +304,22 @@ pub fn salty() -> Agent {
         last_round: SALTY_LAST_ROUND,
         kind: Kind::Salty,
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Everything here is read before the first word of every chat, and a context can be as small as 8,000 tokens:
+    /// whoever raises these numbers says why in the commit.
+    #[test]
+    fn the_prompt_and_the_tools_stay_small() {
+        let f = Folder { id: "f".into(), path: "/p".into(), name: "p".into(), allow: vec![] };
+        let a = work(&f, "box", true, &Settings::default());
+        let tools: usize = a.tools.iter().map(|t| t.to_string().len()).sum();
+        assert!(a.prompt.len() <= PROMPT && tools <= TOOLS, "prompt {}, tools {tools}", a.prompt.len());
+    }
+    const PROMPT: usize = 1500;
+    // the last 600 are commands in the background: two choices on `run`, and `jobs` to look, wait and stop
+    const TOOLS: usize = 4200;
 }

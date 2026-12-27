@@ -325,7 +325,7 @@ impl Desktop {
             )
             .child(face)
             .child(
-                label(note.clone(), 12.5, 0x74777e)
+                label(note.clone(), 12.5, 0x84878e)
                     .line_height(px(17.5))
                     .min_h(px(18.))
                     .text_center()

@@ -30,7 +30,7 @@ fn folder_row(symbol: &'static str, title: &str, selected: bool) -> Div {
         .when(selected, |d| {
             d.child(div().absolute().inset_0().border_1().border_color(rgba(0xff7a3d73)).rounded(px(10.)))
         })
-        .child(icon(symbol).size(px(16.)).text_color(rgb(0x5f6268)))
+        .child(icon(symbol).size(px(16.)).text_color(rgb(0x6c6f76)))
         .child(
             label(title.to_owned(), 15., if other { SOFT } else { 0xe9eaec })
                 .line_height(px(23.25))
@@ -53,7 +53,7 @@ impl Desktop {
                 let body = folder_row("folder", text(&f["name"]), s.chat.folder["path"] == path)
                     .when(i == 0, |d| d.measure("pick-first", cx))
                     .child(
-                        label(project_path(&path), 13., 0x74777e)
+                        label(project_path(&path), 13., 0x84878e)
                             .flex_1()
                             .text_right()
                             .min_w_0()
@@ -106,7 +106,7 @@ impl Desktop {
                 .when(current, |d| d.bg(rgb(HOVER)))
                 .child(label(text(&g.folder["name"]).to_owned(), 14., 0xe9eaec).line_height(px(21.7)).truncate())
                 .when(!g.parent.is_empty(), |d| {
-                    d.child(label(g.parent.clone(), 14., 0x74777e).line_height(px(21.7)).truncate())
+                    d.child(label(g.parent.clone(), 14., 0x84878e).line_height(px(21.7)).truncate())
                 })
                 .child(div().flex_1())
                 .when(current, |d| d.child(icon("check").size(px(16.)).text_color(rgb(ACCENT))));

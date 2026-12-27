@@ -55,6 +55,7 @@ Each keeps its state in one folder, by the OS's pattern; `--data-dir` picks anot
 The Manager notes each pack it downloads in `downloads.json` in its folder, so removing Basalt deletes only those from a
 models folder the user picked. Desktop's own data is `Basalt Desktop` in the OS's data folder (`BASALT_NATIVE_PROFILE`
 picks another); its Agent runs with that folder's `agent` and `chats`, not the Agent folder above.
+The error output of the Manager that Desktop starts goes to `manager.log` there.
 
 ## Desktop
 
@@ -115,6 +116,9 @@ This checks formatting, stages the host helpers, runs Clippy and tests the works
 `cargo xtask integration` runs just the model-free session with a temporary loopback
 Manager, the embedded Agent and a stand-in engine. The installer test uses local SSH and SCP
 stand-ins.
+
+The session and the Desktop tests reach nothing outside this computer: GitHub limits requests per network, and a
+Manager asks it for the engine versions as it starts. The session prints what it kept from the internet.
 
 ## Distribution
 

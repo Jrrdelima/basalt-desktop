@@ -39,6 +39,13 @@ pub fn message(e: &anyhow::Error) -> String {
     }
     out
 }
+/// How long to wait before the Agent's events are read again, which starts the Agent when it has ended. The pause doubles
+/// up to five seconds while the Agent keeps failing at once, and is short again after one that ran.
+fn next_pause(last: Duration, ran: Duration) -> Duration {
+    const FIRST: Duration = Duration::from_millis(500);
+    const MOST: Duration = Duration::from_secs(5);
+    if last.is_zero() || ran > MOST { FIRST } else { (last * 2).min(MOST) }
+}
 type Events = async_channel::Sender<V>;
 async fn push(out: &Events, event: &str, data: V) -> Result<()> {
     out.send(json!({"event":event,"data":data})).await.map_err(|_| anyhow::anyhow!("Window closed."))
@@ -319,11 +326,14 @@ impl Host {
                 "agent:subscribe" => {
                     agent.get_or_insert_with(|| {
                         tokio::spawn(async move {
+                            let mut pause = Duration::ZERO;
                             loop {
+                                let start = std::time::Instant::now();
                                 if let Err(e) = host.events().await {
-                                    eprintln!("Agent event stream: {e}");
+                                    eprintln!("Agent event stream: {}", message(&e));
                                 }
-                                sleep(Duration::from_millis(500)).await;
+                                pause = next_pause(pause, start.elapsed());
+                                sleep(pause).await;
                             }
                         })
                     });
@@ -508,5 +518,17 @@ mod tests {
         let e = anyhow::anyhow!("not found").context("Reading the file");
         assert_eq!(super::message(&e), "Reading the file: not found");
         assert_eq!(super::message(&anyhow::Error::new(super::Keychain::Gone)), super::PAIR_AGAIN);
+    }
+
+    #[test]
+    fn an_agent_that_keeps_failing_is_started_less_often() {
+        use std::time::Duration;
+        let next = |last, ran| super::next_pause(Duration::from_millis(last), Duration::from_millis(ran)).as_millis();
+        let mut pauses = vec![next(0, 20)];
+        for _ in 0..5 {
+            pauses.push(next(*pauses.last().unwrap() as u64, 20));
+        }
+        assert_eq!(pauses, [500, 1000, 2000, 4000, 5000, 5000]);
+        assert_eq!(next(5000, 60_000), 500, "one that ran for a minute is started again soon");
     }
 }

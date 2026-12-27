@@ -1089,6 +1089,7 @@ fn a_setup_starts_only_the_version_it_is_of() {
         reasons: json!({}),
         fit: "vram".into(),
         fit_note: String::new(),
+        in_use_gib: None,
         pack_gib: 0.,
         vram_gib: 0,
         ram_gib: 0,

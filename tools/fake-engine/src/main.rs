@@ -1,7 +1,12 @@
 //! A stand-in for the Basalt engine, for the end-to-end tests that run without a GPU: `basalt serve --config C
-//! --api-key-file K --host H --port P`. It reports one loaded model and answers chat completions by the markers in the
-//! last question: [slow], [cut], [diff], [create], [edit], [run], [reads], [sweep], [task], [code], [mix], [fast], [think], [docs], [steady]; anything else gets a
-//! short greeting. `GET /v1/fake/log` lists every chat request as `{id, started_ms, ended_ms, end}` where `end` is "done" or
+//! --api-key-file K --host H --port P`. It lists the models in the config, holds one at a time as the engine does (the
+//! first at start; `POST /v1/load` or a request for another model swaps), and fails to load one whose file name has
+//! "TooBig" in it. It answers chat completions by the markers in the last question: [model], [slow], [cut], [diff], [create], [edit], [run], [reads], [sweep], [task], [code], [mix], [fast], [think], [docs], [steady], [ask], [plan]; anything else gets a
+//! short greeting. [die] breaks off half way the first time it is asked, as an engine that died does, and is answered whole
+//! the next time; [die always] breaks off every time; [pages] reads big.txt page by page to its end.
+//! [bg] starts a server in the background and a command that is moved there after a while and fails; [bg short] a server
+//! that ends after three seconds.
+//! BASALT_FAKE_CONTEXT=N refuses a request of more than N tokens (three characters each) in the engine's words. `GET /v1/fake/log` lists every chat request as `{id, started_ms, ended_ms, end}` where `end` is "done" or
 //! "cancelled" (its client went away before the reply was whole), null while it runs. `POST /v1/answer_now` ends a running reply's thinking, by its `x-client-request-id`. A request without streaming that asks for a commit message gets one, and one that asks to compress a long conversation gets a short summary.
 use std::convert::Infallible;
 use std::time::Duration;
@@ -19,9 +24,63 @@ use serde_json::{json, Value};
 #[derive(Clone)]
 struct Key(Option<String>);
 
-/// The configured model: its alias (the id it is served as) and its file name. Any model but the stand-in "fake" also
-/// gets a real-looking frame (two cards, a request history) for the screenshots.
-static MODEL: std::sync::Mutex<(String, String)> = std::sync::Mutex::new((String::new(), String::new()));
+/// A configured model: its alias (the id it is served as), its file name and its status row.
+#[derive(Clone)]
+struct Served {
+    id: String,
+    file: String,
+    status: Value,
+}
+
+/// The configured models. When the first is not the stand-in "fake", they also get a real-looking frame (two cards, a
+/// request history) for the screenshots.
+static MODELS: std::sync::Mutex<Vec<Served>> = std::sync::Mutex::new(Vec::new());
+/// One load at a time.
+static LOADS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn known(id: &str) -> Option<Served> {
+    MODELS.lock().unwrap().iter().find(|m| m.id == id).cloned()
+}
+
+fn set_status(id: &str, status: Value) {
+    if let Some(m) = MODELS.lock().unwrap().iter_mut().find(|m| m.id == id) {
+        m.status = status;
+    }
+}
+
+/// Swap to `id`. The model before it is unloaded first, so a load that fails leaves none, as in the engine.
+async fn swap(id: &str) -> Result<(), Box<Response>> {
+    let _turn = LOADS.lock().await;
+    let Some(model) = known(id) else {
+        let body = json!({"error": {"message": "model not found"}});
+        return Err(Box::new((StatusCode::NOT_FOUND, Json(body)).into_response()));
+    };
+    if model.status["value"] == "loaded" {
+        return Ok(());
+    }
+    for m in MODELS.lock().unwrap().iter_mut().filter(|m| m.status["value"] == "loaded") {
+        m.status = json!({"value": "unloaded"});
+    }
+    set_status(id, json!({"value": "loading"}));
+    // long enough for a state frame, one a second, to show it
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    if model.file.contains("TooBig") {
+        let why = "--max-context 65536 needs 3435 MiB, 3327 MiB available; lower --max-context or use --kv fp8";
+        set_status(id, json!({"value": "failed", "error": why}));
+        let body = json!({"error": {"message": format!("{id} did not load: {why}")}});
+        return Err(Box::new((StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response()));
+    }
+    set_status(id, json!({"value": "loaded"}));
+    Ok(())
+}
+
+async fn load(Json(b): Json<Value>) -> Response {
+    match swap(b["model"].as_str().unwrap_or_default()).await {
+        Ok(()) => Json(json!({"status": "loaded"})).into_response(),
+        Err(e) => *e,
+    }
+}
+
 /// The requests answered so far, newest first, as the engine's state frame lists them.
 static REQUESTS: std::sync::Mutex<Vec<Value>> = std::sync::Mutex::new(Vec::new());
 
@@ -113,11 +172,17 @@ async fn main() {
         .then(|| std::fs::read_to_string(arg("--api-key-file")).unwrap_or_default().trim().to_string());
     let cfg: Value =
         std::fs::read_to_string(arg("--config")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-    let first = &cfg["models"][0];
-    *MODEL.lock().unwrap() = (
-        first["alias"].as_str().unwrap_or("fake").to_string(),
-        first["model"].as_str().map(|p| p.rsplit(['/', '\\']).next().unwrap_or(p).to_string()).unwrap_or("fake".into()),
-    );
+    let mut models = cfg["models"].as_array().cloned().unwrap_or_default();
+    if models.is_empty() {
+        models.push(Value::Null);
+    }
+    let lazy = args.iter().any(|a| a == "--lazy");
+    let served = models.iter().enumerate().map(|(i, m)| Served {
+        id: m["alias"].as_str().unwrap_or("fake").to_string(),
+        file: m["model"].as_str().map_or("fake".into(), |p| p.rsplit(['/', '\\']).next().unwrap_or(p).to_string()),
+        status: json!({"value": if i == 0 && !lazy { "loaded" } else { "unloaded" }}),
+    });
+    *MODELS.lock().unwrap() = served.collect();
     let app = Router::new()
         .route("/health", get(|| async { Json(json!({"status": "ok", "images": false})) }))
         .route("/api/state/stream", get(state))
@@ -128,6 +193,7 @@ async fn main() {
             }),
         )
         .route("/v1/chat/completions", post(chat))
+        .route("/v1/load", post(load))
         .route("/v1/answer_now", post(answer_now))
         .route("/v1/fake/log", get(|| async { Json(Value::Array(LOG.lock().unwrap().clone())) }))
         .layer(middleware::from_fn_with_state(Key(key), guard))
@@ -323,15 +389,26 @@ async fn guard(State(Key(k)): State<Key>, req: Request, next: Next) -> Response 
 }
 
 fn frame() -> Value {
-    let (id, file) = MODEL.lock().unwrap().clone();
+    let models = MODELS.lock().unwrap().clone();
+    let shown = models.iter().find(|m| m.status["value"] == "loaded").unwrap_or(&models[0]);
+    let mut rows: Vec<Value> = models
+        .iter()
+        .map(|m| {
+            json!({"id": m.id, "status": m.status, "reasoning": {"supported_efforts": ["xhigh", "high", "low", "none"]},
+            "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["text"]}})
+        })
+        .collect();
+    let dressed = models[0].id != "fake";
+    if dressed {
+        // models that take --kv: their formats, as the engine reports them on a checked row (the "fake" model takes none)
+        for row in &mut rows {
+            row["kv"] = json!({"supported": ["fp16", "int8", "nvfp4"], "default": "fp16", "experimental": ["nvfp4"]});
+        }
+    }
     let reqs: Vec<Value> = REQUESTS.lock().unwrap().iter().take(20).cloned().collect();
-    let mut f = json!({"engine": {"model": file, "version": "fake", "max_context": 8192}, "live": {"state": "idle", "slots": {"total": 1, "active": 0}, "tok_s": 0},
-           "models": [{"id": id, "status": {"value": "loaded"}, "reasoning": {"supported_efforts": ["xhigh", "high", "low", "none"]},
-                         "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["text"]}}], "slots": [{"is_processing": false}], "requests": reqs});
-    if id != "fake" {
-        // a model that takes --kv: its formats, as the engine reports them on a checked row (the "fake" model takes none)
-        f["models"][0]["kv"] =
-            json!({"supported": ["fp16", "int8", "nvfp4"], "default": "fp16", "experimental": ["nvfp4"]});
+    let mut f = json!({"engine": {"model": shown.file, "version": "fake", "max_context": 8192}, "live": {"state": "idle", "slots": {"total": 1, "active": 0}, "tok_s": 0},
+           "models": rows, "slots": [{"is_processing": false}], "requests": reqs});
+    if dressed {
         let best = reqs.iter().filter_map(|r| r["decode_tok_s"].as_f64()).fold(0.0, f64::max);
         f["engine"]["max_context"] = json!(131072);
         f["best"] = json!({"decode": {"tok_s": best}});
@@ -372,9 +449,15 @@ fn chunk(d: Value) -> String {
     format!("data: {}\n\n", json!({"choices": [{"delta": d}]}))
 }
 
-/// The frames of a round that calls tools: its note first (when it has one), then each call with its arguments in two
-/// halves, then the end of the round.
-fn call_frames(items: &mut Vec<(u64, Option<String>, bool)>, prompt: usize, note: &str, calls: &[(&str, String)]) {
+/// The frames of a round that calls tools: its note first (when it has one), then each call with its arguments in
+/// pieces of `size` characters, one every `delay` ms (two halves when it is None), then the end of the round.
+fn call_frames(
+    items: &mut Vec<(u64, Option<String>, bool)>,
+    prompt: usize,
+    note: &str,
+    calls: &[(&str, String)],
+    typed: Option<(usize, u64)>,
+) {
     for w in note.split_inclusive(' ') {
         items.push((20, Some(chunk(json!({"content": w}))), false));
     }
@@ -384,16 +467,17 @@ fn call_frames(items: &mut Vec<(u64, Option<String>, bool)>, prompt: usize, note
         let id = format!("call_{round}_{i}");
         items.push((10, Some(chunk(json!({"tool_calls": [{"index": i, "id": id, "type": "function", "function": {"name": name, "arguments": ""}}]}))), false));
         let mid = args.len() / 2;
-        items.push((
-            10,
-            Some(chunk(json!({"tool_calls": [{"index": i, "function": {"arguments": &args[..mid]}}]}))),
-            false,
-        ));
-        items.push((
-            10,
-            Some(chunk(json!({"tool_calls": [{"index": i, "function": {"arguments": &args[mid..]}}]}))),
-            false,
-        ));
+        let (pieces, delay): (Vec<String>, u64) = match typed {
+            Some((size, delay)) => {
+                let chars: Vec<char> = args.chars().collect();
+                (chars.chunks(size).map(|c| c.iter().collect()).collect(), delay)
+            }
+            None => (vec![args[..mid].into(), args[mid..].into()], 10),
+        };
+        for piece in pieces {
+            let part = json!({"tool_calls": [{"index": i, "function": {"arguments": piece}}]});
+            items.push((delay, Some(chunk(part)), false));
+        }
     }
     items.push((0, Some(format!("data: {}\n\n", json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": prompt, "completion_tokens": 5}}))), false));
     items.push((0, Some("data: [DONE]\n\n".into()), false));
@@ -409,10 +493,22 @@ fn text_of(m: &Value) -> String {
 
 /// What the model does this round: words to say, or calls to make (after a short note, when it has one).
 enum Step {
-    Say { words: Vec<String>, delay: u64, cut: bool, think: Vec<String> },
+    Say {
+        words: Vec<String>,
+        delay: u64,
+        cut: bool,
+        think: Vec<String>,
+    },
+    /// Say this much, then fail as the engine's server does when the engine dies under a reply.
+    Die(&'static str),
     Call(Vec<(&'static str, String)>),
     Note(&'static str, Vec<(&'static str, String)>),
+    /// Calls written out at the speed of a model.
+    Type(Vec<(&'static str, String)>),
 }
+
+/// A drawing with what models put into them: a gradient, a style sheet, copies, an effect, and a script that must not run.
+const PELICAN: &str = include_str!("pelican.svg");
 
 fn decide(b: &Value) -> Step {
     let msgs = b["messages"].as_array().cloned().unwrap_or_default();
@@ -515,8 +611,83 @@ fn decide(b: &Value) -> Step {
             Step::Call(vec![("read", json!({"path": "big.txt"}).to_string())])
         };
     }
+    if q.contains("[die") {
+        static DIED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        let mut died = DIED.lock().unwrap();
+        if q.contains("[die always]") || !died.contains(&q) {
+            died.push(q);
+            return Step::Die("The first half of a reply that ");
+        }
+        return say("The whole reply, from an engine that runs again.");
+    }
+    if tools > 0 && q.contains("[pages]") {
+        // a large file in parts: on from where each part says, or from its start
+        let page = if last["role"] == "tool" { text_of(&last) } else { "[go on with from: 1]".into() };
+        let next = page.rsplit_once("[go on with from: ").and_then(|(_, n)| n.split(']').next()?.parse::<u64>().ok());
+        return match next {
+            Some(from) => Step::Call(vec![("read", json!({"path": "big.txt", "from": from}).to_string())]),
+            None => say("Read big.txt to its end."),
+        };
+    }
+    if tools > 0 && q.contains("[ask]") {
+        // a question with answers to pick, then what was picked
+        let ask = json!({"question": "Which database?", "options": ["Postgres", "SQLite"]}).to_string();
+        return match last["role"].as_str() {
+            Some("tool") => say(&text_of(&last)),
+            _ => Step::Note("There are two ways to store it.", vec![("ask", ask)]),
+        };
+    }
+    if tools > 0 && (q.contains("[plan]") || q.contains("Go ahead with the plan")) {
+        // a write that plan mode refuses, then the plan; the same write once the plan is approved
+        let done = last["role"] == "tool";
+        return match (q.contains("[plan]"), done) {
+            (true, true) => say("## Plan\nAdd planned.txt.\n\n1. Write planned.txt with one line."),
+            (false, true) => say("All done."),
+            _ => Step::Call(vec![("write", json!({"path": "planned.txt", "content": "planned\n"}).to_string())]),
+        };
+    }
     if last["role"] == "tool" {
         return say("All done.");
+    }
+    if tools > 0 && q.contains("[type]") {
+        // files written a few characters at a time: a long one, then a change to another
+        let rows = |i: usize| format!("  {{ id: {i}, name: \"Column {i}\", height: {} }},\n", 40 + i * 7 % 60);
+        let long = format!("export const columns = [\n{}];\n", (0..120).map(rows).collect::<String>());
+        // the path first, as models write it: an object of serde_json would sort its names
+        let page = format!(r#"{{"path": "src/columns.ts", "content": {}}}"#, json!(long));
+        let edit = r#"{"path": "greet.txt", "old": "world\n", "new": "columns\nand a second line\n"}"#;
+        return Step::Type(vec![("write", page), ("edit", edit.into())]);
+    }
+    if tools > 0 && q.contains("[draw]") {
+        return Step::Type(vec![("write", format!(r#"{{"path": "pelican.svg", "content": {}}}"#, json!(PELICAN)))]);
+    }
+    if let Some(news) = q.strip_prefix("[Not from the user] ") {
+        // the end of a command in the background reaches the model in the user's place
+        return say(&format!("I see. {}", news.lines().next().unwrap_or_default()));
+    }
+    if tools > 0 && q.contains("[bg short]") {
+        // a server in the background that ends by itself after a moment
+        let pause = if cfg!(windows) { "ping -n 4 127.0.0.1 >nul" } else { "sleep 3" };
+        let command = format!("echo Local: http://localhost:8123/&& {pause}&& exit 3");
+        return Step::Call(vec![("run", json!({"command": command, "background": true}).to_string())]);
+    }
+    if tools > 0 && q.contains("[bg]") {
+        // a server in the background, then a command that is moved there when it takes too long, and fails
+        let (serve, build) = if cfg!(windows) {
+            (
+                "echo Local: http://localhost:8123/& for /L %i in (1,1,9999) do @(echo request %i& ping -n 3 127.0.0.1 >nul)",
+                "(for /L %i in (1,1,40) do @(echo Compiling part %i& ping -n 2 127.0.0.1 >nul)) & echo error: part 40 failed& exit 1",
+            )
+        } else {
+            (
+                "echo 'Local: http://localhost:8123/'; i=0; while sleep 2; do i=$((i+1)); echo \"request $i\"; done",
+                "for i in $(seq 40); do echo \"Compiling part $i\"; sleep 1; done; echo 'error: part 40 failed'; exit 1",
+            )
+        };
+        return Step::Call(vec![
+            ("run", json!({"command": serve, "background": true}).to_string()),
+            ("run", json!({"command": build}).to_string()),
+        ]);
     }
     if tools > 0 && q.contains("[img]") {
         // an image written as a new file: a one-line SVG
@@ -584,6 +755,9 @@ fn decide(b: &Value) -> Step {
         // a reply of about eight seconds: long enough to open another chat meanwhile, short enough to wait for
         return Step::Say { words: (0..80).map(|i| format!("w{i} ")).collect(), delay: 100, cut: false, think: vec![] };
     }
+    if q.contains("[model]") {
+        return say(&format!("This is {}.", b["model"].as_str().unwrap_or("no model")));
+    }
     if q.contains("[slow]") {
         return Step::Say {
             words: (0..300).map(|i| format!("w{i} ")).collect(),
@@ -599,8 +773,28 @@ fn decide(b: &Value) -> Step {
 }
 
 async fn chat(headers: axum::http::HeaderMap, Json(b): Json<Value>) -> Response {
+    if let Some(m) = b["model"].as_str().and_then(known) {
+        if let Err(e) = swap(&m.id).await {
+            return *e;
+        }
+    }
     let tracked = Tracked::new();
     let rid = headers.get("x-client-request-id").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    if let Some(context) = std::env::var("BASALT_FAKE_CONTEXT").ok().and_then(|v| v.parse::<usize>().ok()) {
+        let sent: usize = b["messages"].as_array().map_or(0, |m| m.iter().map(|x| x.to_string().len()).sum());
+        let tokens = (sent + b["tools"].to_string().len()) / 3;
+        if tokens >= context {
+            let message = format!(
+                "request exceeds the context window: prompt ({tokens} tokens) leaves no room to answer in the context ({context}); requests are never truncated"
+            );
+            tracked.finish();
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": {"type": "invalid_request_error", "message": message}})),
+            )
+                .into_response();
+        }
+    }
     if b["stream"] != true {
         let commit = b["messages"][0]["content"].as_str().is_some_and(|s| s.contains("commit message"));
         // the agent's summary of a long chat, from its instructions to the model
@@ -647,8 +841,18 @@ async fn chat(headers: axum::http::HeaderMap, Json(b): Json<Value>) -> Response 
                 items.push((0, Some("data: [DONE]\n\n".into()), false));
             }
         }
-        Step::Call(calls) => call_frames(&mut items, prompt, "", &calls),
-        Step::Note(note, calls) => call_frames(&mut items, prompt, note, &calls),
+        Step::Die(said) => {
+            for w in said.split_inclusive(' ') {
+                items.push((30, Some(chunk(json!({"content": w}))), false));
+            }
+            let error = "the engine stopped (exit code -9); the next request restarts it";
+            let error = json!({"error": {"type": "server_error", "message": error}});
+            items.push((0, Some(format!("data: {error}\n\n")), false));
+            items.push((0, Some("data: [DONE]\n\n".into()), false));
+        }
+        Step::Call(calls) => call_frames(&mut items, prompt, "", &calls, None),
+        Step::Note(note, calls) => call_frames(&mut items, prompt, note, &calls, None),
+        Step::Type(calls) => call_frames(&mut items, prompt, "", &calls, Some((6, 5))),
     }
     let s = stream::unfold((items.into_iter(), tracked), move |(mut it, tracked)| {
         let rid = rid.clone();

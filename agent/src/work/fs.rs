@@ -1,13 +1,20 @@
 //! File tools inside one folder: every path is relative to the folder and may not leave it, through `..` or a link.
+use std::io::{BufRead, BufReader};
 use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
 
 /// Folders the tree and search skip: version control, dependencies and build output.
-const SKIP: &[&str] = &[".git", "node_modules", "target", "__pycache__", ".venv", "dist", "build"];
+pub(super) const SKIP: &[&str] = &[".git", "node_modules", "target", "__pycache__", ".venv", "dist", "build"];
 const READ_MAX_LINES: usize = 2000;
 const FILE_MAX_BYTES: u64 = 2 << 20;
+/// `read` pages through a file up to this size: it counts the lines of the whole file.
+const PAGED_MAX_BYTES: u64 = 256 << 20;
+/// How much of one line `read` shows beside others; a minified file is a single line. A line read alone gets the page.
+const LINE_MAX: usize = 2000;
 const SEARCH_MAX_HITS: usize = 200;
+/// `search` looks into files up to this size, and names the text files it passed over.
+const SEARCHED_MAX_BYTES: u64 = 32 << 20;
 const BOM: &str = "\u{feff}";
 
 /// `rel` inside `root`, refusing absolute paths, `..` and links that lead outside. `rel` need not exist yet.
@@ -99,6 +106,58 @@ pub fn image_type(rel: &str) -> Option<&'static str> {
     })
 }
 
+/// A file line by line, keeping only the start of each: one of any size and shape takes little memory.
+struct Lines<R> {
+    from: R,
+    /// A NUL byte went by: not a text file.
+    nul: bool,
+}
+
+impl<R: BufRead> Lines<R> {
+    fn new(from: R) -> Self {
+        Lines { from, nul: false }
+    }
+
+    /// The next line without its ending: `line` gets its first `keep` bytes, the answer is its whole length. None at
+    /// the end of the file.
+    fn next(&mut self, line: &mut Vec<u8>, keep: usize) -> std::io::Result<Option<usize>> {
+        line.clear();
+        let (mut len, mut last, mut any) = (0, 0u8, false);
+        loop {
+            let buf = self.from.fill_buf()?;
+            if buf.is_empty() {
+                break;
+            }
+            any = true;
+            let end = buf.iter().position(|b| *b == b'\n');
+            let part = &buf[..end.unwrap_or(buf.len())];
+            self.nul |= part.contains(&0);
+            line.extend_from_slice(&part[..part.len().min(keep - line.len())]);
+            len += part.len();
+            last = part.last().copied().unwrap_or(last);
+            let used = part.len() + usize::from(end.is_some());
+            self.from.consume(used);
+            if end.is_some() {
+                if last == b'\r' {
+                    line.truncate(len - 1);
+                    len -= 1;
+                }
+                break;
+            }
+        }
+        Ok(any.then_some(len))
+    }
+}
+
+/// `line`, the first bytes of a line of `len`, as text; a character the cut split is dropped. None when it is not UTF-8.
+fn shown(line: &[u8], len: usize) -> Option<&str> {
+    match std::str::from_utf8(line) {
+        Ok(t) => Some(t),
+        Err(e) if line.len() < len && e.error_len().is_none() => std::str::from_utf8(&line[..e.valid_up_to()]).ok(),
+        Err(_) => None,
+    }
+}
+
 #[derive(Serialize, Debug, PartialEq)]
 pub struct Read {
     pub path: String,
@@ -107,17 +166,66 @@ pub struct Read {
     pub from: usize,
     pub lines: usize,
     pub total: usize,
+    /// The first line left out because the page was full; None when everything asked for is there.
+    pub next: Option<usize>,
 }
 
-/// Lines `from` (1-based) onward, at most `limit` (and never more than the read cap).
-pub fn read(root: &Path, rel: &str, from: usize, limit: Option<usize>) -> Result<Read, String> {
-    let text = text_of(&resolve(root, rel)?, rel)?;
-    let all: Vec<&str> = text.lines().collect();
-    let from = from.max(1);
-    let take = limit.unwrap_or(READ_MAX_LINES).min(READ_MAX_LINES);
-    let shown: Vec<String> =
-        all.iter().enumerate().skip(from - 1).take(take).map(|(i, l)| format!("{}\t{l}", i + 1)).collect();
-    Ok(Read { path: rel.to_string(), lines: shown.len(), text: shown.join("\n"), from, total: all.len() })
+/// Lines `from` (1-based) onward of a file in the folder, at most `limit` and as many as fit into `max` bytes.
+pub fn read(root: &Path, rel: &str, from: usize, limit: Option<usize>, max: usize) -> Result<Read, String> {
+    read_part(&resolve(root, rel)?, rel, from, limit, max)
+}
+
+/// `read` of any file, called `name` in the answer.
+pub fn read_part(path: &Path, name: &str, from: usize, limit: Option<usize>, max: usize) -> Result<Read, String> {
+    let said = |e: std::io::Error| format!("{name}: {e}");
+    let meta = std::fs::metadata(path).map_err(said)?;
+    if meta.is_dir() {
+        return Err(format!("{name} is a folder"));
+    }
+    if meta.len() > PAGED_MAX_BYTES {
+        return Err(format!("{name} is {} MB, too big to read: take the lines you need with run", meta.len() >> 20));
+    }
+    let mut lines = Lines::new(BufReader::with_capacity(64 << 10, std::fs::File::open(path).map_err(said)?));
+    let max = max.min(crate::size::PAGE_MAX);
+    let (from, asked) = (from.max(1), limit.unwrap_or(usize::MAX));
+    let take = asked.min(READ_MAX_LINES);
+    let keep = if take == 1 { max } else { LINE_MAX.min(max) };
+    let mut r = Read { path: name.to_string(), text: String::new(), from, lines: 0, total: 0, next: None };
+    let (mut line, mut full) = (Vec::new(), false);
+    while let Some(len) = lines.next(&mut line, keep).map_err(said)? {
+        if lines.nul {
+            return Err(format!("{name} is a binary file"));
+        }
+        r.total += 1;
+        if r.total < from || full {
+            continue;
+        }
+        if r.lines == take {
+            full = true;
+            // the lines asked for are all here, unless more were asked for than one page has
+            r.next = (asked > take).then_some(r.total);
+            continue;
+        }
+        let text = shown(&line, len).ok_or_else(|| format!("{name} is not UTF-8 text"))?;
+        let cut = match len - text.len() {
+            0 => String::new(),
+            more => format!(" [... {more} more bytes on this line]"),
+        };
+        let l = format!("{}\t{text}{cut}", r.total);
+        if r.lines > 0 && r.text.len() + 1 + l.len() > max {
+            (full, r.next) = (true, Some(r.total));
+            continue;
+        }
+        if r.lines > 0 {
+            r.text.push('\n');
+        }
+        r.text.push_str(&l);
+        r.lines += 1;
+    }
+    if r.lines == 0 && r.total > 0 {
+        return Err(format!("{name} has {} lines, so none from {from} on", r.total));
+    }
+    Ok(r)
 }
 
 #[derive(Serialize, Debug, PartialEq)]
@@ -161,29 +269,64 @@ pub struct Hit {
     pub text: String,
 }
 
+/// What a search found.
+#[derive(Serialize, Debug, Default, PartialEq)]
+pub struct Found {
+    pub hits: Vec<Hit>,
+    /// It stopped at SEARCH_MAX_HITS: there may be more.
+    pub more: bool,
+    /// Files too big to look into.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub passed: Vec<String>,
+}
+
 /// Lines containing `query` (case-insensitive) in text files under `rel`; at most SEARCH_MAX_HITS.
-pub fn search(root: &Path, rel_dir: &str, query: &str) -> Result<Vec<Hit>, String> {
+pub fn search(root: &Path, rel_dir: &str, query: &str) -> Result<Found, String> {
+    let mut files = Vec::new();
+    collect_files(&resolve(root, rel_dir)?, &mut files);
+    files.sort();
+    search_in(files.into_iter().map(|f| (f.clone(), rel(root, &f))), query)
+}
+
+/// `search` in these files, each with its name in the answer.
+pub fn search_in(files: impl IntoIterator<Item = (PathBuf, String)>, query: &str) -> Result<Found, String> {
     if query.trim().is_empty() {
         return Err("search for at least one character".into());
     }
     let q = query.to_lowercase();
-    let mut hits = Vec::new();
-    let mut files = Vec::new();
-    collect_files(&resolve(root, rel_dir)?, &mut files);
-    files.sort();
-    for f in files {
-        let r = rel(root, &f);
-        let Ok(text) = text_of(&f, &r) else { continue };
-        for (i, l) in text.lines().enumerate() {
-            if l.to_lowercase().contains(&q) {
-                hits.push(Hit { path: r.clone(), line: i + 1, text: l.trim().chars().take(200).collect() });
-                if hits.len() >= SEARCH_MAX_HITS {
-                    return Ok(hits);
-                }
+    let mut found = Found::default();
+    for (f, r) in files {
+        let Ok(file) = std::fs::File::open(&f) else { continue };
+        let mut lines = Lines::new(BufReader::with_capacity(64 << 10, file));
+        // a NUL at its start tells a binary file, however big it is
+        if !lines.from.fill_buf().is_ok_and(|start| !start.contains(&0)) {
+            continue;
+        }
+        if f.metadata().is_ok_and(|m| m.len() > SEARCHED_MAX_BYTES) {
+            found.passed.push(r);
+            continue;
+        }
+        let (mut line, mut at, before) = (Vec::new(), 0, found.hits.len());
+        while let Ok(Some(_)) = lines.next(&mut line, FILE_MAX_BYTES as usize) {
+            at += 1;
+            let Ok(l) = std::str::from_utf8(&line) else { continue };
+            if !l.to_lowercase().contains(&q) {
+                continue;
             }
+            if found.hits.len() == SEARCH_MAX_HITS {
+                found.more = true;
+                break;
+            }
+            found.hits.push(Hit { path: r.clone(), line: at, text: l.trim().chars().take(200).collect() });
+        }
+        if lines.nul {
+            found.hits.truncate(before);
+        }
+        if found.more {
+            break;
         }
     }
-    Ok(hits)
+    Ok(found)
 }
 
 fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -362,6 +505,8 @@ fn write_project_file(e: &Edit) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
+    const MAX: usize = 64 << 10;
+
     fn folder() -> tempfile::TempDir {
         // On macOS /var is a symlink. The simulated WinFsp volume rejects symlink ancestors.
         let d = tempfile::tempdir_in(basalt_common::realpath::real_path(&std::env::temp_dir()).unwrap()).unwrap();
@@ -415,10 +560,75 @@ mod tests {
     #[test]
     fn reads_numbered_lines_and_refuses_binaries() {
         let d = folder();
-        let r = read(d.path(), "src/charts/bench.ts", 2, Some(1)).unwrap();
-        assert_eq!((r.text.as_str(), r.from, r.lines, r.total), ("2\tlegend: top", 2, 1, 3));
-        assert!(read(d.path(), "logo.png", 1, None).unwrap_err().contains("binary"));
-        assert!(read(d.path(), "src", 1, None).unwrap_err().contains("folder"));
+        let r = read(d.path(), "src/charts/bench.ts", 2, Some(1), MAX).unwrap();
+        assert_eq!((r.text.as_str(), r.from, r.lines, r.total, r.next), ("2\tlegend: top", 2, 1, 3, None));
+        assert!(read(d.path(), "logo.png", 1, None, MAX).unwrap_err().contains("binary"));
+        assert!(read(d.path(), "src", 1, None, MAX).unwrap_err().contains("folder"));
+        assert_eq!(
+            read(d.path(), "src/charts/bench.ts", 9, None, MAX).unwrap_err(),
+            "src/charts/bench.ts has 3 lines, so none from 9 on"
+        );
+        std::fs::write(d.path().join("latin.txt"), b"caf\xe9\n").unwrap();
+        assert!(read(d.path(), "latin.txt", 1, None, MAX).unwrap_err().contains("not UTF-8"));
+        std::fs::write(d.path().join("empty.txt"), "").unwrap();
+        assert_eq!(read(d.path(), "empty.txt", 1, None, MAX).unwrap().total, 0);
+    }
+
+    #[test]
+    fn a_large_file_is_read_in_pages_that_leave_nothing_out() {
+        let d = folder();
+        // over the 2 MB an edit takes, with Windows line endings and a last line without one
+        let all: Vec<String> = (1..=2500).map(|i| format!("entry {i} caf\u{e9} {}", "x".repeat(i % 1800))).collect();
+        std::fs::write(d.path().join("huge.log"), all.join("\r\n")).unwrap();
+        let (mut from, mut got, mut pages) = (1, Vec::new(), 0);
+        loop {
+            let r = read(d.path(), "huge.log", from, Some(100_000), 100_000).unwrap();
+            assert!(r.text.len() <= 100_000 && r.lines <= READ_MAX_LINES, "{} bytes", r.text.len());
+            assert_eq!((r.from, r.total), (from, 2500));
+            got.extend(r.text.lines().map(|l| l.split_once('\t').unwrap().1.to_string()));
+            pages += 1;
+            match r.next {
+                Some(n) => from = n,
+                None => break,
+            }
+        }
+        assert!(got == all, "{} lines in {pages} pages", got.len());
+        // no limit given means all of it: one page has 2,000 lines at most
+        std::fs::write(d.path().join("short.txt"), "x\n".repeat(2001)).unwrap();
+        assert_eq!(read(d.path(), "short.txt", 1, None, MAX).unwrap().next, Some(2001));
+        // the lines asked for are there: nothing to go on with
+        assert_eq!(read(d.path(), "huge.log", 2000, Some(5), MAX).unwrap().next, None);
+    }
+
+    #[test]
+    fn a_very_long_line_is_cut_and_says_by_how_much() {
+        let d = folder();
+        std::fs::write(d.path().join("min.js"), format!("{}\nshort\n", "\u{e9}a".repeat(50_000))).unwrap();
+        let r = read(d.path(), "min.js", 1, None, 10_000).unwrap();
+        let (long, short) = r.text.split_once('\n').unwrap();
+        assert!(long.len() < 2100 && long.ends_with("more bytes on this line]"), "{}", long.len());
+        assert_eq!((short, r.lines, r.next), ("2\tshort", 2, None));
+        // alone it gets the whole page
+        let r = read(d.path(), "min.js", 1, Some(1), 10_000).unwrap();
+        assert!((9_900..10_100).contains(&r.text.len()), "{}", r.text.len());
+    }
+
+    #[test]
+    fn a_search_that_stops_early_says_so_and_large_files_are_searched_too() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("many.txt"), "Legend\n".repeat(201)).unwrap();
+        let f = search(d.path(), "", "legend").unwrap();
+        assert_eq!((f.hits.len(), f.more), (200, true));
+        std::fs::write(d.path().join("many.txt"), "Legend\n".repeat(200)).unwrap();
+        assert!(!search(d.path(), "", "legend").unwrap().more, "200 of 200 is all of them");
+        std::fs::write(d.path().join("app.log"), "nothing here\n".repeat(170_000) + "one FAULT\n").unwrap();
+        std::fs::write(d.path().join("blob.bin"), [b"fault\n".as_slice(), &[0; 9]].concat()).unwrap();
+        let f = search(d.path(), "", "fault").unwrap();
+        assert_eq!(f.hits, [Hit { path: "app.log".into(), line: 170_001, text: "one FAULT".into() }]);
+        std::fs::write(d.path().join("dump.txt"), "x\n".repeat(64 << 10)).unwrap();
+        let dump = std::fs::File::options().write(true).open(d.path().join("dump.txt")).unwrap();
+        dump.set_len(SEARCHED_MAX_BYTES + 1).unwrap();
+        assert_eq!(search(d.path(), "", "fault").unwrap().passed, ["dump.txt"]);
     }
 
     #[test]
@@ -427,7 +637,7 @@ mod tests {
         let t = tree(d.path(), "", 3).unwrap();
         let names: Vec<&str> = t.iter().map(|e| e.path.as_str()).collect();
         assert_eq!(names, ["src", "src/charts", "src/charts/bench.ts", "logo.png"]);
-        let hits = search(d.path(), "", "LEGEND").unwrap();
+        let hits = search(d.path(), "", "LEGEND").unwrap().hits;
         assert_eq!(hits, vec![Hit { path: "src/charts/bench.ts".into(), line: 2, text: "legend: top".into() }]);
     }
 

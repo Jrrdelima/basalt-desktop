@@ -50,6 +50,10 @@ fn restrict(path: &Path) -> std::io::Result<()> {
 #[cfg(windows)]
 use crate::acl::restrict;
 
+/// How the Manager's answer begins when GitHub takes no more requests from this network for a while. The app keeps its
+/// own checks quiet then.
+pub const GITHUB_LIMIT: &str = "GitHub is limiting requests from your network.";
+
 /// 32 random bytes as hex.
 pub fn random_token() -> String {
     let b: [u8; 32] = rand::random();
@@ -104,13 +108,18 @@ mod windows_tests {
         String::from_utf8(out.stdout).unwrap().replace('\r', "")
     }
 
-    /// This user alone, by the SID `whoami` prints.
-    fn only_me() -> String {
+    /// This user's SID, as `whoami` prints it.
+    fn my_sid() -> String {
         let out = Command::new("whoami").args(["/user", "/fo", "csv", "/nh"]).output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
         let sid = text.trim().trim_matches('"').rsplit('"').next().unwrap();
         assert!(sid.starts_with("S-1-5-"), "{text}");
-        format!("True\n{sid} Allow FullControl\n")
+        sid.to_string()
+    }
+
+    /// This user alone.
+    fn only_me() -> String {
+        format!("True\n{} Allow FullControl\n", my_sid())
     }
 
     /// `icacls` resolves the name in USERNAME; when that is also the computer's name it finds the computer. The test
@@ -142,10 +151,19 @@ mod windows_tests {
     fn a_secret_with_another_accounts_list_is_given_back_to_its_owner() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("key.der");
-        std::fs::write(&file, "secret").unwrap();
-        // the Guests group alone
-        let out = Command::new("icacls").arg(&file).args(["/inheritance:r", "/grant:r", "*S-1-5-32-546:F"]).output();
-        assert!(out.unwrap().status.success());
+        // The list must not depend on what the temp folder passes on: a folder without inheritable entries gives a new
+        // file the token's default list as explicit entries, which `/inheritance:r` leaves. So start from the product's
+        // own list (one explicit entry, this user) and swap that entry for LocalService, an account, not a group that
+        // the user of a build machine may belong to.
+        write_private(&file, b"secret").unwrap();
+        let mine = format!("*{}", my_sid());
+        let out = Command::new("icacls")
+            .arg(&file)
+            .args(["/inheritance:r", "/grant:r", "*S-1-5-19:F", "/remove", &mine])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+        assert_eq!(list(&file), "True\nS-1-5-19 Allow FullControl\n");
         assert_eq!(std::fs::read(&file).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
         assert_eq!(read_private(&file).unwrap(), b"secret");
         assert_eq!(list(&file), only_me());

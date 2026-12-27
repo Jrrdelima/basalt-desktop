@@ -50,7 +50,7 @@ impl Desktop {
             if let Some(tps) = bench.result["rows"][id]["tps"].as_f64() {
                 metric = metric
                     .child(rate(tps, id == "prefill"))
-                    .child(label(" tok/s", 13., 0x74777e).line_height(px(21.7)));
+                    .child(label(" tok/s", 13., 0x84878e).line_height(px(21.7)));
             } else if current {
                 current = false;
                 let elapsed = bench.started.map_or(0., |t| t.elapsed().as_secs_f32());

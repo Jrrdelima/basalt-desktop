@@ -44,8 +44,28 @@ impl Asset {
         tmp.as_file().sync_all()?;
         executable(tmp.path())?;
         tmp.persist(&path)?;
+        #[cfg(target_os = "linux")]
+        until_nobody_writes(&path)?;
         Ok(path)
     }
+}
+/// Linux refuses to start a program that some process still holds open for writing ("Text file busy"). This one has
+/// closed it, but a process that another thread was just starting has a copy of the handle until its own program runs.
+/// A read lease is granted once nobody holds the file that way; it ends with the handle here.
+#[cfg(target_os = "linux")]
+fn until_nobody_writes(path: &Path) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let file = fs::File::open(path)?;
+    for _ in 0..400 {
+        // SAFETY: fcntl on a descriptor this function holds open; no memory is passed.
+        let leased = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_RDLCK) } == 0;
+        // any other refusal is a file system without leases
+        if leased || std::io::Error::last_os_error().raw_os_error() != Some(libc::EAGAIN) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    Ok(())
 }
 fn executable(_path: &Path) -> Result<()> {
     #[cfg(unix)]
@@ -74,5 +94,23 @@ mod tests {
             assert_eq!(fs::read(asset.extract(dir.path()).unwrap()).unwrap(), asset.bytes);
         }
         assert!(find("manager", "unknown").is_err());
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_program_just_written_is_started_only_once_nobody_writes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("true");
+        fs::copy("/bin/true", &path).unwrap();
+        executable(&path).unwrap();
+        let held = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let busy = std::process::Command::new(&path).status().unwrap_err();
+        assert_eq!(busy.raw_os_error(), Some(libc::ETXTBSY));
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(held);
+        });
+        until_nobody_writes(&path).unwrap();
+        assert!(std::process::Command::new(&path).status().unwrap().success());
+        release.join().unwrap();
     }
 }

@@ -167,6 +167,14 @@ impl State {
             self.server_op_for(op, id)
         }
     }
+    /// The engine runs and holds none of its models: the last one was unloaded, or one did not load.
+    pub fn nothing_loaded(&self) -> bool {
+        let models = list(&self.frame["models"]);
+        self.server["state"] == "running"
+            && !models.is_empty()
+            && self.loading_model().is_empty()
+            && models.iter().all(|m| matches!(text(&m["status"]["value"]), "unloaded" | "failed"))
+    }
     pub(crate) fn model_action_available(&self, op: &str, id: &str) -> bool {
         self.server["state"] == "running"
             && !id.is_empty()
@@ -325,6 +333,24 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_check_nobody_asked_for_fails_quietly() {
+        fn says(s: &mut State, refresh: bool, reason: &str) -> bool {
+            s.error.clear();
+            s.load_versions(refresh);
+            let id = s.outbox.last().unwrap()["id"].clone();
+            s.receive(json!({"id":id,"reply":{"ok":false,"error":reason}}));
+            s.error.contains(reason)
+        }
+        let mut s = State::default();
+        s.page = Page::Engine;
+        let limit = format!("{} Try again in 14 minutes.", basalt_common::util::GITHUB_LIMIT);
+        assert!(!says(&mut s, false, &limit));
+        assert!(says(&mut s, true, &limit), "a pressed refresh always answers");
+        assert!(says(&mut s, false, "offline"), "a real failure is said once");
+        assert!(!says(&mut s, false, "offline") && !says(&mut s, false, &limit));
+        assert!(says(&mut s, true, "offline"));
+    }
     #[test]
     fn refresh_replaces_only_versions_and_preserves_the_last_good_list_on_failure() {
         let mut s = State::default();

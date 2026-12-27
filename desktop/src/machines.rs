@@ -11,8 +11,9 @@ pub enum ServerStatus {
 
 impl State {
     pub fn can_switch(&mut self) -> bool {
-        if self.chat.queued.is_some() || self.salty.queued.is_some() {
-            self.error = "Restore the waiting message before changing servers.".into();
+        // the queue of a chat stays in the Agent; Salty's conversation ends here
+        if !self.sending.is_empty() || self.waits(true) {
+            self.error = "Send or delete the message waiting in Salty before changing servers.".into();
             return false;
         }
         true
@@ -59,7 +60,7 @@ impl State {
                 Offline
             } else if self.model_coming() {
                 Starting
-            } else if !self.model().is_empty() {
+            } else if !self.model().is_empty() && !self.nothing_loaded() {
                 Ready
             } else {
                 Idle
@@ -97,6 +98,16 @@ mod tests {
         assert_eq!(s.server_status(&s.machine), Starting);
         s.frame = json!({"models":[]});
         assert_eq!(s.server_status(&s.machine), Idle);
+        s.frame = json!({"models":[{"id":"demo","status":{"value":"loaded"}}]});
+        assert_eq!(s.server_status(&s.machine), Ready);
+        // a model that did not load leaves the engine running with none: the frame still names the one before
+        let failed = json!([{"id":"demo","status":{"value":"unloaded"}},{"id":"big","status":{"value":"failed"}}]);
+        s.frame = json!({"engine":{"model":"demo"},"models":failed});
+        assert!(s.nothing_loaded());
+        assert_eq!(s.server_status(&s.machine), Idle);
+        s.cache.insert("loading-model".into(), json!("demo"));
+        assert!(!s.nothing_loaded(), "one is on its way");
+        s.cache.remove("loading-model");
         s.frame = json!({"models":[{"id":"demo","status":{"value":"loaded"}}]});
         assert_eq!(s.server_status(&s.machine), Ready);
         s.receive(json!({"event":"stream:status","data":{"state":"closed","error":"Disconnected"}}));
