@@ -1,6 +1,7 @@
 //! The agent's shared state: folders, chats, the conversations that are open, the event channel, and docs.
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
@@ -10,9 +11,12 @@ use basalt_common::docs;
 use futures_util::StreamExt;
 
 use crate::chats::ChatStore;
+use crate::jobs::Jobs;
 use crate::model::{request, Clients, Endpoint};
+use crate::outputs::Outputs;
 use crate::paths::Paths;
-use crate::runloop::Ctx;
+use crate::queue::Queue;
+use crate::runloop::{Ctx, Mode};
 use crate::settings::SettingsStore;
 use crate::turns::Turns;
 use crate::work::Work;
@@ -27,6 +31,10 @@ pub struct Sess {
     /// Chats that are not saved: Salty's.
     pub ephemeral: bool,
     pub running: Mutex<Option<Arc<Ctx>>>,
+    /// The time its file was last saved (`updated` in the file); 0 before the first time.
+    pub saved: AtomicU64,
+    /// The mode the user put it in; None in a chat from before there was one to keep.
+    pub mode: Mutex<Option<Mode>>,
 }
 
 pub struct App {
@@ -34,6 +42,8 @@ pub struct App {
     pub work: Work,
     pub settings: SettingsStore,
     pub chats: ChatStore,
+    pub outputs: Outputs,
+    pub jobs: Arc<Jobs>,
     /// Serialize creating and reloading a chat with its final write or deletion. Taken after `replies`.
     pub chat_io: Mutex<()>,
     pub clients: Clients,
@@ -55,7 +65,11 @@ impl App {
         let settings = SettingsStore::load(paths.settings())?;
         let chats = ChatStore::new(paths.chats())?;
         crate::projects::adopt(&work, &chats);
+        let outputs = Outputs::new(paths.outputs());
+        outputs.sweep(|chat| chats.path(chat).is_ok_and(|f| f.exists()));
         Ok(Arc::new(App {
+            outputs,
+            jobs: Jobs::load(paths.jobs()),
             work,
             settings,
             chats,
@@ -81,9 +95,17 @@ impl App {
         }
         // Allow the process groups their two-second grace period and the replies their final save.
         let _ = tokio::time::timeout(std::time::Duration::from_secs(6), async {
-            while replies.join_next().await.is_some() {}
+            tokio::join!(self.jobs.close(), async { while replies.join_next().await.is_some() {} })
         })
         .await;
+    }
+
+    /// Put a chat in `mode`, and the reply that runs in it.
+    pub fn set_mode(&self, s: &Sess, mode: Mode) {
+        *s.mode.lock().unwrap() = Some(mode);
+        if let Some(ctx) = s.running.lock().unwrap().as_ref() {
+            ctx.set_mode(mode);
+        }
     }
 
     pub fn session(&self, id: &str) -> Option<Arc<Sess>> {
@@ -182,18 +204,20 @@ impl App {
             return Ok(());
         }
         let _guard = self.chat_io.lock().unwrap();
-        let turns = s.turns.snapshot();
+        let ((turns, queue), _) = s.turns.observe(|t| (t.to_vec(), s.turns.queued(Queue::saved)));
         let named = *s.named.lock().unwrap();
         let mut title = s.title.lock().unwrap();
         if !named {
-            *title = crate::chats::title_of(&turns);
+            *title = crate::chats::title_of(turns.iter().chain(queue.iter().map(|w| &w.turn)));
         }
         let rec = crate::chats::Record {
             id: s.id.clone(),
             title: title.clone(),
             folder: s.folder.lock().unwrap().clone(),
             named,
+            mode: serde_json::json!(*s.mode.lock().unwrap()),
             turns,
+            queue,
             updated: 0,
         };
         drop(title);
@@ -201,7 +225,12 @@ impl App {
         if !self.session(&s.id).is_some_and(|active| std::ptr::eq(active.as_ref(), s)) {
             return Ok(());
         }
-        self.chats.put(rec).map(|_| ())
+        // nothing was asked yet, or the only message was taken back before it was
+        if rec.turns.is_empty() && rec.queue.is_empty() {
+            return self.chats.remove(&s.id);
+        }
+        s.saved.store(self.chats.put(rec)?.updated, Ordering::SeqCst);
+        Ok(())
     }
 }
 

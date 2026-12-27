@@ -14,7 +14,7 @@ async fn with(replies: Vec<&str>, st: Settings) -> (Rig, agents::Agent) {
     let mut r = rig(replies).await;
     r.ctx = Ctx::new(r.app.clone(), r.ctx.model.clone(), st.clone());
     let f = r.app.work.add(r.dir.path().to_str().unwrap()).unwrap();
-    let a = agents::work(&f, "box", r.ctx.model.auto, false, &st);
+    let a = agents::work(&f, "box", false, &st);
     (r, a)
 }
 
@@ -74,7 +74,8 @@ async fn a_command_ends_at_the_settings_time_limit_and_keeps_the_settings_output
     let call = call_reply(&[("r1", "run", r#"{"command":"seq 1 6000; sleep 30"}"#)]);
     let st = Settings { command_timeout_s: 1, command_output_kb: 4, ..Settings::default() };
     let (mut r, agent) = with(vec![&call, &text_reply("ok")], st.clone()).await;
-    r.ctx = Ctx::new(r.app.clone(), crate::runloop::Model { auto: true, ..r.ctx.model.clone() }, st);
+    r.ctx = Ctx::new(r.app.clone(), r.ctx.model.clone(), st);
+    r.ctx.set_mode(crate::runloop::Mode::Auto);
     let t0 = std::time::Instant::now();
     assert_eq!(run(&r.ctx, &r.turns, Some(&agent), true).await, Outcome::Done);
     assert!(t0.elapsed() < Duration::from_secs(10));
@@ -103,17 +104,16 @@ async fn without_subagents_the_assistant_has_no_task_tool_and_a_call_to_it_is_re
 async fn a_subagent_can_edit_only_when_the_settings_say_so() {
     let f = rig(vec![]).await;
     let folder = f.app.work.add(f.dir.path().to_str().unwrap()).unwrap();
-    let read_only = agents::subagent(&folder, &Settings::default(), false);
+    let read_only = agents::subagent(&folder, &Settings::default());
     assert_eq!(tool_names(&read_only), ["read", "search", "list"]);
     let st = Settings { subagents_edit: true, ..Settings::default() };
-    let sub = agents::subagent(&folder, &st, false);
+    let sub = agents::subagent(&folder, &st);
     assert_eq!(tool_names(&sub), ["read", "search", "list", "write", "edit", "run"]);
-    assert!(sub.prompt.contains("wait for the user's approval"));
+    assert!(sub.prompt.contains("wait for approval"));
     // its tasks never run side by side
-    let work = agents::work(&folder, "box", false, false, &st);
+    let work = agents::work(&folder, "box", false, &st);
     assert!(!work.parallel(&json!({"function": {"name": "task"}})));
-    assert!(agents::work(&folder, "box", false, false, &Settings::default())
-        .parallel(&json!({"function": {"name": "task"}})));
+    assert!(agents::work(&folder, "box", false, &Settings::default()).parallel(&json!({"function": {"name": "task"}})));
 }
 
 /// Wait until the task turn shows a held action in its steps; its id.
@@ -178,12 +178,12 @@ async fn the_users_instructions_go_to_the_assistant_and_its_subagents_not_to_sal
         Settings { system_prompt: "  Always answer in French.  ".into(), subagents_edit: true, ..Settings::default() };
     let r = rig(vec![]).await;
     let f = r.app.work.add(r.dir.path().to_str().unwrap()).unwrap();
-    for p in [agents::work(&f, "box", false, false, &st).prompt, agents::subagent(&f, &st, false).prompt] {
+    for p in [agents::work(&f, "box", false, &st).prompt, agents::subagent(&f, &st).prompt] {
         assert!(p.ends_with("Always answer in French."), "{p}");
     }
     assert!(!agents::salty().prompt.contains("French"));
     // none set: nothing is added
-    assert!(!agents::work(&f, "box", false, false, &Settings::default()).prompt.contains("own instructions"));
+    assert!(!agents::work(&f, "box", false, &Settings::default()).prompt.contains("own instructions"));
 }
 
 #[tokio::test]
@@ -193,20 +193,20 @@ async fn agents_md_is_loaded_when_on_and_present() {
     let on = Settings::default();
     let off = Settings { read_agents_md: false, ..Settings::default() };
     // missing: nothing is added, and nothing fails
-    assert!(!agents::work(&f, "box", false, false, &on).prompt.contains("AGENTS.md"));
+    assert!(!agents::work(&f, "box", false, &on).prompt.contains("AGENTS.md"));
     std::fs::write(r.dir.path().join("AGENTS.md"), "Run cargo test before you finish.\n").unwrap();
-    let p = agents::work(&f, "box", false, false, &on).prompt;
+    let p = agents::work(&f, "box", false, &on).prompt;
     assert!(p.contains("The folder's AGENTS.md") && p.contains("Run cargo test before you finish."), "{p}");
-    assert!(!agents::work(&f, "box", false, false, &off).prompt.contains("cargo test"));
+    assert!(!agents::work(&f, "box", false, &off).prompt.contains("cargo test"));
     // a read-only subagent does not get it; one that edits does
-    assert!(!agents::subagent(&f, &on, false).prompt.contains("cargo test"));
+    assert!(!agents::subagent(&f, &on).prompt.contains("cargo test"));
     let edits = Settings { subagents_edit: true, ..Settings::default() };
-    assert!(agents::subagent(&f, &edits, false).prompt.contains("cargo test"));
+    assert!(agents::subagent(&f, &edits).prompt.contains("cargo test"));
     // the text reaches the model in the system message
     let (r2, agent) = with(vec![&text_reply("ok")], on).await;
     std::fs::write(r2.dir.path().join("AGENTS.md"), "Use tabs.\n").unwrap();
     let f2 = r2.app.work.add(r2.dir.path().to_str().unwrap()).unwrap();
-    let agent2 = agents::work(&f2, "box", false, false, &Settings::default());
+    let agent2 = agents::work(&f2, "box", false, &Settings::default());
     assert!(agent.prompt != agent2.prompt);
     assert_eq!(run(&r2.ctx, &r2.turns, Some(&agent2), true).await, Outcome::Done);
     assert!(system_of(&r2.script.lock().unwrap().1[0]).contains("Use tabs."));

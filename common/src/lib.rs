@@ -1,4 +1,4 @@
-//! Shared pack selection, downloads, folder browsing, config block edits, model entry contexts, removal and file helpers.
+//! Shared pack selection, downloads, folder browsing, config block edits, model entry contexts, removal, process trees and file helpers.
 #[cfg(windows)]
 mod acl;
 pub mod attach;
@@ -10,7 +10,9 @@ pub mod fetch;
 pub mod packs;
 pub mod realpath;
 pub mod remove;
+pub mod tree;
 pub mod util;
+pub mod writing;
 
 /// Desktop and Manager must agree before using the paired API. Keep changes within a protocol additive.
 pub const MANAGER_PROTOCOL: u32 = 1;

@@ -20,8 +20,14 @@ pub struct Record {
     pub updated: u64,
     #[serde(default)]
     pub named: bool,
+    /// The mode the user left it in (`Mode::of`).
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub mode: Value,
     #[serde(default)]
     pub turns: Vec<Value>,
+    /// Messages that no reply had taken yet when the chat was saved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queue: Vec<crate::queue::Waiting>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -31,6 +37,8 @@ pub struct Summary {
     pub folder: Value,
     pub updated: u64,
     pub named: bool,
+    /// A question of the model waits in it for an answer.
+    pub waiting: bool,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -77,8 +85,8 @@ pub fn new_id() -> String {
 }
 
 /// The first question, squeezed to one line of at most 60 characters: a chat's title until a model names it.
-pub fn title_of(turns: &[Value]) -> String {
-    let q = turns.iter().find(|t| t["role"] == "user").and_then(|t| t["content"].as_str()).unwrap_or("New chat");
+pub fn title_of<'a>(turns: impl IntoIterator<Item = &'a Value>) -> String {
+    let q = turns.into_iter().find(|t| t["role"] == "user").and_then(|t| t["content"].as_str()).unwrap_or("New chat");
     q.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect()
 }
 
@@ -88,7 +96,8 @@ impl ChatStore {
         Ok(ChatStore { dir, cache: Mutex::new(HashMap::new()) })
     }
 
-    fn file(&self, id: &str) -> Result<PathBuf, String> {
+    /// The chat's file, which may not exist.
+    pub fn path(&self, id: &str) -> Result<PathBuf, String> {
         if !valid_id(id) {
             return Err(format!("not a chat id: {id}"));
         }
@@ -126,8 +135,9 @@ impl ChatStore {
                     .filter(|t| t["role"] == "user" || t["role"] == "assistant")
                     .map(|t| t["content"].as_str().unwrap_or("").to_string()),
             );
-            let summary =
-                Summary { id: rec.id, title: rec.title, folder: rec.folder, updated: rec.updated, named: rec.named };
+            let waiting = crate::turns::waiting(&rec.turns, false);
+            let Record { id, title, folder, updated, named, .. } = rec;
+            let summary = Summary { id, title, folder, updated, named, waiting };
             cache.insert(name, Cached { mtime, summary, text: text.join("\n") });
         }
         cache.retain(|k, _| seen.contains(k));
@@ -173,7 +183,7 @@ impl ChatStore {
     }
 
     pub fn get(&self, id: &str) -> Result<Record, String> {
-        let f = self.file(id)?;
+        let f = self.path(id)?;
         let t = std::fs::read_to_string(&f).map_err(|e| format!("{id}: {e}"))?;
         serde_json::from_str(&t).map_err(|e| format!("{}: {e}", f.display()))
     }
@@ -181,20 +191,22 @@ impl ChatStore {
     /// Save a chat, stamping it now.
     pub fn put(&self, mut rec: Record) -> Result<Record, String> {
         rec.updated = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-        let f = self.file(&rec.id)?;
+        let f = self.path(&rec.id)?;
         write_atomic(&f, serde_json::to_string(&rec).map_err(|e| e.to_string())?.as_bytes())?;
         Ok(rec)
     }
 
     pub fn remove(&self, id: &str) -> Result<(), String> {
-        for f in [self.draft_file(id, TYPED)?, self.draft_file(id, ATTACHED)?, self.file(id)?] {
-            delete(&f)?;
+        let chat = self.path(id)?;
+        for f in [&self.draft_file(id, TYPED)?, &self.draft_file(id, ATTACHED)?, &chat] {
+            delete(f)?;
         }
+        crate::interrupted::remove(&chat);
         Ok(())
     }
 
     pub fn exists(&self, id: &str) -> bool {
-        self.file(id).is_ok_and(|f| f.is_file())
+        self.path(id).is_ok_and(|f| f.is_file())
     }
 
     fn draft_file(&self, id: &str, part: &str) -> Result<PathBuf, String> {

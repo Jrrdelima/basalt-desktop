@@ -35,7 +35,7 @@ fn config_header_keeps_ask_salty_at_the_right_edge(cx: &mut TestAppContext) {
         win.update(|_, app| {
             let s = &view.read(app).s;
             assert_eq!(s.panel, super::Panel::Salty);
-            assert_eq!(s.salty.queued.as_ref().unwrap()["files"][0]["name"], "basalt_config.json");
+            assert_eq!(s.sending[&(true, s.salty.generation)][0]["files"][0]["name"], "basalt_config.json");
         });
     }
 }

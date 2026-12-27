@@ -1,4 +1,4 @@
-use crate::{entry::config, state::*};
+use crate::{asking::Mode, entry::config, state::*};
 use serde_json::{Value as V, json};
 use std::{fs, path::PathBuf};
 
@@ -41,14 +41,12 @@ impl State {
                 return;
             }
         };
-        if v["mode"] == "auto" {
-            self.fields.insert("mode", "auto".into());
-        }
         self.side_off = v["side_off"] == true;
         self.load_folds(&v["folded"]);
         self.load_buddy(&v);
         self.composer.file = Some(file);
         self.composer.choices = v;
+        self.chat.mode = self.usual_mode();
     }
     pub fn toggle_sidebar(&mut self) {
         self.side_off = !self.side_off;
@@ -57,6 +55,13 @@ impl State {
             self.modal = None;
         }
         self.store_choice("side_off", json!(self.side_off));
+    }
+    /// The mode a new chat starts in: the last one that was picked, but for plan mode.
+    pub(crate) fn usual_mode(&self) -> Mode {
+        Mode::of(&self.composer.choices["mode"]).unwrap_or_default()
+    }
+    pub(crate) fn choice(&self, key: &str) -> &V {
+        &self.composer.choices[key]
     }
     /// Remember how the window is set up.
     pub(crate) fn store_choice(&mut self, key: &str, value: V) {
@@ -78,7 +83,7 @@ impl State {
             self.choose_model(id);
             self.modal = None;
             self.focus = Some("message");
-            self.send_queued();
+            self.resume_due();
         } else {
             self.error = "The model list changed. Choose a model again.".into()
         }
@@ -98,6 +103,9 @@ impl State {
         }
         if self.chat.folder.is_null() {
             return "Pick a folder to start".into();
+        }
+        if !crate::asking::questions(&self.chat).is_empty() {
+            return "Or answer in your own words".into();
         }
         let m = self.chat_model();
         if m.is_empty() {
@@ -164,7 +172,9 @@ impl State {
         self.composer.roster = V::Null;
     }
     pub fn thinking(&self) -> Thinking<'_> {
-        let id = self.chat_model();
+        self.thinking_of(self.chat_model())
+    }
+    fn thinking_of<'a>(&'a self, id: &str) -> Thinking<'a> {
         if id.is_empty() {
             return Thinking::Hidden;
         }
@@ -187,8 +197,8 @@ impl State {
             Some(_) => Thinking::Hidden,
         }
     }
-    pub(crate) fn think_value(&self) -> Option<V> {
-        match self.thinking() {
+    pub(crate) fn think_value(&self, model: &str) -> Option<V> {
+        match self.thinking_of(model) {
             Thinking::Hidden | Thinking::Switch { on: true } => None,
             Thinking::Switch { on: false } => Some(json!("off")),
             Thinking::Efforts { selected, efforts, .. } => {
@@ -198,9 +208,10 @@ impl State {
     }
     pub fn choose_composer(&mut self, key: &str, value: &str) {
         match key {
-            "mode" if matches!(value, "ask" | "auto") => {
-                self.fields.insert("mode", value.into());
-                self.composer.choices["mode"] = json!(value);
+            "mode" => {
+                if let Some(mode) = Mode::of(&json!(value)) {
+                    self.set_mode(mode);
+                }
             }
             "think" => {
                 let supported = match self.thinking() {
@@ -242,6 +253,11 @@ mod tests {
         ]);
         s.receive(json!({"id":fetch["id"],"reply":{"ok":true,"value":{"data":rows}}}));
         s
+    }
+    impl State {
+        fn think_value_now(&self) -> Option<V> {
+            self.think_value(self.chat_model())
+        }
     }
     fn send(s: &mut State) -> V {
         s.fields.insert("message", "hi".into());
@@ -300,7 +316,7 @@ mod tests {
         s.choose_composer("think", "max");
         assert_eq!(s.thinking(), Thinking::Switch { on: true });
         s.choose_composer("think", "off");
-        assert_eq!(s.think_value(), Some(json!("off")));
+        assert_eq!(s.think_value_now(), Some(json!("off")));
         s.choose_composer("think", "on");
         assert!(send(&mut s).get("think").is_none());
     }
@@ -312,11 +328,11 @@ mod tests {
         s.pick_model("old");
         s.choose_composer("think", "off");
         s.pick_model("qwen4");
-        assert_eq!(s.think_value(), Some(json!({"effort":"low"})));
+        assert_eq!(s.think_value_now(), Some(json!({"effort":"low"})));
         s.composer.rows[0]["reasoning"] = json!({"supported_efforts":["deep","none"],"default_effort":"deep"});
-        assert_eq!(s.think_value(), Some(json!({"effort":"deep"})));
+        assert_eq!(s.think_value_now(), Some(json!({"effort":"deep"})));
         s.pick_model("old");
-        assert_eq!(s.think_value(), Some(json!("off")));
+        assert_eq!(s.think_value_now(), Some(json!("off")));
         assert_eq!(s.model(), "qwen4");
     }
 
@@ -347,7 +363,7 @@ mod tests {
         s.receive(json!({"id":req["id"],"reply":{"ok":false,"error":basalt_common::attach::too_much()}}));
         assert_eq!(s.field("message"), "what is this");
         assert_eq!(s.chat.files[0]["name"], "a.png");
-        assert!(!s.chat.streaming && s.chat.queued.is_none());
+        assert!(!s.chat.streaming && !s.waits(false));
         assert_eq!(s.error, basalt_common::attach::too_much());
     }
 
@@ -397,11 +413,11 @@ mod tests {
         s.frame = json!({"models":[]});
         s.fields.insert("message", "wait".into());
         s.send(false);
-        assert!(s.chat.queued.is_none());
+        assert!(!s.waits(false));
         assert_eq!(s.field("message"), "wait");
         s.frame["live"] = json!({"state":"loading"});
         s.send(false);
-        assert!(s.chat.queued.is_some());
+        assert!(s.waits(false) && s.field("message").is_empty());
     }
 
     #[test]
@@ -422,8 +438,8 @@ mod tests {
         let mut reopened = ready();
         reopened.load_composer(path.clone());
         assert!(reopened.side_off);
-        assert_eq!(reopened.think_value(), Some(json!({"effort":"max"})));
-        assert_eq!(reopened.field("mode"), "auto");
+        assert_eq!(reopened.think_value_now(), Some(json!({"effort":"max"})));
+        assert_eq!(reopened.chat.mode, Mode::Auto);
         assert!(!fs::read_to_string(&path).unwrap().contains("draft"));
         fs::remove_file(path).unwrap();
         fs::remove_dir(root).unwrap();
