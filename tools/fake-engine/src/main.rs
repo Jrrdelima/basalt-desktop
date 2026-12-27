@@ -172,10 +172,11 @@ async fn main() {
     if models.is_empty() {
         models.push(Value::Null);
     }
+    let lazy = args.iter().any(|a| a == "--lazy");
     let served = models.iter().enumerate().map(|(i, m)| Served {
         id: m["alias"].as_str().unwrap_or("fake").to_string(),
         file: m["model"].as_str().map_or("fake".into(), |p| p.rsplit(['/', '\\']).next().unwrap_or(p).to_string()),
-        status: json!({"value": if i == 0 { "loaded" } else { "unloaded" }}),
+        status: json!({"value": if i == 0 && !lazy { "loaded" } else { "unloaded" }}),
     });
     *MODELS.lock().unwrap() = served.collect();
     let app = Router::new()

@@ -391,7 +391,7 @@ async fn restart_engine(app: &App, wanted: bool) -> Result<(), String> {
         if engine_up(app) {
             app.sup.stop().await?;
         }
-        start_engine(app).await?;
+        start_engine(app, false).await?;
     }
     Ok(())
 }
@@ -723,8 +723,10 @@ async fn server_status(State(app): S) -> R {
     Ok(Json(json!(app.sup.status())))
 }
 
-async fn server_start(State(app): S) -> R {
-    start_engine(&app).await.map_err(bad)?;
+/// `{lazy: true}` loads nothing at the start: the model the app loads next is not the config's first.
+async fn server_start(State(app): S, body: Option<Json<Value>>) -> R {
+    let lazy = body.is_some_and(|Json(b)| b["lazy"] == true);
+    start_engine(&app, lazy).await.map_err(bad)?;
     Ok(Json(json!(app.sup.status())))
 }
 
@@ -740,15 +742,15 @@ fn has_model(text: &str) -> bool {
 
 /// Start the engine; a start that is refused says why in the log too, so the Log tab shows it (the reply alone
 /// reaches only whoever asked).
-pub(crate) async fn start_engine(app: &App) -> Result<(), String> {
-    let r = try_start_engine(app).await;
+pub(crate) async fn start_engine(app: &App, lazy: bool) -> Result<(), String> {
+    let r = try_start_engine(app, lazy).await;
     if let Err(e) = &r {
         app.hub.log("manager", &format!("the engine did not start: {e}"));
     }
     r
 }
 
-async fn try_start_engine(app: &App) -> Result<(), String> {
+async fn try_start_engine(app: &App, lazy: bool) -> Result<(), String> {
     let (tag, dir) = install::active(&app.paths).ok_or("no engine installed yet: install one from the Engine page")?;
     let st = switch::config_for(&app.paths, &tag);
     let text = st.read()?;
@@ -775,6 +777,7 @@ async fn try_start_engine(app: &App) -> Result<(), String> {
         wrapper,
         libs,
         conversation_dir: crate::storage::launch_conversation_dir(&text, &app.paths.root),
+        lazy,
     })
 }
 
