@@ -14,7 +14,7 @@ use crate::chats::ChatStore;
 use crate::model::{request, Clients, Endpoint};
 use crate::outputs::Outputs;
 use crate::paths::Paths;
-use crate::runloop::Ctx;
+use crate::runloop::{Ctx, Mode};
 use crate::settings::SettingsStore;
 use crate::turns::Turns;
 use crate::work::Work;
@@ -31,6 +31,8 @@ pub struct Sess {
     pub running: Mutex<Option<Arc<Ctx>>>,
     /// The time its file was last saved (`updated` in the file); 0 before the first time.
     pub saved: AtomicU64,
+    /// The mode the user put it in; None in a chat from before there was one to keep.
+    pub mode: Mutex<Option<Mode>>,
 }
 
 pub struct App {
@@ -92,6 +94,14 @@ impl App {
             while replies.join_next().await.is_some() {}
         })
         .await;
+    }
+
+    /// Put a chat in `mode`, and the reply that runs in it.
+    pub fn set_mode(&self, s: &Sess, mode: Mode) {
+        *s.mode.lock().unwrap() = Some(mode);
+        if let Some(ctx) = s.running.lock().unwrap().as_ref() {
+            ctx.set_mode(mode);
+        }
     }
 
     pub fn session(&self, id: &str) -> Option<Arc<Sess>> {
@@ -201,6 +211,7 @@ impl App {
             title: title.clone(),
             folder: s.folder.lock().unwrap().clone(),
             named,
+            mode: serde_json::json!(*s.mode.lock().unwrap()),
             turns,
             updated: 0,
         };

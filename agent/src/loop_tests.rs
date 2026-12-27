@@ -220,7 +220,7 @@ async fn a_tool_round_then_an_answer() {
     let sent = r.script.lock().unwrap().1.clone();
     assert_eq!(sent[0]["stream_options"]["include_usage"], true);
     assert!(sent[0].get("chat_template_kwargs").is_none(), "no level picked: the template's default");
-    assert_eq!(sent[0]["tools"].as_array().unwrap().len(), 7);
+    assert_eq!(sent[0]["tools"].as_array().unwrap().len(), 8);
     // the second request carries the calls and both results, in order
     let m = sent[1]["messages"].as_array().unwrap();
     assert_eq!(
@@ -1144,7 +1144,7 @@ async fn a_viewed_image_goes_to_the_model_in_its_tool_result() {
     assert_eq!(t[2]["note"], "1568\u{d7}523");
     assert!(t[2]["image"].as_str().unwrap().starts_with("data:image/png;base64,"));
     let sent = r.script.lock().unwrap().1.clone();
-    assert_eq!(sent[0]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(sent[0]["tools"].as_array().unwrap().len(), 9);
     let m = sent[1]["messages"].as_array().unwrap();
     assert_eq!(
         m.iter().map(|x| x["role"].as_str().unwrap()).collect::<Vec<_>>(),

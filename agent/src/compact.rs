@@ -658,6 +658,7 @@ mod tests {
         }
         let id = crate::chats::new_id();
         let sess = crate::app::Sess {
+            mode: None.into(),
             id: id.clone(),
             turns: Turns::new(r.turns.snapshot(), Some((r.app.events.clone(), id.clone()))),
             folder: Value::Null.into(),

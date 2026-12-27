@@ -20,6 +20,9 @@ pub struct Record {
     pub updated: u64,
     #[serde(default)]
     pub named: bool,
+    /// The mode the user left it in (`Mode::of`).
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub mode: Value,
     #[serde(default)]
     pub turns: Vec<Value>,
 }
@@ -31,6 +34,8 @@ pub struct Summary {
     pub folder: Value,
     pub updated: u64,
     pub named: bool,
+    /// A question of the model waits in it for an answer.
+    pub waiting: bool,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -114,8 +119,9 @@ impl ChatStore {
                     .filter(|t| t["role"] == "user" || t["role"] == "assistant")
                     .map(|t| t["content"].as_str().unwrap_or("").to_string()),
             );
-            let summary =
-                Summary { id: rec.id, title: rec.title, folder: rec.folder, updated: rec.updated, named: rec.named };
+            let waiting = crate::turns::waiting(&rec.turns, false);
+            let Record { id, title, folder, updated, named, .. } = rec;
+            let summary = Summary { id, title, folder, updated, named, waiting };
             cache.insert(name, Cached { mtime, summary, text: text.join("\n") });
         }
         cache.retain(|k, _| seen.contains(k));

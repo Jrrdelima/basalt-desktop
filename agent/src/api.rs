@@ -149,10 +149,12 @@ fn listed(app: &App) -> Vec<Value> {
             c.folder = projects::placed(&mut places, c.folder);
             let mut v = json!(c);
             if let Some(s) = app.session(&c.id) {
-                let ((streaming, held), seq) =
-                    s.turns.observe(|t| (s.running.lock().unwrap().is_some(), crate::turns::waiting(t)));
+                let ((streaming, waiting), seq) = s.turns.observe(|t| {
+                    let live = s.running.lock().unwrap().is_some();
+                    (live, crate::turns::waiting(t, live))
+                });
                 v["streaming"] = json!(streaming);
-                v["waiting"] = json!(streaming && held);
+                v["waiting"] = json!(waiting);
                 v["seq"] = json!(seq);
             }
             v
@@ -166,7 +168,7 @@ fn listed(app: &App) -> Vec<Value> {
 fn view(app: &App, s: &Sess) -> Value {
     let ((turns, streaming), seq) = s.turns.observe(|t| (t.to_vec(), s.running.lock().unwrap().is_some()));
     json!({"id": s.id, "title": *s.title.lock().unwrap(), "named": *s.named.lock().unwrap(), "folder": *s.folder.lock().unwrap(),
-           "turns": turns, "streaming": streaming, "seq": seq, "ephemeral": s.ephemeral, "name": app.name})
+           "mode": *s.mode.lock().unwrap(), "turns": turns, "streaming": streaming, "seq": seq, "ephemeral": s.ephemeral, "name": app.name})
 }
 
 fn register(app: &App, id: String, rec: Record, ephemeral: bool) -> Arc<Sess> {
@@ -179,6 +181,7 @@ fn register(app: &App, id: String, rec: Record, ephemeral: bool) -> Arc<Sess> {
         named: rec.named.into(),
         ephemeral,
         running: None.into(),
+        mode: Mode::of(&rec.mode).into(),
     });
     app.sessions.lock().unwrap().insert(id, s.clone());
     s
@@ -214,6 +217,8 @@ struct New {
     folder: Value,
     #[serde(default)]
     turns: Vec<Value>,
+    #[serde(default)]
+    mode: Value,
     /// Not saved: Salty's conversation.
     #[serde(default)]
     ephemeral: bool,
@@ -227,7 +232,12 @@ async fn create(State(app): S, Json(b): Json<New>) -> R {
         // in one step, so a project that is being removed takes the chat with it or is opened anew
         let _io = app.chat_io.lock().unwrap();
         let folder = projects::open(&app, &b.folder)?;
-        register(&app, id, Record { title, folder, turns: b.turns, named, ..Record::default() }, b.ephemeral)
+        register(
+            &app,
+            id,
+            Record { title, folder, turns: b.turns, named, mode: b.mode, ..Record::default() },
+            b.ephemeral,
+        )
     };
     if !b.ephemeral && !s.turns.snapshot().is_empty() {
         app.save(&s)?;
@@ -248,14 +258,24 @@ struct Change {
     /// A title the user gave it; the model no longer names it.
     #[serde(default)]
     title: Option<String>,
+    /// What runs without asking, from now on; a reply that runs follows at its next step.
+    #[serde(default)]
+    mode: Option<Mode>,
 }
 
-/// Give a chat its project folder (a chat that had none opens one from the files panel), or rename it.
+/// Give a chat its project folder (a chat that had none opens one from the files panel), rename it, or change its mode.
 async fn change(State(app): S, Path(id): Path<String>, Json(b): Json<Change>) -> R {
     let s = session(&app, &id)?;
     if let Some(f) = &b.folder {
         let _io = app.chat_io.lock().unwrap();
         *s.folder.lock().unwrap() = projects::open(&app, f)?;
+    }
+    if let Some(m) = b.mode {
+        app.set_mode(&s, m);
+        // kept with the chat's next message: switching to and fro does not make it the newest chat
+        if b.folder.is_none() && b.title.is_none() {
+            return Ok(Json(view_head(&app, &s)));
+        }
     }
     if let Some(t) = b.title.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) {
         *s.title.lock().unwrap() = t.clone();
@@ -304,6 +324,16 @@ struct Send {
     /// Ask nothing new: the reply goes on from what the chat ends with (a tool's result, a notice).
     #[serde(default)]
     resume: bool,
+    /// The user's pick for a question of the model: the reply goes on once every question has its answer.
+    answer: Option<Answer>,
+}
+
+#[derive(Deserialize)]
+struct Answer {
+    /// The question's tool call.
+    id: String,
+    /// The answers by their place.
+    picked: Vec<usize>,
 }
 
 /// Answer now: the engine closes the running reply's thinking and goes on to its answer (`POST /v1/answer_now`).
@@ -358,6 +388,28 @@ async fn send(State(app): S, Path(id): Path<String>, Json(b): Json<Send>) -> R {
     if s.running.lock().unwrap().is_some() {
         return Err(Bad(StatusCode::CONFLICT, "a reply is already running in this chat".into()));
     }
+    if let Some(a) = &b.answer {
+        let place = |t: &[Value]| crate::ask::open(t).into_iter().find(|i| t[*i]["tool_call_id"] == a.id);
+        let Some(at) = s.turns.read(place) else {
+            return Err(Bad(StatusCode::CONFLICT, "This question is no longer open.".into()));
+        };
+        let asked = s.turns.read(|t| t[at].clone());
+        let mut answered = asked.clone();
+        crate::ask::answer(&mut answered, &a.picked)?;
+        s.turns.edit(at, |t| *t = answered);
+        s.turns.flush();
+        if s.turns.read(|t| !crate::ask::open(t).is_empty()) {
+            app.save(&s)?;
+            return Ok(Json(view_head(&app, &s)));
+        }
+        // when the reply cannot go on, the question is still there to be answered
+        if let Err(e) = app.save(&s).map_err(Bad::from).and_then(|_| reply(&app, replies, &s, b)) {
+            s.turns.edit(at, |t| *t = asked);
+            s.turns.flush();
+            return Err(e);
+        }
+        return Ok(Json(view_head(&app, &s)));
+    }
     if b.resume {
         let open = |t: &[Value]| t.last().is_some_and(|t| t["role"] != "assistant" && t["role"] != "summary");
         if !s.turns.read(open) {
@@ -382,7 +434,13 @@ fn question(app: &App, s: &Sess, b: &Send) -> Result<(), Bad> {
     if let Some(n) = b.from {
         s.turns.truncate(n);
     }
+    for i in s.turns.read(crate::ask::open) {
+        s.turns.edit(i, crate::ask::answer_in_words);
+    }
     let mut q = json!({"role": "user", "content": b.text});
+    if b.agent == "work" {
+        q["mode"] = json!(b.mode);
+    }
     if !b.files.is_empty() {
         q["files"] = json!(b.files);
     }
@@ -395,6 +453,9 @@ fn question(app: &App, s: &Sess, b: &Send) -> Result<(), Bad> {
 /// Start a reply to what the chat ends with. Every run of a chat starts here.
 fn reply(app: &Arc<App>, replies: &mut tokio::task::JoinSet<()>, s: &Arc<Sess>, b: Send) -> Result<(), Bad> {
     while replies.try_join_next().is_some() {}
+    if s.turns.read(|t| !crate::ask::open(t).is_empty()) {
+        return Err(Bad(StatusCode::CONFLICT, "a question waits for your answer in this chat".into()));
+    }
     let salty = b.agent == "salty";
     let settings = app.settings.get();
     // Salty answers with the server's model too, through the same endpoint as the chat, with his own prompt and tools
@@ -414,8 +475,10 @@ fn reply(app: &Arc<App>, replies: &mut tokio::task::JoinSet<()>, s: &Arc<Sess>, 
         tz_min: b.tz_min,
     };
     let ctx = Ctx::new(app.clone(), model, settings);
-    ctx.set_mode(b.mode);
     s.turns.status(true, false, || *s.running.lock().unwrap() = Some(ctx.clone()));
+    if !salty {
+        app.set_mode(s, b.mode);
+    }
     let (a, s2) = (app.clone(), s.clone());
     let keeper = Keeper::start(app, s);
     replies.spawn(async move {
@@ -432,7 +495,7 @@ fn reply(app: &Arc<App>, replies: &mut tokio::task::JoinSet<()>, s: &Arc<Sess>, 
         }
         let stopped = out == Outcome::Stopped && ctx.cancel.is_cancelled();
         s2.turns.status(false, stopped, || *s2.running.lock().unwrap() = None);
-        if out == Outcome::Done || out == Outcome::Capped {
+        if out != Outcome::Stopped {
             tokio::spawn(async move { name_chat(&a, &s2, &ep, &b.model).await });
         }
     });

@@ -7,7 +7,7 @@ use tokio::sync::oneshot;
 
 use crate::agents::{self, Agent, Kind};
 use crate::results::{describe, plural};
-use crate::runloop::{run, Ctx, Decision, Mode};
+use crate::runloop::{run, Ctx, Decision, Held, Mode};
 use crate::turns::Turns;
 use crate::work::{fs, Answer, Folder};
 
@@ -41,6 +41,7 @@ pub async fn exec(
         return Ok(format!("Error: {} has no tool {name}", agent.name.to_lowercase()));
     }
     if let Some(why) = refused(ctx.mode(), name) {
+        turns.edit(t, |x| x["note"] = json!("plan mode"));
         return Ok(format!("Error: {why}"));
     }
     match name {
@@ -52,18 +53,24 @@ pub async fn exec(
                 None => workspace(ctx, folder, name, &args, turns, t, max).await,
             }
         }
+        // the run ends with this round, and the answer becomes this turn's result
+        crate::ask::TOOL => {
+            let question = crate::ask::question(&args)?;
+            turns.edit(t, |x| x["ask"] = question);
+            Ok(String::new())
+        }
         _ => workspace(ctx, folder, name, &args, turns, t, max).await,
     }
 }
 
 /// The tools plan mode lets through: they change nothing, or (a command) ask the user every time. A tool that is not
 /// here is refused, so a new one is safe until it is listed.
-const PLAN_TOOLS: [&str; 6] = ["read", "search", "list", agents::VIEW_TOOL, "task", "run"];
+const PLAN_TOOLS: [&str; 7] = ["read", "search", "list", agents::VIEW_TOOL, "task", crate::ask::TOOL, "run"];
 
 /// Why the mode does not let the tool run, for the model; None when it may.
 fn refused(mode: Mode, name: &str) -> Option<String> {
     (mode == Mode::Plan && !PLAN_TOOLS.contains(&name))
-        .then(|| format!("{name} is not available in plan mode: the user wants to see a plan first"))
+        .then(|| format!("{name} is not available in plan mode. Nothing was changed: put the change in the plan"))
 }
 
 async fn salty(
@@ -155,9 +162,13 @@ fn output(
 async fn hold(ctx: &Arc<Ctx>, turns: &Arc<Turns>, t: usize, pending: Value) -> Result<Decision, String> {
     let id = pending["id"].as_str().unwrap_or("").to_string();
     let (tx, rx) = oneshot::channel();
-    ctx.waiting.lock().unwrap().insert(id.clone(), tx);
+    let edit = pending["kind"] == "edit";
+    ctx.waiting.lock().unwrap().insert(id.clone(), Held { edit, tx });
     if ctx.cancel.is_cancelled() {
         ctx.decide(&id, Decision::no());
+    } else if edit && ctx.mode() == Mode::Plan {
+        // the chat went to plan mode while the edit was worked out
+        ctx.decide(&id, Decision::planning());
     }
     turns.edit(t, |x| x["pending"] = pending);
     turns.flush();

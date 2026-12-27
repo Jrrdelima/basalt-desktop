@@ -3,6 +3,9 @@
 mod agents;
 mod api;
 mod app;
+mod ask;
+#[cfg(test)]
+mod asking_tests;
 mod browse;
 mod chats;
 mod compact;
@@ -14,6 +17,7 @@ mod loop_tests;
 mod model;
 mod outputs;
 mod paths;
+mod plan;
 #[cfg(test)]
 mod project_tests;
 mod projects;

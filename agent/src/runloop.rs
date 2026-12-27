@@ -36,7 +36,7 @@ pub struct Model {
 
 /// What the assistant may do without asking. The user can change it while a reply runs, so it is read where it counts
 /// (`Ctx::mode`), and nothing the model reads at the start of the chat depends on it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
     /// Edits and commands wait for the user.
@@ -46,6 +46,13 @@ pub enum Mode {
     Auto,
     /// Files stay as they are, and every command asks.
     Plan,
+}
+
+impl Mode {
+    /// The mode a chat file names; None for none, or for one this version does not know.
+    pub fn of(v: &Value) -> Option<Mode> {
+        serde_json::from_value(v.clone()).ok()
+    }
 }
 
 /// A thinking level the user picked, as the app sends it: `"off"`, `"on"` (a model with no tiers) or
@@ -70,6 +77,18 @@ impl Decision {
     pub fn no() -> Self {
         Decision { yes: false, prefix: None, reason: String::new() }
     }
+
+    /// The answer to an edit that still waits when the chat goes to plan mode.
+    pub fn planning() -> Self {
+        let reason = "the chat is in plan mode now. Put the change in the plan".to_string();
+        Decision { reason, ..Self::no() }
+    }
+}
+
+/// An action that waits for the user's decision.
+pub struct Held {
+    pub edit: bool,
+    pub tx: oneshot::Sender<Decision>,
 }
 
 /// What a running question can ask of the world around it, and how it is stopped.
@@ -80,7 +99,7 @@ pub struct Ctx {
     pub settings: Settings,
     mode: Mutex<Mode>,
     pub cancel: CancellationToken,
-    pub waiting: Mutex<std::collections::HashMap<String, oneshot::Sender<Decision>>>,
+    pub waiting: Mutex<std::collections::HashMap<String, Held>>,
     /// The engine request streaming now, by the `x-client-request-id` it was sent with: what Answer now names.
     pub request: Mutex<Option<String>>,
 }
@@ -102,15 +121,22 @@ impl Ctx {
         *self.mode.lock().unwrap()
     }
 
-    /// From now on, also for a reply that runs.
+    /// From now on, also for a reply that runs. Going to plan mode denies the edits that wait: none is approved there.
     pub fn set_mode(&self, mode: Mode) {
+        // set first: an edit held after this point sees it and denies itself
         *self.mode.lock().unwrap() = mode;
+        if mode == Mode::Plan {
+            let edits: Vec<_> = self.waiting.lock().unwrap().extract_if(|_, h| h.edit).collect();
+            for (_, h) in edits {
+                let _ = h.tx.send(Decision::planning());
+            }
+        }
     }
 
     /// The user's decision on a held action; false when none waits under that id.
     pub fn decide(&self, id: &str, d: Decision) -> bool {
         match self.waiting.lock().unwrap().remove(id) {
-            Some(tx) => tx.send(d).is_ok(),
+            Some(h) => h.tx.send(d).is_ok(),
             None => false,
         }
     }
@@ -121,8 +147,8 @@ impl Ctx {
         // cancelled first: an action held after this point sees it and denies itself
         self.cancel.cancel();
         let held: Vec<_> = self.waiting.lock().unwrap().drain().collect();
-        for (_, tx) in held {
-            let _ = tx.send(Decision::no());
+        for (_, h) in held {
+            let _ = h.tx.send(Decision::no());
         }
     }
 }
@@ -130,6 +156,8 @@ impl Ctx {
 #[derive(Debug, PartialEq)]
 pub enum Outcome {
     Done,
+    /// The model asked the user something: the answer starts the next run.
+    Asked,
     Stopped,
     Capped,
 }
@@ -204,8 +232,12 @@ pub fn run<'a>(ctx: &'a Arc<Ctx>, turns: &'a Arc<Turns>, agent: Option<&'a Agent
                     Some(_) => calls = r.calls,
                 },
             }
+            let plan = main && ended == Some(Outcome::Done) && turns.read(|t| crate::plan::made(t, m, ctx.mode()));
             // a round is closed here, in one edit: no patch shows half of its end
             turns.edit(m, |t| {
+                if plan {
+                    t["plan"] = json!(true);
+                }
                 if ended == Some(Outcome::Stopped) && error.is_none() {
                     t["stopped"] = json!(true);
                 }
@@ -222,6 +254,10 @@ pub fn run<'a>(ctx: &'a Arc<Ctx>, turns: &'a Arc<Turns>, agent: Option<&'a Agent
             if let Err(e) = call_tools(ctx, turns, agent, &calls, max, &mut repeats).await {
                 turns.edit(m, |t| t["error"] = json!(format!("Could not save this chat. {e}")));
                 return Outcome::Stopped;
+            }
+            // a stop puts the question away with the rest of the reply
+            if !ctx.cancel.is_cancelled() && turns.read(|t| !crate::ask::open(t).is_empty()) {
+                return Outcome::Asked;
             }
             round += 1;
         }

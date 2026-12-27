@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use serde_json::{json, Value};
 
 use crate::agents::Agent;
+use crate::runloop::Mode;
 
 fn s<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or("")
@@ -51,11 +52,20 @@ pub fn messages(turns: &[Value], agent: Option<&Agent>) -> Vec<Value> {
         out.push(json!({"role": "assistant", "content": crate::compact::ACKNOWLEDGED}));
     }
     let mut allowed: Option<HashSet<String>> = None;
+    let mut mode = Mode::Ask;
     for (i, m) in turns.iter().enumerate() {
         match s(m, "role") {
             "user" => {
                 allowed = None;
-                out.push(json!({"role": "user", "content": user_content(m)}));
+                let before = mode;
+                mode = Mode::of(&m["mode"]).unwrap_or(before);
+                let mut content = user_content(m);
+                if let Some(note) = crate::plan::note(before, mode) {
+                    // after the words, where the text of a question with images is its first part
+                    let text = if content.is_array() { &mut content[0]["text"] } else { &mut content };
+                    *text = json!(format!("{}\n\n{note}", text.as_str().unwrap_or("")));
+                }
+                out.push(json!({"role": "user", "content": content}));
             }
             // what happened outside the conversation (a command in the background ended) reaches the model as a message
             "notice" => {

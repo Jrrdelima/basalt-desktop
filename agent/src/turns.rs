@@ -79,8 +79,12 @@ pub fn steps_of(v: &[Value]) -> Vec<Value> {
     out
 }
 
-/// Whether an edit or a command of the latest question (or of a subagent working on it) waits for the user.
-pub fn waiting(turns: &[Value]) -> bool {
+/// Whether the chat waits for the user: while a reply runs, an edit or a command of the latest question (or of a
+/// subagent working on it); when none runs, a question of the model.
+pub fn waiting(turns: &[Value], live: bool) -> bool {
+    if !live {
+        return !crate::ask::open(turns).is_empty();
+    }
     let held = |t: &Value| t["pending"].is_object() && t["decided"].is_null();
     turns
         .iter()
@@ -168,7 +172,7 @@ impl Turns {
         event["chat"] = json!(chat);
         event["seq"] = json!(self.seq.fetch_add(1, Ordering::SeqCst) + 1);
         event["streaming"] = json!(live);
-        event["waiting"] = json!(live && waiting(v));
+        event["waiting"] = json!(waiting(v, live));
         let _ = tx.send(event);
     }
 

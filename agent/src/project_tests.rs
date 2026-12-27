@@ -11,13 +11,13 @@ use crate::loop_tests::{call_reply, fake_model, text_reply};
 use crate::model::Endpoint;
 use crate::paths::Paths;
 
-struct Rig {
-    app: Arc<App>,
+pub(crate) struct Rig {
+    pub(crate) app: Arc<App>,
     base: String,
     client: reqwest::Client,
     data: tempfile::TempDir,
     /// Two folders to work in, each with a file.
-    dirs: [tempfile::TempDir; 2],
+    pub(crate) dirs: [tempfile::TempDir; 2],
 }
 
 fn open_app(data: &Path) -> Arc<App> {
@@ -43,21 +43,21 @@ impl Rig {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         Rig { base: serve(&app).await, app, client, data, dirs }
     }
-    async fn new() -> Rig {
+    pub(crate) async fn new() -> Rig {
         Self::on(tempfile::tempdir().unwrap()).await
     }
     /// The Agent quits and starts again on the same data.
-    async fn restart(&mut self) {
+    pub(crate) async fn restart(&mut self) {
         self.app.shutdown().await;
         self.app = open_app(self.data.path());
         self.base = serve(&self.app).await;
     }
-    async fn call(&self, method: Method, path: &str, body: Value) -> (u16, Value) {
+    pub(crate) async fn call(&self, method: Method, path: &str, body: Value) -> (u16, Value) {
         let r = self.client.request(method, format!("{}{path}", self.base)).bearer_auth("tok").json(&body);
         let r = r.send().await.unwrap();
         (r.status().as_u16(), r.json().await.unwrap())
     }
-    async fn ok(&self, method: Method, path: &str, body: Value) -> Value {
+    pub(crate) async fn ok(&self, method: Method, path: &str, body: Value) -> Value {
         let (code, v) = self.call(method, path, body).await;
         assert_eq!(code, 200, "{path}: {v}");
         v
@@ -69,7 +69,7 @@ impl Rig {
         self.ok(Method::GET, "/folders", json!({})).await["folders"].as_array().unwrap().clone()
     }
     /// A chat in folder `dir` whose question is answered by `ep`.
-    async fn ask(&self, dir: usize, ep: &Endpoint, mode: &str) -> String {
+    pub(crate) async fn ask(&self, dir: usize, ep: &Endpoint, mode: &str) -> String {
         let folder = json!({"folder": {"path": self.dirs[dir].path()}});
         let id = self.ok(Method::POST, "/chats", folder).await["id"].as_str().unwrap().to_string();
         let ep = json!({"host": ep.host, "port": ep.port, "token": ep.token});
@@ -77,10 +77,10 @@ impl Rig {
         self.ok(Method::POST, &format!("/chats/{id}/send"), q).await;
         id
     }
-    async fn listed(&self, id: &str) -> Value {
+    pub(crate) async fn listed(&self, id: &str) -> Value {
         self.chats().await.into_iter().find(|c| c["id"] == id).unwrap_or(Value::Null)
     }
-    async fn until(&self, id: &str, what: &str, test: impl Fn(&Value) -> bool) -> Value {
+    pub(crate) async fn until(&self, id: &str, what: &str, test: impl Fn(&Value) -> bool) -> Value {
         for _ in 0..400 {
             let c = self.listed(id).await;
             if test(&c) {
@@ -94,7 +94,7 @@ impl Rig {
         self.data.path().join("chats").join(format!("{id}.json"))
     }
     /// Every reply has ended and saved what it is going to save.
-    async fn settled(&self) {
+    pub(crate) async fn settled(&self) {
         let ended = async {
             while self.app.replies.lock().unwrap().as_mut().is_some_and(|r| {
                 while r.try_join_next().is_some() {}
@@ -111,7 +111,7 @@ fn names(v: &[Value]) -> Vec<&str> {
     v.iter().map(|f| f["name"].as_str().unwrap()).collect()
 }
 
-const EDIT: &str = r#"{"path":"a.txt","old":"old","new":"new"}"#;
+pub(crate) const EDIT: &str = r#"{"path":"a.txt","old":"old","new":"new"}"#;
 
 /// "resume" answers what a chat ends with, here a notice, and adds no question; after a finished reply there is nothing to
 /// answer.
@@ -368,7 +368,7 @@ fn only_an_open_request_of_the_latest_question_waits() {
     let held = json!({"role": "tool", "pending": {"id": "a"}});
     let done = json!({"role": "tool", "pending": {"id": "a"}, "decided": "denied"});
     let user = json!({"role": "user"});
-    let wait = |t: &[&Value]| crate::turns::waiting(&t.iter().map(|v| (*v).clone()).collect::<Vec<_>>());
+    let wait = |t: &[&Value]| crate::turns::waiting(&t.iter().map(|v| (*v).clone()).collect::<Vec<_>>(), true);
     assert!(wait(&[&user, &held]));
     assert!(wait(&[&user, &held, &done]), "one of a batch");
     assert!(!wait(&[&user, &done]));

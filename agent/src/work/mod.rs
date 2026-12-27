@@ -227,7 +227,12 @@ impl Work {
                 if mode == Mode::Auto || mode == Mode::Ask && allowed(&f.allow, &command) {
                     return Ok(Answer::Run(command));
                 }
-                Ok(Answer::Pending(self.hold(folder, Action::Run(command))))
+                let mut held = self.hold(folder, Action::Run(command));
+                if mode == Mode::Plan {
+                    // every command asks there, so "always" is not offered
+                    held.as_object_mut().map(|h| h.remove("prefix"));
+                }
+                Ok(Answer::Pending(held))
             }
             _ => Err(format!("no tool {name}: the tools are read, search, list, view_image, write, edit and run")),
         }
