@@ -108,7 +108,11 @@ impl State {
         let args = match (op, model) {
             ("stop" | "start", None) => {
                 self.cache.insert("engine-power".into(), json!(op));
-                json!(["POST", route])
+                if op == "start" && self.starts_empty() {
+                    json!(["POST", route, {"lazy": true}])
+                } else {
+                    json!(["POST", route])
+                }
             }
             // The unversioned engine load routes operate on the last used model.
             ("load" | "unload", Some(id)) => json!(["POST",format!("/v1/{op}"),{"model":id}]),
@@ -134,6 +138,8 @@ impl State {
             }
             match r {
                 Ok(v) if power.is_some() && v["state"].is_string() => {
+                    let empty = list(&v["command"]).iter().any(|a| a == "--lazy");
+                    s.cache.insert(crate::use_model::STARTED_EMPTY.into(), json!(empty));
                     // A stream event can already have advanced beyond the start reply.
                     if !(v["state"] == "starting" && s.server["state"] == "running") {
                         s.server = v;

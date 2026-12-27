@@ -602,7 +602,7 @@ impl Desktop {
             && self.s.page.shell()
             && matches!(self.s.modal.as_deref(), None | Some("chat-options" | "project-options"));
         match e.keystroke.key.as_str() {
-            "q" if e.keystroke.modifiers.platform => cx.quit(),
+            "q" if quits(&m) => cx.quit(),
             "k" if shortcut => {
                 self.s.menu = false;
                 self.s.switcher()
@@ -626,6 +626,10 @@ impl Desktop {
             .bg(rgba(0x151a1fd1))
             .child(self.inputs[key].clone())
     }
+}
+/// Whether Q with these keys quits: Cmd on a Mac, and Ctrl on Linux, where desktops keep the Super key for themselves.
+fn quits(m: &gpui::Modifiers) -> bool {
+    m.platform || (cfg!(target_os = "linux") && m.control && !m.shift && !m.alt)
 }
 impl Render for Desktop {
     fn render(&mut self, w: &mut Window, cx: &mut Cx) -> impl IntoElement {
@@ -858,6 +862,18 @@ mod no_window_tests {
         let text = super::no_window("cannot open windows while headless");
         assert!(text.starts_with("Basalt needs a graphical desktop"), "{text}");
         assert!(text.ends_with("(cannot open windows while headless)"), "{text}");
+    }
+}
+#[cfg(test)]
+mod quit_key_tests {
+    use gpui::Modifiers;
+    #[test]
+    fn ctrl_q_quits_on_linux_and_cmd_q_on_a_mac() {
+        let linux = cfg!(target_os = "linux");
+        assert!(super::quits(&Modifiers { platform: true, ..Default::default() }));
+        assert_eq!(super::quits(&Modifiers { control: true, ..Default::default() }), linux);
+        assert!(!super::quits(&Modifiers { control: true, shift: true, ..Default::default() }));
+        assert!(!super::quits(&Modifiers::default()));
     }
 }
 #[cfg(test)]

@@ -8,6 +8,8 @@ const CHOSEN: &str = "chosen-model";
 const LOADING: &str = "loading-model";
 /// The wanted model only comes back after a restart: the person stays on the page they are on.
 const STAY: &str = "want-stay";
+/// The engine was started without loading its first entry, as its command line says.
+pub(crate) const STARTED_EMPTY: &str = "started-empty";
 
 /// The alias of the model a list of models holds, whatever its case.
 fn find<'a>(models: &'a [V], alias: &str) -> Option<&'a V> {
@@ -126,7 +128,7 @@ impl State {
         self.cache.insert("want-started".into(), json!(false));
         self.server_op_for("stop", None);
     }
-    /// The engine is about to start again: load `alias` once it runs. The engine itself starts with the first entry.
+    /// The engine is about to start again: load `alias` once it runs.
     pub(crate) fn keep_model(&mut self, alias: &str) {
         // what the engine reported before it stopped says nothing about the next start
         self.frame = V::Null;
@@ -138,9 +140,19 @@ impl State {
         self.cache.insert("want-started".into(), json!(true));
         self.cache.remove("want-sent");
     }
-    /// Whether the engine loads its first entry when it starts: not when the config sets `server.lazy`.
+    /// Whether to start the engine without a model: the wanted one is not the first entry, the one the engine loads by
+    /// itself, so loading that first would only fill the cards to empty them again.
+    pub(crate) fn starts_empty(&self) -> bool {
+        let Some(alias) = self.cache.get(WANT).and_then(V::as_str) else { return false };
+        crate::entry::config(text(&self.config["text"])).is_ok_and(|cfg| {
+            list(&cfg["models"]).first().is_some_and(|m| !text(&m["alias"]).eq_ignore_ascii_case(alias))
+        })
+    }
+    /// Whether the engine loads its first entry when it starts: not when it was started empty, or when the config sets
+    /// `server.lazy`.
     fn preloads(&self) -> bool {
-        crate::entry::config(text(&self.config["text"])).is_ok_and(|cfg| cfg["server"]["lazy"] != true)
+        self.data(STARTED_EMPTY) != true
+            && crate::entry::config(text(&self.config["text"])).is_ok_and(|cfg| cfg["server"]["lazy"] != true)
     }
     /// Move the chosen model along, one step per engine report: start the engine, load the model, then open a chat.
     pub fn drive_model(&mut self) {
@@ -176,7 +188,7 @@ impl State {
                 // The engine we started loads its first entry by itself, a moment after it first lists the models as
                 // unloaded. A load asked in that moment is served first and the first entry then replaces it. Until
                 // one model is loading, loaded or failed, that start-up load has not begun: ask after it. An engine
-                // set to start lazy (`server.lazy`) loads nothing by itself, so there is nothing to wait for.
+                // that loads nothing by itself (`preloads`) leaves nothing to wait for.
                 let begun = models.iter().any(|m| !matches!(text(&m["status"]["value"]), "unloaded" | "starting"));
                 let ours = self.data("want-started") == true && !begun && self.preloads();
                 let id = text(&m["id"]).to_owned();
@@ -255,7 +267,7 @@ mod tests {
         s.server = json!({"state":"stopped"});
         s.frame = V::Null;
         s.use_pack(&json!({"path":"/m/Qwen3.basalt"}));
-        assert_eq!(posts(&s), [json!(["POST", "/m/v1/server/start"])]);
+        assert_eq!(posts(&s), [json!(["POST", "/m/v1/server/start", {"lazy":true}])]);
         // the start mark does the same for the model that was chosen
         let mut s = state(json!([]));
         s.server = json!({"state":"stopped"});
@@ -263,7 +275,7 @@ mod tests {
         s.choose_model("qwen3");
         s.ask_engine("start");
         assert_eq!(s.data("want-model"), "qwen3");
-        assert_eq!(posts(&s), [json!(["POST", "/m/v1/server/start"])]);
+        assert_eq!(posts(&s), [json!(["POST", "/m/v1/server/start", {"lazy":true}])]);
         s.cache.remove("engine-busy");
         s.server = json!({"state":"running"});
         s.frame = json!({"models":[
@@ -276,6 +288,29 @@ mod tests {
         s.server = json!({"state":"stopped"});
         s.ask_engine("start");
         assert!(s.data("want-model").is_null());
+        assert_eq!(posts(&s), [json!(["POST", "/m/v1/server/start"])]);
+    }
+    #[test]
+    fn an_engine_started_for_another_model_than_the_first_never_loads_the_first() {
+        for (path, alias, lazy) in [("/m/Qwen3.basalt", "qwen3", true), ("/m/Qwen4.basalt", "qwen4", false)] {
+            let mut s = state(json!([]));
+            s.server = json!({"state":"stopped"});
+            s.frame = V::Null;
+            s.use_pack(&json!({"path":path}));
+            assert_eq!(posts(&s)[0][2]["lazy"] == true, lazy, "{alias}");
+            let command = if lazy { json!(["basalt", "serve", "--lazy"]) } else { json!(["basalt", "serve"]) };
+            let id = s.outbox[0]["id"].clone();
+            s.receive(json!({"id":id,"reply":{"ok":true,"value":{"state":"starting","command":command}}}));
+            s.server = json!({"state":"running"});
+            // the engine lists its models before any of them loads: only one that loads nothing by itself is asked now
+            s.frame = json!({"models":[
+                {"id":"qwen4","status":{"value":"unloaded"}},
+                {"id":"qwen3","status":{"value":"unloaded"}}]});
+            s.drive_model();
+            let loads: Vec<V> = posts(&s).into_iter().filter(|p| p[1] == "/v1/load").collect();
+            let asked = json!(["POST", "/v1/load", {"model":alias}]);
+            assert_eq!(loads, if lazy { vec![asked] } else { vec![] }, "{alias}");
+        }
     }
     #[test]
     fn a_restart_asks_for_the_model_only_after_the_engine_began_its_own_first_load() {
@@ -340,7 +375,7 @@ mod tests {
         s.server = json!({"state":"stopped"});
         s.frame = V::Null;
         s.use_pack(&json!({"path":"/m/Qwen3.basalt"}));
-        assert_eq!(posts(&s), [json!(["POST", "/m/v1/server/start"])]);
+        assert_eq!(posts(&s), [json!(["POST", "/m/v1/server/start", {"lazy":true}])]);
         s.cache.remove("engine-busy");
         s.server = json!({"state":"running"});
         s.frame = unloaded;
@@ -359,7 +394,7 @@ mod tests {
         s.cache.remove("engine-busy");
         s.server = json!({"state":"stopped"});
         s.drive_model();
-        assert_eq!(posts(&s)[1], json!(["POST", "/m/v1/server/start"]));
+        assert_eq!(posts(&s)[1], json!(["POST", "/m/v1/server/start", {"lazy":true}]));
     }
     #[test]
     fn a_restart_for_new_settings_brings_back_the_loaded_model_and_stays_on_the_page() {
@@ -378,7 +413,7 @@ mod tests {
                 s.receive(json!({"id":id,"reply":{"ok":true,"value":{"state":state}}}));
             };
             answer(&mut s, "stopped");
-            assert_eq!(posts(&s)[1], json!(["POST", "/m/v1/server/start"]));
+            assert_eq!(posts(&s)[1], json!(["POST", "/m/v1/server/start", {"lazy":true}]));
             answer(&mut s, "starting");
             s.server = json!({"state":"running"});
             s.frame = qwen4_first.clone();
