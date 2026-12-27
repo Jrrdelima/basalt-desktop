@@ -239,7 +239,7 @@ impl State {
             Action::InUse
         } else if r.local.is_some() {
             Action::Use
-        } else if r.answer.is_some_and(crate::fit::rejected) {
+        } else if r.answer.is_some_and(|a| crate::fit::rejected(a) && packs::in_use(a).is_none()) {
             Action::TooLarge
         } else if free.is_some_and(|f| f < r.size) {
             Action::NeedsFree(r.size)
@@ -420,6 +420,11 @@ mod tests {
         assert_eq!(s.version_action(Some(1e12)), Action::Download(80e9));
         s.choose_version(FN[2]);
         assert_eq!(s.version_action(Some(1e12)), Action::TooLarge);
+        // one that only misses because of other programs on the card can be downloaded
+        let gib = |n: u64| n << 30;
+        let card = json!({"used":gib(6),"reserve":0,"free":gib(4),"total":gib(32)});
+        s.versions.answers.get_mut(FN[2]).unwrap()["memory"]["cards"] = json!([card]);
+        assert_eq!(s.version_action(Some(1e12)), Action::Download(131e9));
         s.choose_version(FN[1]);
         assert_eq!(s.version_action(Some(50e9)), Action::NeedsFree(80e9));
         // reopening plans nothing again

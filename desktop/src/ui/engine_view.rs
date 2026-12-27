@@ -139,7 +139,11 @@ fn page_action(cx: &Cx, id: impl Into<SharedString>, face: Div, f: impl Fn(&mut 
 
 pub(super) fn header(s: &State, _width: f32, cx: &Cx) -> (String, Div, Div) {
     let power = Power::read(s);
-    let (status, color) = power.status();
+    let (status, color) = match power {
+        Power::Running if models::loading(s) => ("Loading", WARN),
+        Power::Running if s.nothing_loaded() => ("No model loaded", SOFT),
+        _ => power.status(),
+    };
     let version = text(&s.engine["active"]);
     let meta = row().flex_wrap().gap(px(8.)).child(steps::status_hexagon(color)).child(label(status, 13., color)).when(
         !version.is_empty(),
@@ -165,21 +169,7 @@ pub(super) fn header(s: &State, _width: f32, cx: &Cx) -> (String, Div, Div) {
 
 impl Desktop {
     pub(super) fn engine_confirmation(&self, cx: &Cx) -> Div {
-        let request = self.s.data("engine-confirm");
-        let model = request["target"].as_str().unwrap_or("the model");
-        let (title, description, verb) = match text(&request["op"]) {
-            "sleep" => (
-                format!("Put {model} to sleep?"),
-                "This frees VRAM. The model wakes on the next request, which may take a little longer.",
-                "Sleep",
-            ),
-            "unload" => (
-                format!("Unload {model}?"),
-                "The engine stays running. This model will need to load again before it can respond.",
-                "Unload",
-            ),
-            _ => ("Stop the engine?".into(), "This interrupts active requests and unloads all models.", "Stop engine"),
-        };
+        let (title, description, verb) = models::question(&self.s);
         action_dialog(
             prompt_card().measure("engine-confirmation", cx),
             dialog_body().child(dialog_heading(title)).child(dialog_summary(description)),

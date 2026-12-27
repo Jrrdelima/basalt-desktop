@@ -2,7 +2,7 @@
 //! one button that downloads the selected version or makes it the model's. The approved design is
 //! ~/agent/brand/prototypes/proto-quantpicker.
 use super::{
-    model_list::{READS_SSD, SPILL, experts_line, fit_description},
+    model_list::{GPU_IN_USE, READS_SSD, SPILL, experts_line, fit_description},
     panels::file_size,
     settings_view::model_disk,
     shell::*,
@@ -24,6 +24,7 @@ fn fit_words(plan: &V) -> (String, u32, Option<String>) {
     let word = match color {
         GREEN if title.starts_with("Fits across ") => "Across GPUs".to_owned(),
         GREEN => "Fits on GPU".to_owned(),
+        WARN if word == GPU_IN_USE => word,
         WARN if restart_warning(plan).is_none() => "Experts in RAM".to_owned(),
         SPILL => READS_SSD.to_owned(),
         RED => "Too large".to_owned(),

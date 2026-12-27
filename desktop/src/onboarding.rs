@@ -69,6 +69,11 @@ impl Setup {
         })
         .unwrap_or("GPU")
     }
+    /// No setup starts, and one would without the other programs on the card: the GB they hold.
+    pub fn in_use_gib(&self) -> Option<u64> {
+        let setups = list(&self.choices["setups"]);
+        setups.iter().all(|c| c["fit"] == "no").then(|| setups.iter().find_map(|c| c["in_use_gib"].as_u64())).flatten()
+    }
     pub fn cuda_bytes(&self) -> f64 {
         match (text(&self.machine["os"]), text(&self.machine["arch"])) {
             ("linux", "x64") => 838_952_932.,
@@ -283,7 +288,7 @@ impl State {
         if choice["fit"] == "no" {
             if self.page == Checking {
                 self.setup.ready = true;
-                self.go(Choose);
+                self.go(if self.setup.in_use_gib().is_some() { Welcome } else { Choose });
                 return;
             }
             self.error = format!("{} does not fit: {}", text(&choice["model"]), text(&choice["fit_note"]));
@@ -401,6 +406,24 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_card_in_use_is_said_first_instead_of_a_list_of_models_that_do_not_fit() {
+        let opened = |setups: V| {
+            let mut s = State::default();
+            s.page = Checking;
+            s.setup.choices = json!({"setups":setups});
+            s.choose(0);
+            (s.page, s.setup.in_use_gib())
+        };
+        let busy = json!({"model":"a","fit":"no","in_use_gib":28});
+        let large = json!({"model":"b","fit":"no","in_use_gib":null});
+        assert_eq!(opened(json!([large, busy])), (Welcome, Some(28)));
+        assert_eq!(opened(json!([large])), (Choose, None));
+        // one that starts is offered, whatever the others miss
+        let mut s = State::default();
+        s.setup.choices = json!({"setups":[{"model":"c","fit":"vram"}, busy]});
+        assert_eq!(s.setup.in_use_gib(), None);
+    }
     #[test]
     fn retry_retains_selection_and_a_late_snapshot_cannot_rewind_the_stream() {
         let mut s = State::default();

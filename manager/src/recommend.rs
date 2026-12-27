@@ -46,6 +46,8 @@ pub struct Setup {
     pub fit: String,
     /// The fit in plain words, with the numbers behind it.
     pub fit_note: String,
+    /// With `fit` "no": the GB other programs hold on the card, when the model would start without them.
+    pub in_use_gib: Option<u64>,
     /// The version of the model this setup starts: its pack's file name (`packs::recommend` chose it).
     pub file: String,
     /// The pack's size, and the card memory and RAM the setup needs, in GiB (from the plan).
@@ -282,6 +284,7 @@ fn setup_of(
         reasons,
         fit: fit.into(),
         fit_note: note,
+        in_use_gib: packs::in_use(&p.plan).map(|b| gib(b as f64).round() as u64),
         pack_gib: (gib(p.bytes as f64) * 10.).round() / 10.,
         vram_gib: used.ceil() as u64,
         ram_gib: host.ceil() as u64,

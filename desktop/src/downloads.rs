@@ -61,6 +61,11 @@ impl State {
     pub fn paused(&self, file: &str) -> bool {
         !self.transfers.active.contains_key(file) && list(&self.models["paused"]).iter().any(|p| p["file"] == file)
     }
+    /// The downloads that are not finished: how many, and whether one of them runs. The rest are paused.
+    pub fn unfinished(&self) -> (usize, bool) {
+        let paused = list(&self.models["paused"]).iter().filter(|p| self.paused(text(&p["file"]))).count();
+        (self.transfers.active.len() + paused, !self.transfers.active.is_empty())
+    }
     /// The catalog model a pack file belongs to (`packs::model_of`).
     pub fn pack_model(&self, file: &str) -> Option<&V> {
         packs::model_of(file, &self.models["catalog"])
@@ -298,6 +303,15 @@ mod tests {
         s.cancel_pack();
         assert_eq!(s.outbox.len(), 2);
         assert_eq!(s.transfers.active.len(), 1);
+    }
+    #[test]
+    fn a_download_stopped_with_the_app_still_counts() {
+        let mut s = sample();
+        assert_eq!(s.unfinished(), (1, false));
+        s.transfers.active.insert("other.basalt".into(), json!({"state":"running"}));
+        assert_eq!(s.unfinished(), (2, true));
+        s.transfers.active.insert("test-F8.basalt".into(), json!({"state":"running"}));
+        assert_eq!(s.unfinished(), (2, true), "a resumed one counts once");
     }
     #[test]
     fn checking_does_not_show_as_finished() {

@@ -190,13 +190,8 @@ impl Desktop {
                                 d.child(named(retry, "Retry"))
                             })
                             .when(!mine && !salty && !c.streaming, |d| {
-                                let branch = action(cx, ("branch", i), control("fork", ""), move |s| {
-                                    s.post(
-                                        "/a/v1/chats",
-                                        json!({"folder":s.chat.folder,"turns":&s.chat.turns[..end]}),
-                                        |s, v| s.open_chat(text(&v["id"]).to_owned()),
-                                    )
-                                });
+                                let branch =
+                                    action(cx, ("branch", i), control("fork", ""), move |s| s.branch_chat(end));
                                 d.child(named(branch, "Branch: opens a copy of the chat up to here"))
                             })
                             // Salty's replies have their speed on a line of its own.
@@ -205,7 +200,17 @@ impl Desktop {
                 });
         }
         d.when(!mine && i + 1 == c.turns.len(), |d| d.measure(if salty { "salty-last" } else { "chat-last" }, cx))
-            .when(t["error"].is_string(), |d| d.child(label(text(&t["error"]).to_owned(), 14., RED)))
+            .when(t["error"].is_string(), |d| {
+                let again = !mine && i + 1 == c.turns.len() && !c.streaming && c.queued.is_none();
+                d.child(row().gap(px(8.)).child(label(text(&t["error"]).to_owned(), 14., RED).min_w_0()).when(
+                    again,
+                    |d| {
+                        let id = if salty { "salty-retry" } else { "retry" };
+                        let face = control("redo", "Retry").flex_none().debug_selector(move || id.into());
+                        d.child(action(cx, id, face, move |s| s.regenerate(salty, i)))
+                    },
+                ))
+            })
             .when(t["stopped"] == true, |d| d.child(label("Stopped", 13., SOFT)))
     }
     fn approval(&self, pending: &[&V], salty: bool, cx: &Cx) -> Div {

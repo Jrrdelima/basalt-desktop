@@ -69,7 +69,7 @@ requests while blocked. A failed update keeps the machine blocked.
 | GET /m/v1/config/history | | `[{id, time, size}]` |
 | GET /m/v1/config/history/{id} | | `{id, text, diff, revision}` (diff to the current file, whose revision it is) |
 | POST /m/v1/config/rollback | `{id, revision?}` | restores that version (itself kept in history); `{restored, kept, revision}`. 409 like PUT |
-| GET /m/v1/recommend | | `{setups[{title, measured, where, entry}]}` for this machine |
+| GET /m/v1/recommend | | `{setups[{title, measured, where, entry, fit, in_use_gib?}]}` for this machine; `in_use_gib` is what other programs hold on the card of a setup that would start without them |
 | GET /m/v1/server | | `{state: stopped|starting|running|failed, port, pid, launched_packs?, engine, health, error, command}`; `command` is the running engine's command line |
 | POST /m/v1/server/start, /stop | `{lazy?}` | a start with `lazy` loads no model by itself: the app loads one that is not the config's first right after |
 | POST /m/v1/server/load, /unload, /sleep, /wake | `{model?}` | the engine's own answer |

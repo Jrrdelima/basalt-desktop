@@ -332,6 +332,12 @@ impl State {
             self.enqueue(salty, text(&c.turns[u]["content"]).into(), Some(u));
         }
     }
+    /// Open a copy of the chat up to turn `end`, named after it, so the two can be told apart in the sidebar.
+    pub fn branch_chat(&mut self, end: usize) {
+        let title = format!("{} (branch)", self.chat.title.trim_end_matches(" (branch)"));
+        let body = json!({"title":title,"folder":self.chat.folder,"turns":&self.chat.turns[..end]});
+        self.post("/a/v1/chats", body, |s, v| s.open_chat(text(&v["id"]).to_owned()));
+    }
     pub fn remove_draft_file(&mut self, salty: bool, i: usize) {
         let files = &mut self.conv_mut(salty).files;
         if i < files.len() {
@@ -804,6 +810,18 @@ mod tests {
         s.go(Page::Engine);
         answer(&mut s, "/a/v1/chats/a", snapshot("a", 0, false, "x"));
         assert_eq!((s.page, s.chat.id.as_str()), (Page::Engine, "a"));
+    }
+    #[test]
+    fn a_branch_is_named_after_its_chat_and_holds_the_turns_up_to_the_reply() {
+        let mut s = State::default();
+        for title in ["Fix the parser", "Fix the parser (branch)"] {
+            s.chat.title = title.into();
+            s.chat.turns = vec![json!({"role":"user"}), json!({"role":"assistant"}), json!({"role":"user"})];
+            s.branch_chat(2);
+            let asked = &s.outbox.last().unwrap()["args"];
+            assert_eq!(asked[2]["title"], "Fix the parser (branch)");
+            assert_eq!(list(&asked[2]["turns"]).len(), 2);
+        }
     }
     #[test]
     fn a_reply_that_ends_while_its_chat_is_being_reopened_leaves_the_composer_usable() {

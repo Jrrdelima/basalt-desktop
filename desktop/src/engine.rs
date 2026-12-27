@@ -167,6 +167,14 @@ impl State {
             self.server_op_for(op, id)
         }
     }
+    /// The engine runs and holds none of its models: the last one was unloaded, or one did not load.
+    pub fn nothing_loaded(&self) -> bool {
+        let models = list(&self.frame["models"]);
+        self.server["state"] == "running"
+            && !models.is_empty()
+            && self.loading_model().is_empty()
+            && models.iter().all(|m| matches!(text(&m["status"]["value"]), "unloaded" | "failed"))
+    }
     pub(crate) fn model_action_available(&self, op: &str, id: &str) -> bool {
         self.server["state"] == "running"
             && !id.is_empty()
