@@ -3,6 +3,7 @@ use crate::{
     queue::{Queue, box_key},
     state::*,
 };
+use basalt_common::writing::Writing;
 use serde_json::{Value as V, json};
 
 #[derive(Default)]
@@ -12,6 +13,8 @@ pub struct Conversation {
     pub title: String,
     pub folder: V,
     pub turns: Vec<V>,
+    /// The files the reply that runs is writing.
+    pub writing: Writing,
     /// A reply runs, or was just asked for.
     pub streaming: bool,
     /// A reply runs, as the Agent last said.
@@ -214,6 +217,7 @@ impl State {
             s.chat.title = text(&v["title"]).into();
             s.chat.folder = v["folder"].clone();
             s.chat.turns = list(&v["turns"]).to_vec();
+            s.chat.writing = Writing::from(&v["writing"]);
             s.chat.replying = v["streaming"] == true;
             s.chat.streaming = s.chat.replying;
             s.chat.seq = v["seq"].as_u64().unwrap_or_default();
@@ -462,6 +466,10 @@ impl State {
         let kind = text(&v["type"]);
         let id = text(&v["chat"]);
         let c = self.conv_mut(salty);
+        if v["seq"].is_number() {
+            // an event says which turns still write: with the one that brings its calls, a file is gone
+            c.writing.keep(&v["writing"]);
+        }
         match kind {
             "turns" => {
                 if !patch(&mut c.turns, v) {
@@ -480,6 +488,12 @@ impl State {
                     if !salty {
                         self.follow_writes(v["from"].as_u64().unwrap_or_default() as usize);
                     }
+                }
+            }
+            "writing" => {
+                let turn = v["turn"].as_u64().unwrap_or_default() as usize;
+                if !c.writing.grow(turn, list(&v["calls"])) && !salty {
+                    self.read_chat(id.to_owned(), false);
                 }
             }
             "status" => {

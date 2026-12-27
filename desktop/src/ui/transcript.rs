@@ -41,10 +41,11 @@ impl Desktop {
         let working = c.streaming && c.turns.last().is_some_and(|t| t["role"] == "user");
         // the last answer waits a moment before it shows
         let waiting = count > 0 && stream.waiting(count - 1);
+        let writing = self.writing_mark(salty);
         let last = outline.keys.len();
         let keys = (0..last + usize::from(working)).map(|i| {
             let key = outline.keys.get(i).copied().unwrap_or_default();
-            if i + 1 == last { key ^ u64::from(waiting) } else { key }
+            if i + 1 == last { key ^ u64::from(waiting) ^ writing } else { key }
         });
         let pane = usize::from(salty);
         let build = cx.processor(move |ui: &mut Desktop, i: usize, _, cx| {

@@ -1,10 +1,14 @@
 // Project images are untrusted documents. Decode them off the UI thread without following file references.
 use super::*;
 use ::image::{Frame, RgbaImage};
+use basalt_desktop::svg;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use resvg::{tiny_skia, usvg};
 use sha2::{Digest, Sha256};
 use std::sync::LazyLock;
+
+/// The most pixels a picture may have to be decoded.
+const PIXELS_MAX: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct Picture {
@@ -14,20 +18,48 @@ pub struct Picture {
     pub bytes: usize,
 }
 
+/// How large a drawing is painted.
 #[derive(Clone, Copy)]
-struct SvgTarget {
-    density: f32,
-    zoom: bool,
+pub(super) struct SvgTarget {
+    pub density: f32,
+    /// The space it is fitted into; its own size without one.
+    pub room: Option<Size<f32>>,
 }
 impl SvgTarget {
-    fn scale(self, width: f32, height: f32) -> f32 {
+    fn panel(density: f32, zoom: bool) -> Self {
         // The panel can grow from compact to regular without reopening the file.
-        let fit = if self.zoom { 1. } else { (panels::preview_width(false) / width).min(2.) };
+        Self { density, room: (!zoom).then(|| size(panels::preview_width(false), f32::INFINITY)) }
+    }
+    fn scale(self, width: f32, height: f32) -> f32 {
+        let fit = self.room.map_or(1., |room| (room.width / width).min(room.height / height).min(2.));
         (fit * self.density).min(4096. / width.max(height))
     }
 }
 
-fn vector(data: &[u8], target: SvgTarget) -> anyhow::Result<(Arc<RenderImage>, u32, u32)> {
+/// Draw an SVG within `limits`. No drawing may take the app down.
+pub(super) fn vector(
+    text: &str,
+    target: SvgTarget,
+    limits: &svg::Limits,
+) -> anyhow::Result<(Arc<RenderImage>, u32, u32)> {
+    svg::on_own_stack(|| draw(text, target, limits))
+}
+
+/// A picture inside a drawing, when it is one of a size that may be decoded.
+fn inner_picture(mime: &str, data: Arc<Vec<u8>>, o: &usvg::Options, r: &usvg::Resolvers) -> Option<usvg::ImageKind> {
+    let reader = ::image::ImageReader::new(std::io::Cursor::new(&data[..])).with_guessed_format().ok()?;
+    if reader.format().is_some() {
+        let (width, height) = reader.into_dimensions().ok()?;
+        if u64::from(width) * u64::from(height) > PIXELS_MAX {
+            return None;
+        }
+    } else {
+        svg::read(std::str::from_utf8(&data).ok()?, &svg::SKETCH, &usvg::Resolvers::default()).ok()?;
+    }
+    usvg::ImageHrefResolver::default_data_resolver()(mime, data, o, r)
+}
+
+fn draw(text: &str, target: SvgTarget, limits: &svg::Limits) -> anyhow::Result<(Arc<RenderImage>, u32, u32)> {
     static FONTS: LazyLock<usvg::FontdbResolver> = LazyLock::new(|| {
         usvg::FontdbResolver::new(|| {
             let mut db = usvg::fontdb::Database::new();
@@ -57,12 +89,16 @@ fn vector(data: &[u8], target: SvgTarget) -> anyhow::Result<(Arc<RenderImage>, u
     });
     let resolvers = usvg::Resolvers {
         font: &*FONTS,
-        image_href: usvg::ImageHrefResolver { resolve_string: Box::new(|_, _, _| None), ..Default::default() },
+        image_href: usvg::ImageHrefResolver {
+            resolve_string: Box::new(|_, _, _| None),
+            resolve_data: Box::new(inner_picture),
+        },
     };
-    let tree = usvg::Tree::from_str(std::str::from_utf8(data)?, &usvg::Options::default(), &resolvers)?;
+    let tree = svg::read(text, limits, &resolvers)?;
     let size = tree.size();
     let (width, height) = (size.width(), size.height());
     let scale = target.scale(width, height);
+    svg::affordable(&tree, scale, limits)?;
     let mut pixmap =
         tiny_skia::Pixmap::new((width * scale).round().max(1.) as u32, (height * scale).round().max(1.) as u32)
             .ok_or_else(|| anyhow::anyhow!("Invalid SVG dimensions"))?;
@@ -91,12 +127,12 @@ fn decode(
     let data = STANDARD.decode(encoded)?;
     let bytes = data.len();
     let (image, width, height) = if let Some(target) = svg {
-        vector(&data, target)?
+        vector(std::str::from_utf8(&data)?, target, &svg::FILE)?
     } else {
         let reader = ::image::ImageReader::new(std::io::Cursor::new(&data)).with_guessed_format()?;
         let format = reader.format().ok_or_else(|| anyhow::anyhow!("Unknown image type"))?;
         let (width, height) = reader.into_dimensions()?;
-        anyhow::ensure!(u64::from(width) * u64::from(height) <= 64 * 1024 * 1024, "Image is too large");
+        anyhow::ensure!(u64::from(width) * u64::from(height) <= PIXELS_MAX, "Image is too large");
         let image = if let Some(kind) = ImageFormat::from_mime_type(format.to_mime_type()) {
             render(Image::from_bytes(kind, data))?
         } else {
@@ -158,7 +194,7 @@ impl Desktop {
             return;
         }
         let zoom = self.s.modal.as_deref() == Some("file-zoom");
-        let svg = panels::svg_file(&self.s).then_some(SvgTarget { density, zoom });
+        let svg = panels::svg_file(&self.s).then(|| SvgTarget::panel(density, zoom));
         if self.file_image.generation != Some(generation) {
             self.file_image.reset(Some(generation));
             let raw = text(&v["text"]);
@@ -247,12 +283,14 @@ pub fn checks() -> impl IntoElement {
 
 #[cfg(test)]
 mod tests {
-    use super::{Picture, SvgTarget, px, size, vector};
-    const PANEL: SvgTarget = SvgTarget { density: 2., zoom: false };
+    use super::{Arc, Picture, RenderImage, SvgTarget, px, size, svg};
+    fn vector(text: &str, target: SvgTarget) -> anyhow::Result<(Arc<RenderImage>, u32, u32)> {
+        super::vector(text, target, &svg::FILE)
+    }
 
     #[test]
     fn displacement_uses_the_svg_scale_once_at_each_display_density() {
-        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64">
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64">
             <filter id="shift" filterUnits="userSpaceOnUse" x="0" y="0" width="64" height="64">
                 <feFlood flood-color="white" result="white"/>
                 <feDisplacementMap in="SourceGraphic" in2="white" scale="4"/>
@@ -260,7 +298,7 @@ mod tests {
             <rect x="16" y="16" width="20" height="20" filter="url(#shift)"/>
         </svg>"##;
         for density in [1, 2] {
-            let target = SvgTarget { density: density as f32, zoom: true };
+            let target = SvgTarget::panel(density as f32, true);
             let (image, _, _) = vector(svg, target).unwrap();
             let pixels = image.as_bytes(0).unwrap().as_chunks::<4>().0;
             let first = pixels.iter().position(|pixel| pixel[3] > 128).unwrap();
@@ -273,24 +311,24 @@ mod tests {
     #[test]
     fn svg_raster_budget_tracks_display_size_and_keeps_intrinsic_dimensions() {
         let svg =
-            br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 600"><rect width="800" height="600"/></svg>"#;
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 600"><rect width="800" height="600"/></svg>"#;
         for (target, expected) in [
-            (PANEL, (712, 534)),
-            (SvgTarget { zoom: true, ..PANEL }, (1600, 1200)),
-            (SvgTarget { density: 1., ..PANEL }, (356, 267)),
+            (SvgTarget::panel(2., false), (712, 534)),
+            (SvgTarget::panel(2., true), (1600, 1200)),
+            (SvgTarget::panel(1., false), (356, 267)),
+            (SvgTarget { density: 1., room: Some(size(600., 300.)) }, (400, 300)),
         ] {
             let (image, w, h) = vector(svg, target).unwrap();
             assert_eq!((w, h), (800, 600));
             assert_eq!(image.as_bytes(0).unwrap().len(), expected.0 * expected.1 * 4);
         }
-        assert_eq!(PANEL.scale(32., 32.), 4.);
-        assert_eq!(PANEL.scale(1., 8192.), 0.5);
+        assert_eq!(SvgTarget::panel(2., false).scale(32., 32.), 4.);
+        assert_eq!(SvgTarget::panel(2., false).scale(1., 8192.), 0.5);
     }
     #[gpui::test]
     fn reopen_reuses_only_matching_panel_pixels_and_zoom_keeps_them_visible(cx: &mut gpui::TestAppContext) {
         use super::super::{Page, Panel, window_tests::window};
         use super::{Engine, STANDARD};
-        use std::sync::Arc;
         let (view, win) = window(cx, Page::Chat);
         let open = |win: &mut gpui::VisualTestContext, color: &str| {
             let svg = format!(
@@ -329,13 +367,38 @@ mod tests {
         assert!(!Arc::ptr_eq(&first, &open(win, "blue")));
     }
 
+    #[test]
+    fn a_picture_inside_a_drawing_is_decoded_only_at_a_size_a_picture_may_have() {
+        let png = |width: u32| {
+            let mut out = std::io::Cursor::new(vec![]);
+            let red = ::image::RgbaImage::from_pixel(4, 4, ::image::Rgba([255, 0, 0, 255]));
+            red.write_to(&mut out, ::image::ImageFormat::Png).unwrap();
+            let mut data = out.into_inner();
+            data[16..20].copy_from_slice(&width.to_be_bytes());
+            super::Engine::encode(&super::STANDARD, data)
+        };
+        let inner = super::Engine::encode(
+            &super::STANDARD,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><rect width="4" height="4"/></svg>"#,
+        );
+        let red = |data: String| {
+            let text = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><image width="8" height="8" href="data:{data}"/></svg>"#
+            );
+            vector(&text, SvgTarget::panel(1., true)).unwrap().0.as_bytes(0).unwrap()[4 * 36 + 3]
+        };
+        assert_eq!(red(format!("image/png;base64,{}", png(4))), 255);
+        assert_eq!(red(format!("image/svg+xml;base64,{inner}")), 255);
+        assert_eq!(red(format!("image/png;base64,{}", png(1 << 30))), 0);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn a_color_emoji_does_not_replace_the_caption_with_missing_glyphs() {
         let caption = r##"<svg xmlns="http://www.w3.org/2000/svg" width="600" height="60">
             <text x="300" y="42" text-anchor="middle" font-family="Georgia, serif" font-size="22" fill="#4a6b3f">A pelican riding a bicycle 🚲</text>
             </svg>"##;
-        let (image, _, _) = vector(caption.as_bytes(), SvgTarget { density: 4., zoom: true }).unwrap();
+        let (image, _, _) = vector(caption, SvgTarget::panel(4., true)).unwrap();
         let pixels = image.as_bytes(0).unwrap().as_chunks::<4>().0;
         let mut ink = [false; 600];
         let mut color = false;
@@ -350,7 +413,7 @@ mod tests {
     }
     #[test]
     fn svg_preserves_color_alpha_text_and_dimensions() {
-        let (image,width,height)=vector(br##"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="32"><rect width="8" height="8" fill="#ff3300" fill-opacity=".5"/><text x="12" y="21" font-family="sans-serif" font-size="14">Text</text></svg>"##, PANEL).unwrap();
+        let (image,width,height)=vector(r##"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="32"><rect width="8" height="8" fill="#ff3300" fill-opacity=".5"/><text x="12" y="21" font-family="sans-serif" font-size="14">Text</text></svg>"##, SvgTarget::panel(2., false)).unwrap();
         assert_eq!((width, height), (80, 32));
         let bytes = image.as_bytes(0).unwrap();
         assert_eq!(bytes[0], 0);

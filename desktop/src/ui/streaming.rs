@@ -115,9 +115,8 @@ impl Desktop {
 
     pub(super) fn receive_packet(&mut self, packet: V, w: &mut Window, cx: &mut Cx) {
         let event = &packet["data"];
-        let patch = packet["event"] == "agent:event"
-            && event["type"] == "turns"
-            && (event["chat"] == self.s.chat.id || event["chat"] == self.s.salty.id);
+        let grows = packet["event"] == "agent:event" && (event["type"] == "turns" || event["type"] == "writing");
+        let patch = grows && (event["chat"] == self.s.chat.id || event["chat"] == self.s.salty.id);
         if event["type"] == "log"
             && self.s.data("log-paused").is_null()
             && self.engine_log.max_offset().y + self.engine_log.offset().y < px(30.)
@@ -130,7 +129,7 @@ impl Desktop {
         let shown = if sample { model_list::live_view(&self.s) } else { None };
         // text of a chat that is not open shows nowhere: only what its row says can change
         let chat = text(&event["chat"]).to_owned();
-        let unseen = self.s.page.shell() && packet["event"] == "agent:event" && event["type"] == "turns" && !patch;
+        let unseen = self.s.page.shell() && grows && !patch;
         let mark = self.s.chat_mark(&chat);
         self.s.receive(packet);
         if unseen && self.s.outbox.is_empty() && mark == self.s.chat_mark(&chat) {

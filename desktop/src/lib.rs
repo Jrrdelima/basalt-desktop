@@ -37,6 +37,7 @@ pub mod search;
 pub mod server;
 pub mod sharing;
 pub mod state;
+pub mod svg;
 pub mod tree;
 pub mod uninstall;
 pub mod updates;

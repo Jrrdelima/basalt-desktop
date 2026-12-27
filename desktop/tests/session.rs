@@ -351,6 +351,29 @@ fn local_machine_to_approval() {
         !s.chat.streaming && s.chat.turns.last().is_some_and(|t| t["content"] == "The user chose: SQLite")
     });
     s.show_panel(Panel::Closed);
+    // a file shows while the model writes it, and nothing of it is on the disk before the yes
+    s.fields.insert("message", "[type] columns".into());
+    s.send(false);
+    wait(&mut s, "file growing in the chat", |s| {
+        s.chat
+            .writing
+            .turns()
+            .any(|(_, calls)| calls[0]["path"] == "src/columns.ts" && text(&calls[0]["text"]).lines().count() > 20)
+    });
+    let columns = std::path::Path::new(&env("E2E_WORK_DIR")).join("src");
+    assert!(!columns.exists());
+    wait(&mut s, "approval of the written file", |s| !held(&s.chat.turns).is_empty());
+    assert!(s.chat.writing.is_empty() && !columns.exists());
+    let id = text(&held(&s.chat.turns)[0]["id"]).to_owned();
+    s.decide(false, id, false, None);
+    let denied = |s: &State| s.chat.turns.iter().filter(|t| t["decided"] == "denied").count();
+    wait(&mut s, "approval of the edit after it", |s| {
+        s.chat.turns.iter().filter(|t| t["decided"] == "denied").count() == 2 && !held(&s.chat.turns).is_empty()
+    });
+    let id = text(&held(&s.chat.turns)[0]["id"]).to_owned();
+    s.decide(false, id, false, None);
+    wait(&mut s, "reply after two denials", |s| !s.chat.streaming);
+    assert!(denied(&s) == 3 && !columns.exists());
     s.fields.insert("message", "[edit] greet".into());
     s.send(false);
     wait(&mut s, "edit approval", |s| !held(&s.chat.turns).is_empty());

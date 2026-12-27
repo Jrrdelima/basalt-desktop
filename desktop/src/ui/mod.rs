@@ -48,6 +48,7 @@ mod transcript;
 mod uninstall_view;
 mod welcome;
 mod wrapped;
+mod writing_view;
 use basalt_desktop::{
     onboarding::{ASK, CODES},
     picker::PickerRow,
@@ -68,6 +69,7 @@ pub(crate) struct Desktop {
     file_image: file_image::Slot,
     thought_clocks: [replies::ThoughtClock; 2],
     streams: [streaming::Stream; 2],
+    writing: writing_view::Live,
     frame_pending: bool,
     /// Counts the changes of the state, for what is worked out once per change and drawn many times.
     changes: u64,
@@ -439,6 +441,7 @@ impl Desktop {
             file_image: Default::default(),
             thought_clocks: Default::default(),
             streams: Default::default(),
+            writing: Default::default(),
             frame_pending: false,
             changes: 0,
             tree: Default::default(),
@@ -490,6 +493,7 @@ impl Desktop {
             clock.observe(&mut self.s, index == 1);
         }
         self.sync_file(w.scale_factor(), cx);
+        self.sync_writing(w.scale_factor(), cx);
         self.sync_toast(cx);
         self.inputs["commit"].update(cx, |i, cx| i.placeholder(self.s.commit_hint(), cx));
         self.inputs["message"].update(cx, |i, cx| {
@@ -942,3 +946,5 @@ mod sidebar_tests;
 mod stream_tests;
 #[cfg(test)]
 mod window_tests;
+#[cfg(test)]
+mod writing_tests;

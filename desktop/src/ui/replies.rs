@@ -126,7 +126,11 @@ impl ThoughtClock {
             .turns
             .last()
             .filter(|t| {
-                if !c.streaming || t["role"] != "assistant" || !list(&t["tool_calls"]).is_empty() {
+                if !c.streaming
+                    || !c.writing.is_empty()
+                    || t["role"] != "assistant"
+                    || !list(&t["tool_calls"]).is_empty()
+                {
                     return false;
                 }
                 let (reason, body, _) = markdown::split(text(&t["reasoning"]), text(&t["content"]));
@@ -275,7 +279,9 @@ impl Desktop {
         let live = c.streaming && range.end == c.turns.len();
         let retry = &group[group.len() - 1]["retry"];
         let waits = live && retry["waiting"] == true;
-        let mut reply = plan(group, live);
+        let writes = live && self.writes(salty);
+        // a file being written comes after the thinking, though the turn has no answer yet
+        let mut reply = plan(group, live && !writes);
         if live && let Some(i) = reply.answer {
             let t = &group[i];
             let empty = markdown::split(text(&t["reasoning"]), text(&t["content"])).1.is_empty();
@@ -289,6 +295,8 @@ impl Desktop {
         let at = At { key: key.clone(), place: place.at(0) };
         let activity = Activity { at, first, salty, live, items: &reply.fold };
         let mut d = col().w_full().min_w_0().flex_none().gap(px(20.));
+        // the line above the steps says so already
+        let mut told = false;
         if !reply.fold.is_empty() {
             let open = self.s.data(&key) == true;
             let steps = reply.fold.iter().filter(|x| !matches!(x, Item::Note(_))).count();
@@ -321,7 +329,9 @@ impl Desktop {
                     .child(if let Some(step) = running {
                         title_line(step.verb, step.target, 13.).flex_1()
                     } else {
-                        label(if reply.thinking { "Thinking" } else { "Working" }, 13., SOFT)
+                        told = writes;
+                        let does = if writes { "Writing" } else { "Working" };
+                        label(if reply.thinking { "Thinking" } else { does }, 13., SOFT)
                             .line_height(px(20.15))
                             .group_hover("activity", |d| d.text_color(rgb(0xe9eaec)))
                     })
@@ -425,8 +435,11 @@ impl Desktop {
                 })
                 .when(salty && first == 1, |d| d.measure("salty-answer", cx));
             d = d.child(answer);
-        } else if live && !waits && reply.fold.is_empty() && reply.waiting.is_empty() {
+        } else if live && !waits && reply.fold.is_empty() && reply.waiting.is_empty() && !writes {
             d = d.child(label("Working", 13., SOFT));
+        }
+        if writes {
+            d = d.child(self.writing_view(width, told || waits, cx));
         }
         d.children(under)
     }

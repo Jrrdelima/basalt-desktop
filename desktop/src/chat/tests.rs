@@ -47,6 +47,39 @@ fn patches_replace_only_the_changed_tail() {
     assert!(!patch(&mut t, &json!({"from":6,"len":7,"turns":[1]})));
 }
 #[test]
+fn a_file_grows_by_its_pieces_goes_with_its_call_and_a_missing_piece_reads_the_chat_again() {
+    let mut s = State::default();
+    s.chat.id = "c".into();
+    s.chat.turns = vec![json!({"role":"user"}), json!({"role":"assistant","content":""})];
+    let piece = |seq: u64, piece: V| json!({"type":"writing","chat":"c","seq":seq,"turn":1,"streaming":true,"writing":[1],"calls":[piece]});
+    s.agent_event(&piece(1, json!({"i":0,"tool":"write","path":"a.rs","text":"fn "})));
+    s.agent_event(&piece(2, json!({"i":0,"text":"main"})));
+    let file = json!([{"turn":1,"calls":[{"tool":"write","path":"a.rs","text":"fn main"}]}]);
+    assert_eq!(s.chat.writing.read(), file);
+    s.agent_event(&piece(2, json!({"i":0,"text":"again"})));
+    assert!(s.outbox.is_empty());
+    s.agent_event(&piece(3, json!({"i":4,"text":"lost"})));
+    assert_eq!(s.outbox.len(), 1);
+    let read = s.outbox.remove(0);
+    assert_eq!(read["args"][1], "/a/v1/chats/c");
+    // the chat as it is read holds the file so far; the event that brings the call takes it away
+    let turns = s.chat.turns.clone();
+    let chat = json!({"id":"c","turns":turns,"writing":file,"streaming":true,"seq":5});
+    s.receive(json!({"id":read["id"],"reply":{"ok":true,"value":chat}}));
+    assert_eq!(s.chat.writing.read(), file);
+    let turn = |seq: u64, turn: V| json!({"type":"turns","chat":"c","seq":seq,"streaming":true,"from":1,"len":2,"turns":[turn]});
+    let mut still = turn(6, json!({"role":"assistant","content":"","stats":"9 tokens"}));
+    still["writing"] = json!([1]);
+    s.agent_event(&still);
+    assert_eq!(s.chat.writing.read(), file);
+    s.agent_event(&turn(7, json!({"role":"assistant","content":"","tool_calls":[{"id":"w"}]})));
+    assert!(s.chat.writing.is_empty());
+    // the file of a chat that is not open changes nothing here
+    s.outbox.clear();
+    s.agent_event(&json!({"type":"writing","chat":"d","seq":9,"turn":1,"streaming":true,"writing":[1],"calls":[]}));
+    assert!(s.outbox.is_empty() && s.chat.writing.is_empty());
+}
+#[test]
 fn held_tools_include_workers_and_never_answer_twice() {
     let mut s = State::default();
     s.chat.id = "c".into();
