@@ -49,6 +49,7 @@ mod streaming;
 mod transcript;
 mod uninstall_view;
 mod welcome;
+mod work_view;
 mod wrapped;
 mod writing_view;
 use basalt_desktop::{
@@ -520,6 +521,7 @@ impl Desktop {
         self.frame_pending = false;
         self.changes += 1;
         self.observe_streams(cx);
+        self.begin_work();
         for (index, clock) in self.thought_clocks.iter_mut().enumerate() {
             clock.observe(&mut self.s, index == 1);
         }
@@ -874,5 +876,7 @@ mod sidebar_tests;
 mod stream_tests;
 #[cfg(test)]
 mod window_tests;
+#[cfg(test)]
+mod work_tests;
 #[cfg(test)]
 mod writing_tests;
