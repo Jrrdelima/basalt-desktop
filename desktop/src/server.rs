@@ -145,9 +145,14 @@ impl State {
                         s.server = v;
                     }
                 }
-                // The engine's reason is a list of its flags; the person is told in words where to read it.
-                Err(_) if loading.is_some() => s.error = load_failed(loading.as_deref().unwrap_or_default()),
-                Err(e) => s.error = e,
+                // The engine's reason is a list of its flags; the person is told in words where to read it. Any other
+                // error (no connection, a refusal by the Manager) is not in the log and is shown as it is.
+                Err(e) => {
+                    s.error = match &loading {
+                        Some(id) if e.contains(" did not load: ") => load_failed(id),
+                        _ => e,
+                    }
+                }
                 _ => {}
             }
             s.drive_model();
@@ -365,6 +370,17 @@ mod tests {
         s.receive(json!({"id":s.outbox[0]["id"],"reply":{"ok":false,"error":reason}}));
         assert_eq!(s.error, "gemma did not load. The Log on the Engine page says why.");
         assert!(!s.error.contains("--"));
+    }
+    #[test]
+    fn a_load_that_never_reached_the_engine_keeps_its_own_reason() {
+        for reason in ["the engine is not running: start it from the Engine page", "The Manager disconnected."] {
+            let mut s = State::default();
+            s.server = json!({"state":"running"});
+            s.frame = json!({"models":[{"id":"gemma","status":{"value":"unloaded"}}]});
+            s.ask_engine_for("load", Some("gemma"));
+            s.receive(json!({"id":s.outbox[0]["id"],"reply":{"ok":false,"error":reason}}));
+            assert_eq!(s.error, reason);
+        }
     }
     #[test]
     fn config_validation_is_tied_to_exact_draft() {
