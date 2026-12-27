@@ -10,13 +10,13 @@ fn message_action(name: &'static str) -> Div {
         .size(px(28.))
         .justify_center()
         .rounded(px(7.))
-        .text_color(rgb(0x5f6268))
+        .text_color(rgb(0x6c6f76))
         .hover(|d| d.bg(rgb(CARD)).text_color(rgb(0xe9eaec)))
         .group("message-action")
         .child(
             icon(name)
                 .size(px(16.))
-                .text_color(rgb(0x5f6268))
+                .text_color(rgb(0x6c6f76))
                 .group_hover("message-action", |d| d.text_color(rgb(0xe9eaec))),
         )
 }
@@ -31,7 +31,7 @@ fn composer_submit(cx: &Cx, salty: bool, ready: bool, streaming: bool) -> AnyEle
     } else if ready {
         ("up", 0x111111, ACCENT)
     } else {
-        ("up", 0x74777e, 0x1e1f23)
+        ("up", 0x84878e, 0x1e1f23)
     };
     let face = row()
         .size(px(32.))
@@ -75,7 +75,7 @@ fn effort_copy(id: &str) -> (String, &'static str) {
 }
 
 fn composer_trigger(symbol: &'static str, title: &str) -> Div {
-    composer_button(symbol, title, if title.is_empty() { 0x5f6268 } else { SOFT })
+    composer_button(symbol, title, if title.is_empty() { 0x6c6f76 } else { SOFT })
 }
 fn composer_button(symbol: &'static str, title: &str, ink: u32) -> Div {
     let add = title.is_empty();
@@ -471,7 +471,7 @@ impl Desktop {
                                     d.child(label(
                                         if s.field(key).is_empty() { s.message_hint() } else { s.field(key).into() },
                                         15.,
-                                        0x74777e,
+                                        0x84878e,
                                     ))
                                 })
                                 .when(!blocked, |d| d.child(self.inputs[key].clone())),
@@ -531,7 +531,7 @@ impl Desktop {
         let (symbol, ink, next, tip) = if on {
             ("bulb", SOFT, "off", "Turn thinking off")
         } else {
-            ("bulb-off", 0x74777e, "on", "Turn thinking on")
+            ("bulb-off", 0x84878e, "on", "Turn thinking on")
         };
         let keyboard = self.sidebar_keys.keyboard;
         let button = action(cx, "think", composer_button(symbol, "Thinking", ink), move |s| {

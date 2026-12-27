@@ -173,7 +173,7 @@ pub fn loading() -> impl IntoElement {
 }
 
 pub fn outline_hexagon(width: f32, height: f32) -> impl IntoElement {
-    draw_hexagon(width, height, true, Some(0x5f6268))
+    draw_hexagon(width, height, true, Some(0x6c6f76))
 }
 /// The status mark: a filled pointy-top hex at the one standard size, never a dot.
 pub fn status_hexagon(color: u32) -> impl IntoElement {

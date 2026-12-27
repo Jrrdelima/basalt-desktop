@@ -1,7 +1,7 @@
 use super::{shell::*, *};
 use base64::{Engine, engine::general_purpose::STANDARD};
 
-const DIM: u32 = 0x74777e;
+const DIM: u32 = 0x84878e;
 
 pub fn panel_width(compact: bool) -> f32 {
     if compact { 360. } else { 400. }

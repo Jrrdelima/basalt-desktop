@@ -3,8 +3,8 @@ use Page::*;
 use basalt_desktop::groups::{Mark, Row};
 
 const INK: u32 = 0xe9eaec;
-const DIM: u32 = 0x74777e;
-const ICON: u32 = 0x5f6268;
+const DIM: u32 = 0x84878e;
+pub(super) const ICON: u32 = 0x6c6f76;
 const SELECTED: u32 = 0x1e1f23;
 const SIDEBAR_INSET: f32 = 10.;
 /// A row of the list with the gap above it.

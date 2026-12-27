@@ -171,7 +171,7 @@ impl Layout {
             if input.read_only && pos.y + height >= self.bounds.top() {
                 let value: SharedString = (index + 1).to_string().into();
                 let mut run = window.text_style().to_run(value.len());
-                run.color = rgb(0x74777e).into();
+                run.color = rgb(0x84878e).into();
                 let number = window.text_system().shape_line(value, px(input.font_size), &[run], None);
                 let _ = number.paint(
                     point(self.bounds.left() - px(14.) - number.width, pos.y),
@@ -248,7 +248,7 @@ impl DisplayText {
         let value = from.placeholder.clone().unwrap_or_else(|| input.text().to_owned().into());
         let mut run = TextRun { len: value.len(), ..from.run.clone() };
         if from.placeholder.is_some() {
-            run.color = rgb(0x74777e).into();
+            run.color = rgb(0x84878e).into();
         }
         let mut runs = vec![];
         if let Some(marked) = &input.buffer.marked {

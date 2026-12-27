@@ -10,8 +10,8 @@ mod places;
 pub(super) use places::Place;
 
 const INK: u32 = 0xe9eaec;
-const DIM: u32 = 0x74777e;
-const ICON: u32 = 0x5f6268;
+const DIM: u32 = 0x84878e;
+const ICON: u32 = 0x6c6f76;
 const WARN: u32 = 0xd9a35a;
 
 #[derive(Default)]

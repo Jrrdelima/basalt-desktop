@@ -14,8 +14,8 @@ use basalt_desktop::{
 };
 
 const INK: u32 = 0xe9eaec;
-const DIM: u32 = 0x74777e;
-const ICON: u32 = 0x5f6268;
+const DIM: u32 = 0x84878e;
+const ICON: u32 = 0x6c6f76;
 const CARD2: u32 = 0x1e1f23;
 
 /// A plan in the Models list's words, and where its experts past the cards are.

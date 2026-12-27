@@ -144,7 +144,7 @@ pub fn menu_option(symbol: &'static str, title: impl Into<SharedString>, hint: &
         .rounded(px(8.))
         .when(selected, |d| d.bg(rgb(HOVER)))
         .hover(|d| d.bg(rgb(HOVER)))
-        .child(icon(symbol).mt(px(2.)).size(px(16.)).text_color(rgb(0x74777e)))
+        .child(icon(symbol).mt(px(2.)).size(px(16.)).text_color(rgb(0x84878e)))
         .child(
             col()
                 .min_w_0()

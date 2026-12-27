@@ -201,7 +201,7 @@ impl Desktop {
                 row()
                     .pt(px(2.))
                     .gap(px(7.))
-                    .child(steps::status_hexagon(if e.running { GREEN } else { 0x5f6268 }))
+                    .child(steps::status_hexagon(if e.running { GREEN } else { 0x6c6f76 }))
                     .child(word(if e.running { "Running" } else { "Stopped" }, 13., SOFT)),
             );
         let ctx = row()

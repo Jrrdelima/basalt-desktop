@@ -171,7 +171,7 @@ fn waiting_label() -> Div {
 fn arrow(open: bool) -> Svg {
     icon("chev")
         .size(px(14.))
-        .text_color(rgb(0x5f6268))
+        .text_color(rgb(0x6c6f76))
         .when(open, |i| i.with_transformation(Transformation::rotate(radians(std::f32::consts::FRAC_PI_2))))
 }
 fn title_line(verb: String, target: String, font_size: f32) -> Div {
@@ -198,7 +198,7 @@ fn row_label(step: Step, salty: bool, open: bool, can: bool) -> Div {
     let pad = if salty { 8. } else { 10. };
     let size = if salty { 13. } else { 14. };
     let height = if salty { 28.15 } else { 33.7 };
-    let color = if step.meta == "error" { RED } else { 0x74777e };
+    let color = if step.meta == "error" { RED } else { 0x84878e };
     row()
         .group("activity")
         .ml(px(-pad))
@@ -210,7 +210,7 @@ fn row_label(step: Step, salty: bool, open: bool, can: bool) -> Div {
         .rounded(px(8.))
         .when(can, |d| d.hover(|d| d.bg(rgb(CARD))))
         .when(step.running, |d| d.child(steps::spinner()))
-        .when(!step.running, |d| d.child(icon(step.symbol).size(px(16.)).text_color(rgb(0x5f6268))))
+        .when(!step.running, |d| d.child(icon(step.symbol).size(px(16.)).text_color(rgb(0x6c6f76))))
         .child(title_line(step.verb, step.target, size).flex_1())
         .child(label(step.meta, 13., color).line_height(px(20.15)).flex_none().max_w(relative(0.45)).truncate())
         .child(arrow(open).when(!can, |d| d.opacity(0.)))
@@ -233,7 +233,7 @@ fn thought_text(id: &str, thought: &str, nested: bool, stream: &streaming::Strea
         .overflow_y_scroll()
         .track_scroll(&stream.opened(id))
         .when(nested, |d| d.pl(px(26.)).pt(px(2.)))
-        .child(label(thought.to_owned(), 14., 0x74777e).line_height(px(21.7)))
+        .child(label(thought.to_owned(), 14., 0x84878e).line_height(px(21.7)))
 }
 
 #[derive(Default)]
@@ -515,7 +515,7 @@ impl Desktop {
             if asking {
                 line = line
                     .child(waiting_label())
-                    .child(label(count(steps, "step"), 13., 0x74777e).flex_none())
+                    .child(label(count(steps, "step"), 13., 0x84878e).flex_none())
                     .child(arrow(open));
             } else if active {
                 if running.is_some() {
@@ -531,7 +531,7 @@ impl Desktop {
                             .line_height(px(20.15))
                             .group_hover("activity", |d| d.text_color(rgb(0xe9eaec)))
                     })
-                    .when(!only, |d| d.child(label(count(steps, "step"), 13., 0x74777e).flex_none()))
+                    .when(!only, |d| d.child(label(count(steps, "step"), 13., 0x84878e).flex_none()))
                     .child(arrow(open));
             } else {
                 let title = if reply.fold.iter().any(|x| matches!(x, Item::Step(..))) {
@@ -620,7 +620,7 @@ impl Desktop {
                 .child(self.turn(salty, first + i, range.end, width, cx))
                 .children(cards)
                 .when(salty && !live && !meta.is_empty(), |d| {
-                    d.child(label(meta.join(" · "), 13., 0x74777e).mt(px(12.)).line_height(px(20.15)))
+                    d.child(label(meta.join(" · "), 13., 0x84878e).mt(px(12.)).line_height(px(20.15)))
                 })
                 .when(salty && first == 1, |d| d.measure("salty-answer", cx));
             d = d.child(answer);

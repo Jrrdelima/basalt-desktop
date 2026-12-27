@@ -8,7 +8,7 @@ pub(super) use editor::highlight;
 pub(super) use numbers::is_number;
 
 const INK: u32 = 0xe9eaec;
-const DIM: u32 = 0x74777e;
+const DIM: u32 = 0x84878e;
 const SELECTED: u32 = 0x1e1f23;
 fn date(v: &V) -> String {
     let Some(d) = v.as_i64().and_then(|t| Local.timestamp_opt(t, 0).single()) else { return "Unknown".into() };
@@ -603,7 +603,7 @@ fn support(cx: &Cx) -> Div {
                 icon(symbol)
                     .size(px(18.))
                     .mb(px(8.))
-                    .text_color(rgb(0x5f6268))
+                    .text_color(rgb(0x6c6f76))
                     .group_hover(symbol, |d| d.text_color(rgb(ACCENT))),
             )
             .child(pages::line_name(title))

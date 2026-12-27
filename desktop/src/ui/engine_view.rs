@@ -15,7 +15,7 @@ pub(super) use models::{display_name, model_status, status_color};
 pub(super) use readouts::{request_info, slot_info};
 mod versions;
 const INK: u32 = 0xe9eaec;
-const DIM: u32 = 0x74777e;
+const DIM: u32 = 0x84878e;
 const SELECTED: u32 = 0x1e1f23;
 const WARN: u32 = 0xd9a35a;
 

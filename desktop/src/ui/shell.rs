@@ -158,7 +158,7 @@ pub(super) fn diff_line(line: &str) -> Div {
     } else if line.starts_with('-') {
         (RED, 0xe0786c14)
     } else if line.starts_with("@@") {
-        (0x74777e, 0)
+        (0x84878e, 0)
     } else {
         (SOFT, 0)
     };
@@ -240,7 +240,7 @@ impl Desktop {
             })
             .when(!folder.is_empty(), |d| {
                 d.child(
-                    label(folder.to_owned(), 15., 0x74777e).line_height(px(19.5)).measure("chat-folder", cx).truncate(),
+                    label(folder.to_owned(), 15., 0x84878e).line_height(px(19.5)).measure("chat-folder", cx).truncate(),
                 )
             });
         let bar = drag()
@@ -534,12 +534,12 @@ fn counted_panel_tool(
         .child(
             icon(symbol)
                 .size(px(20.))
-                .text_color(rgb(if active { 0xe9eaec } else { 0x5f6268 }))
+                .text_color(rgb(if active { 0xe9eaec } else { 0x6c6f76 }))
                 .group_hover("panel-button", |d| d.text_color(rgb(0xe9eaec))),
         );
     let body = body.when(count > 0, |d| {
         d.child(
-            label(count.to_string(), 13., if active { 0xe9eaec } else { 0x5f6268 })
+            label(count.to_string(), 13., if active { 0xe9eaec } else { 0x6c6f76 })
                 .group_hover("panel-button", |d| d.text_color(rgb(0xe9eaec))),
         )
     });
@@ -565,5 +565,31 @@ mod one_line_tests {
             "cargo build \\ --release cargo test"
         );
         assert_eq!(super::one_line("plain"), "plain");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{fields_view::DIM, sidebar::ICON};
+    /// The contrast of two colours as WCAG counts it, from 1 to 21.
+    fn contrast(a: u32, b: u32) -> f64 {
+        let light = |c: u32| {
+            [(16, 0.2126), (8, 0.7152), (0, 0.0722)]
+                .iter()
+                .map(|(shift, weight)| {
+                    let v = f64::from(c >> shift & 0xff) / 255.;
+                    weight * if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+                })
+                .sum::<f64>()
+        };
+        let (a, b) = (light(a), light(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+    #[test]
+    fn quiet_text_and_icons_can_be_read_on_every_surface() {
+        for surface in [0x0f1011, 0x141517, 0x18191c, 0x1e1f23] {
+            assert!(contrast(DIM, surface) >= 4.5, "text on {surface:06x}: {}", contrast(DIM, surface));
+            assert!(contrast(ICON, surface) >= 3., "icons on {surface:06x}: {}", contrast(ICON, surface));
+        }
     }
 }

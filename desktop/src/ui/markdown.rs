@@ -725,7 +725,7 @@ fn card(id: String, code: Rc<Code>, inside: Option<(&rows::Heights, f32)>, cx: &
         .py(px(8.))
         .bg(rgb(0x1c1d20))
         .when(code.config.is_some(), |d| d.measure("config-actions", cx))
-        .child(label(code.lang.clone(), 12.5, 0x74777e).font_family("Geist Mono").min_w_0().flex_1().truncate())
+        .child(label(code.lang.clone(), 12.5, 0x84878e).font_family("Geist Mono").min_w_0().flex_1().truncate())
         .child(div().flex_none().child(copy).when(code.config.is_some(), |d| d.measure("config-copy", cx)))
         .when_some(title, |d, title| {
             d.child(action(
