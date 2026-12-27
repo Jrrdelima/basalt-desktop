@@ -10,11 +10,14 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agents::Agent;
 use crate::app::App;
-use crate::compact::{shorten, summarize_if_needed, used_tokens};
+use crate::compact::{used_tokens, Head};
 use crate::model::Endpoint;
+use crate::repeat::Repeats;
+use crate::retry::Fail;
+use crate::room::Room;
 use crate::sent::outgoing;
 use crate::settings::Settings;
-use crate::stream::{stream, Fail};
+use crate::stream::stream;
 use crate::turns::Turns;
 
 /// The model a conversation talks to and how: resolved by the app for each question.
@@ -80,8 +83,6 @@ pub struct Ctx {
     pub waiting: Mutex<std::collections::HashMap<String, oneshot::Sender<Decision>>>,
     /// The engine request streaming now, by the `x-client-request-id` it was sent with: what Answer now names.
     pub request: Mutex<Option<String>>,
-    /// A summary of the older turns failed during this question: the rounds after it do not ask again.
-    pub summary_failed: std::sync::atomic::AtomicBool,
 }
 
 impl Ctx {
@@ -94,7 +95,6 @@ impl Ctx {
             cancel: CancellationToken::new(),
             waiting: Default::default(),
             request: Default::default(),
-            summary_failed: Default::default(),
         })
     }
 
@@ -137,7 +137,7 @@ pub enum Outcome {
 type Boxed<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// The tool loop: stream a round; while it ends in tool calls, run them and ask again, at most the agent's rounds.
-/// `main` is the chat itself (it compacts and measures speed); a subagent's turns are its own.
+/// `main` is the chat itself; a subagent's turns are its own.
 pub fn run<'a>(ctx: &'a Arc<Ctx>, turns: &'a Arc<Turns>, agent: Option<&'a Agent>, main: bool) -> Boxed<'a, Outcome> {
     Box::pin(async move {
         // Salty reads the live state at the start of each question; the block is rebuilt per question, never stacked,
@@ -154,29 +154,46 @@ pub fn run<'a>(ctx: &'a Arc<Ctx>, turns: &'a Arc<Turns>, agent: Option<&'a Agent
             Some((st, a)) => (Some(st), Some(a)),
             None => (None, agent),
         };
-        for round in 0.. {
-            if main {
-                if shorten(turns, ctx.model.max_context) > 0 {
-                    // the shortened results show in the next round's count, which decides on a summary
-                    turns.flush();
-                } else {
-                    summarize_if_needed(ctx, turns, agent, state.map(String::as_str)).await;
-                }
+        let head = Head { agent, state: state.map(String::as_str) };
+        let (mut room, mut repeats, mut round) = (Room::new(ctx.model.max_context), Repeats::default(), 0);
+        loop {
+            if room.make(ctx, turns, head).await {
+                repeats.reset();
             }
-            let m = turns.push(json!({"role": "assistant", "content": "", "reasoning": ""}));
+            let mut m = turns.push(json!({"role": "assistant", "content": "", "reasoning": ""}));
             turns.flush();
             let last = agent.is_some_and(|a| a.max_rounds > 0 && round >= a.max_rounds);
-            let mut sent = turns.read(|t| outgoing(&t[..m], agent, state.map(String::as_str)));
+            let mut sent = turns.read(|t| outgoing(&t[..m], head.agent, head.state));
             if let (Some(a), true) = (agent, last) {
                 sent.push(json!({"role": "system", "content": a.last_round}));
             }
             let (mut calls, mut error, mut ended) = (vec![], None, None);
-            match stream(ctx, turns, m, agent.filter(|_| !last), sent).await {
+            let reply = stream(ctx, turns, m, agent.filter(|_| !last), sent).await;
+            let too_long = match &reply {
+                Err(Fail::TooLong { prompt, context, .. }) => Some((*prompt, *context)),
+                Ok(r) if r.finish == "length" => turns.read(|t| filled(&t[m], room.context)),
+                _ => None,
+            };
+            if let Some((prompt, context)) = too_long {
+                let half = turns.read(|t| t[m].clone());
+                turns.truncate(m);
+                if room.refused(ctx, turns, head, prompt, context).await {
+                    repeats.reset();
+                    continue;
+                }
+                m = turns.push(half);
+            }
+            match reply {
                 Err(Fail::Aborted) => ended = Some(Outcome::Stopped),
-                Err(Fail::Error(e)) => (error, ended) = (Some(e), Some(Outcome::Stopped)),
+                Err(Fail::TooLong { .. }) if ctx.cancel.is_cancelled() => ended = Some(Outcome::Stopped),
+                Err(Fail::Error(e) | Fail::TooLong { said: e, .. }) => {
+                    (error, ended) = (Some(e), Some(Outcome::Stopped))
+                }
+                // `stream` tries these again itself
+                Err(Fail::Again(a)) => (error, ended) = (Some(a.said), Some(Outcome::Stopped)),
                 Ok(r) if r.finish == "length" => {
                     let used = turns.read(|t| used_tokens(&t[m..=m]));
-                    (error, ended) = (Some(no_room(used, ctx.model.max_context).into()), Some(Outcome::Capped));
+                    (error, ended) = (Some(no_room(used, room.context).into()), Some(Outcome::Capped));
                 }
                 Ok(r) => match agent.filter(|_| r.finish == "tool_calls" && !r.calls.is_empty()) {
                     None => ended = Some(Outcome::Done),
@@ -200,13 +217,23 @@ pub fn run<'a>(ctx: &'a Arc<Ctx>, turns: &'a Arc<Turns>, agent: Option<&'a Agent
                 }
             });
             let (Some(agent), None) = (agent, &ended) else { return ended.unwrap_or(Outcome::Done) };
-            if let Err(e) = call_tools(ctx, turns, agent, &calls).await {
+            room.fits();
+            let max = crate::size::per_result(room.context, calls.len());
+            if let Err(e) = call_tools(ctx, turns, agent, &calls, max, &mut repeats).await {
                 turns.edit(m, |t| t["error"] = json!(format!("Could not save this chat. {e}")));
                 return Outcome::Stopped;
             }
+            round += 1;
         }
-        unreachable!()
     })
+}
+
+/// The prompt a reply came after, when the reply `t` filled the context to its end and the prompt had most of it: with a
+/// shorter one it has room to finish.
+fn filled(t: &Value, context: u64) -> Option<(u64, u64)> {
+    let prompt = t["usage"]["prompt"].as_u64()?;
+    let full = context > 0 && used_tokens(std::slice::from_ref(t)) >= context - context / 100;
+    (full && prompt * 2 > context).then_some((prompt, context))
 }
 
 /// Why a reply ended at its length: the chat is full, or the model's own limit for one reply.
@@ -219,8 +246,16 @@ fn no_room(used: u64, limit: u64) -> &'static str {
 }
 
 /// Run a round's calls, each on a tool turn of its own: neighbouring calls the agent marks parallel together, the rest
-/// one at a time, in order. The chat is saved after each batch; when it cannot be, the calls left are not run.
-async fn call_tools(ctx: &Arc<Ctx>, turns: &Arc<Turns>, agent: &Agent, calls: &[Value]) -> Result<(), String> {
+/// one at a time, in order. Each result takes at most `max` bytes. The chat is saved after each batch; when it cannot
+/// be, the calls left are not run.
+async fn call_tools(
+    ctx: &Arc<Ctx>,
+    turns: &Arc<Turns>,
+    agent: &Agent,
+    calls: &[Value],
+    max: usize,
+    repeats: &mut Repeats,
+) -> Result<(), String> {
     let mut i = 0;
     while i < calls.len() {
         let mut j = i + 1;
@@ -234,12 +269,18 @@ async fn call_tools(ctx: &Arc<Ctx>, turns: &Arc<Turns>, agent: &Agent, calls: &[
             .map(|c| (c, turns.push(json!({"role": "tool", "tool_call_id": c["id"], "content": ""}))))
             .collect();
         turns.flush();
-        futures_util::future::join_all(batch.into_iter().map(|(c, t)| async move {
-            let out = crate::tools::exec(ctx, agent, c, turns, t).await.unwrap_or_else(|e| format!("Error: {e}"));
+        let results = futures_util::future::join_all(batch.iter().map(|&(c, t)| async move {
+            let out = crate::tools::exec(ctx, agent, c, turns, t, max).await.unwrap_or_else(|e| format!("Error: {e}"));
             turns.edit(t, |x| x["content"] = json!(out));
             turns.flush();
+            out
         }))
         .await;
+        for ((c, t), out) in batch.into_iter().zip(results) {
+            if let Some(note) = repeats.see(c, &out) {
+                turns.edit(t, |x| x["content"] = json!(format!("{out}\n{note}")));
+            }
+        }
         turns.checkpoint(&ctx.app)?;
         i = j;
     }

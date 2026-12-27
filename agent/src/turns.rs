@@ -26,6 +26,8 @@ pub struct Turns {
     seq: AtomicU64,
     /// Whether a reply runs, as the last status event said.
     live: AtomicBool,
+    /// Counts the changes, for who looks now and then whether there were any.
+    changes: AtomicU64,
 }
 
 /// How much of a step's result a task turn keeps for the screen: the full text stays with the subagent.
@@ -97,6 +99,7 @@ impl Turns {
             follow: None,
             seq: AtomicU64::new(0),
             live: AtomicBool::new(false),
+            changes: AtomicU64::new(0),
         })
     }
 
@@ -110,6 +113,7 @@ impl Turns {
             follow: Some((parent.clone(), at)),
             seq: AtomicU64::new(0),
             live: AtomicBool::new(false),
+            changes: AtomicU64::new(0),
         })
     }
 
@@ -123,6 +127,20 @@ impl Turns {
             return app.save(&session);
         }
         Ok(())
+    }
+
+    /// The chat these turns belong to, a subagent's through its parent; empty in a test without one.
+    pub fn chat(&self) -> String {
+        match (&self.follow, &self.emit) {
+            (Some((parent, _)), _) => parent.chat(),
+            (None, Some((_, id))) => id.clone(),
+            (None, None) => String::new(),
+        }
+    }
+
+    /// How often the turns changed.
+    pub fn changes(&self) -> u64 {
+        self.changes.load(Ordering::SeqCst)
     }
 
     pub fn snapshot(&self) -> Vec<Value> {
@@ -201,7 +219,7 @@ impl Turns {
     }
 
     /// Change every turn (compaction); marks the first one that did.
-    pub fn each(self: &Arc<Self>, f: impl Fn(usize, &mut Value) -> bool) {
+    pub fn each(self: &Arc<Self>, mut f: impl FnMut(usize, &mut Value) -> bool) {
         let mut first = None;
         for (i, t) in self.v.lock().unwrap().iter_mut().enumerate() {
             if f(i, t) && first.is_none() {
@@ -214,11 +232,22 @@ impl Turns {
     }
 
     fn touch(self: &Arc<Self>, i: usize) {
+        self.changes.fetch_add(1, Ordering::SeqCst);
         if let Some((parent, at)) = &self.follow {
-            let steps = json!(steps_of(&self.v.lock().unwrap()));
+            let (steps, retry) = {
+                let v = self.v.lock().unwrap();
+                let retry = v.last().map_or(Value::Null, |t| t["retry"].clone());
+                (json!(steps_of(&v)), if retry["waiting"] == true { retry } else { Value::Null })
+            };
             parent.edit(*at, |t| {
                 if t["steps"] != steps {
                     t["steps"] = steps;
+                }
+                // why the subagent waits shows on its step
+                if !retry.is_null() {
+                    t["retry"] = retry;
+                } else if let Some(o) = t.as_object_mut() {
+                    o.remove("retry");
                 }
             });
         }

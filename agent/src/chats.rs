@@ -75,7 +75,8 @@ impl ChatStore {
         Ok(ChatStore { dir, cache: Mutex::new(HashMap::new()) })
     }
 
-    fn file(&self, id: &str) -> Result<PathBuf, String> {
+    /// The chat's file, which may not exist.
+    pub fn path(&self, id: &str) -> Result<PathBuf, String> {
         if !valid_id(id) {
             return Err(format!("not a chat id: {id}"));
         }
@@ -160,7 +161,7 @@ impl ChatStore {
     }
 
     pub fn get(&self, id: &str) -> Result<Record, String> {
-        let f = self.file(id)?;
+        let f = self.path(id)?;
         let t = std::fs::read_to_string(&f).map_err(|e| format!("{id}: {e}"))?;
         serde_json::from_str(&t).map_err(|e| format!("{}: {e}", f.display()))
     }
@@ -168,16 +169,19 @@ impl ChatStore {
     /// Save a chat, stamping it now.
     pub fn put(&self, mut rec: Record) -> Result<Record, String> {
         rec.updated = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-        let f = self.file(&rec.id)?;
+        let f = self.path(&rec.id)?;
         write_atomic(&f, serde_json::to_string(&rec).map_err(|e| e.to_string())?.as_bytes())?;
         Ok(rec)
     }
 
     pub fn remove(&self, id: &str) -> Result<(), String> {
-        let f = self.file(id)?;
+        let f = self.path(id)?;
         match std::fs::remove_file(&f) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {e}", f.display())),
-            _ => Ok(()),
+            _ => {
+                crate::interrupted::remove(&f);
+                Ok(())
+            }
         }
     }
 }

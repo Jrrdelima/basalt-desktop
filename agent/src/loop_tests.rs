@@ -10,9 +10,9 @@ use serde_json::{json, Value};
 
 use crate::agents;
 use crate::app::App;
-use crate::compact::shorten;
 use crate::model::{Endpoint, CUT_OFF};
 use crate::paths::Paths;
+use crate::room::shorten;
 use crate::runloop::{run, Ctx, Decision, Mode, Model, Outcome, Think};
 use crate::sent::messages;
 use crate::settings::Settings;
@@ -422,10 +422,13 @@ async fn stopping_denies_every_held_call_and_marks_the_turn_stopped() {
 #[tokio::test]
 async fn a_stream_without_done_is_a_cut_off_reply() {
     let cut = frame(json!({"choices": [{"delta": {"content": "par"}}]}));
-    let r = rig(vec![&cut]).await;
+    // it closes every time the reply is asked for again
+    let r = rig(vec![cut.as_str(); 9]).await;
     assert_eq!(run(&r.ctx, &r.turns, None, true).await, Outcome::Stopped);
     let t = r.turns.snapshot();
-    assert_eq!((t[1]["content"].as_str(), t[1]["error"].as_str()), (Some("par"), Some(CUT_OFF)));
+    let said = format!("{CUT_OFF} Tried 6 times.");
+    assert_eq!((t[1]["content"].as_str(), t[1]["error"].as_str()), (Some("par"), Some(said.as_str())));
+    assert_eq!(r.script.lock().unwrap().1.len(), 6);
 }
 
 /// The engine reports a failure after the stream began as an error frame, and ends the stream as usual after it.
@@ -437,15 +440,17 @@ async fn an_error_in_the_middle_of_a_reply_is_shown_and_the_text_before_it_stays
     let call = json!([{"index": 0, "id": "w1", "function": {"name": "run", "arguments": "{\"command\":\"echo hi > ran.txt\"}"}}]);
     let call = frame(json!({"choices": [{"delta": {"tool_calls": call}}]}));
     for (before, content, said) in [
-        (text, "Half a sent", format!("The reply was cut off: {died}.")),
-        (String::new(), "", format!("The engine could not answer: {died}.")),
-        (call, "", format!("The engine could not answer: {died}.")),
+        (text, "Half a sent", "The reply was cut off: the engine stopped (exit code -9). Tried 3 times."),
+        (String::new(), "", "The engine could not answer: the engine stopped (exit code -9). Tried 3 times."),
+        (call, "", "The engine could not answer: the engine stopped (exit code -9). Tried 3 times."),
     ] {
-        let r = rig(vec![&(before + &error)]).await;
+        // it dies each time the reply is asked for again
+        let reply = before + &error;
+        let r = rig(vec![reply.as_str(); 3]).await;
         let agent = work_agent(&r);
         assert_eq!(run(&r.ctx, &r.turns, Some(&agent), true).await, Outcome::Stopped);
         let t = r.turns.snapshot();
-        assert_eq!((t[1]["content"].as_str(), t[1]["error"].as_str()), (Some(content), Some(said.as_str())));
+        assert_eq!((t[1]["content"].as_str(), t[1]["error"].as_str()), (Some(content), Some(said)));
         assert_eq!(t.len(), 2, "no tool runs from a reply that failed");
         assert!(!r.dir.path().join("ran.txt").exists());
     }
@@ -530,13 +535,14 @@ async fn compaction_shortens_old_results_once_the_context_fills() {
         ],
         None,
     );
-    assert_eq!(shorten(&turns, 10_000), 0);
-    assert_eq!(shorten(&turns, 1000), 1);
+    let app = rig(vec![]).await.app;
+    assert_eq!(shorten(&app, &turns, 10_000), 0);
+    assert_eq!(shorten(&app, &turns, 1000), 1);
     let t = turns.snapshot();
     assert_eq!(t[2]["compacted"], true);
     assert!(t[2]["content"].as_str().unwrap().ends_with("call the tool again for the rest]"));
     assert_eq!(t[4]["content"].as_str().unwrap().len(), 2000);
-    assert_eq!(shorten(&turns, 1000), 0);
+    assert_eq!(shorten(&app, &turns, 1000), 0);
 }
 
 #[test]
@@ -552,23 +558,24 @@ fn a_question_goes_with_its_files_as_fenced_text_and_image_parts() {
 
 #[test]
 fn results_read_as_the_model_and_the_row_expect() {
+    const MAX: usize = 64 << 10;
     use crate::results::describe;
     assert_eq!(
-        describe("search", &json!({"hits": [{"path": "a.ts", "line": 3, "text": "legend"}]})),
+        describe("search", &json!({"hits": [{"path": "a.ts", "line": 3, "text": "legend"}]}), MAX),
         ("a.ts:3: legend".into(), "1 match".into())
     );
-    assert_eq!(describe("run", &json!({"exit": 0, "seconds": 4.21, "output": "ok"})).1, "exit 0");
-    assert!(describe("run", &json!({"exit": null, "stopped": true, "seconds": 3, "output": ""}))
+    assert_eq!(describe("run", &json!({"exit": 0, "seconds": 4.21, "output": "ok"}), MAX).1, "exit 0");
+    assert!(describe("run", &json!({"exit": null, "stopped": true, "seconds": 3, "output": ""}), MAX)
         .0
         .starts_with("stopped by the user"));
-    assert!(describe("run", &json!({"exit": null, "timed_out": true, "seconds": 300, "output": ""}))
+    assert!(describe("run", &json!({"exit": null, "timed_out": true, "seconds": 300, "output": ""}), MAX)
         .0
         .starts_with("stopped at the time limit"));
     assert_eq!(
-        describe("read", &json!({"path": "a.ts", "from": 2, "lines": 2, "total": 9, "text": "2\tb\n3\tc"})).0,
+        describe("read", &json!({"path": "a.ts", "from": 2, "lines": 2, "total": 9, "text": "2\tb\n3\tc"}), MAX).0,
         "a.ts lines 2-3 of 9\n2\tb\n3\tc"
     );
-    assert_eq!(describe("list", &json!({"entries": []})).0, "Empty.");
+    assert_eq!(describe("list", &json!({"entries": []}), MAX).0, "Empty.");
 }
 
 #[test]
@@ -677,7 +684,7 @@ async fn the_api_runs_a_chat_end_to_end() {
     assert_eq!(c.get(format!("{base}/a/v1/hello")).send().await.unwrap().status(), 401);
     // the agent says where it starts shortening old tool results, for the composer's context ring
     let hello: Value = call(reqwest::Method::GET, "/a/v1/hello").send().await.unwrap().json().await.unwrap();
-    assert_eq!(hello["compact_at"], json!(crate::compact::SHORTEN_AT));
+    assert_eq!(hello["compact_at"], json!(crate::room::SHORTEN_AT));
 
     let made: Value =
         call(reqwest::Method::POST, "/a/v1/chats").json(&json!({})).send().await.unwrap().json().await.unwrap();
@@ -1149,8 +1156,9 @@ async fn a_viewed_image_goes_to_the_model_in_its_tool_result() {
     assert_eq!(parts[1]["image_url"]["url"], t[2]["image"]);
 }
 
-#[test]
-fn an_old_image_result_is_shortened_to_its_line_and_its_picture_is_not_sent_again() {
+#[tokio::test]
+async fn an_old_image_result_is_shortened_to_its_line_and_its_picture_is_not_sent_again() {
+    let app = rig(vec![]).await.app;
     let turns = Turns::new(
         vec![
             json!({"role": "user", "content": "q1"}),
@@ -1165,14 +1173,14 @@ fn an_old_image_result_is_shortened_to_its_line_and_its_picture_is_not_sent_agai
     let a = agents::work(&f, "box", true, &Settings::default());
     let before = turns.read(|t| messages(t, Some(&a)));
     assert_eq!(before.iter().filter(|m| m["role"] == "tool" && m["content"].is_array()).count(), 1);
-    assert_eq!(shorten(&turns, 1000), 1);
+    assert_eq!(shorten(&app, &turns, 1000), 1);
     let t = turns.snapshot();
     assert_eq!(t[2]["compacted"], true);
     assert!(t[2]["content"].as_str().unwrap().starts_with("Image shown earlier: p.png (4\u{d7}4)"));
     assert_eq!(t[2]["image"], "data:image/png;base64,AAA", "the step on screen keeps its thumbnail");
     let after = turns.read(|t| messages(t, Some(&a)));
     assert!(after.iter().all(|m| !m["content"].is_array()), "the picture is gone from what is sent");
-    assert_eq!(shorten(&turns, 1000), 0);
+    assert_eq!(shorten(&app, &turns, 1000), 0);
 }
 
 /// The check set's "Can Qwen 4 use images?": the docs name the vision setting and its dynamic mode, and the live state

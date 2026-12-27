@@ -21,6 +21,7 @@ use basalt_common::attach::{ENGINE_BODY_MAX, SEND_BODY_MAX};
 use crate::agents::{self, Agent};
 use crate::app::{App, Sess};
 use crate::chats::{self, Record};
+use crate::interrupted::Keeper;
 use crate::model::Endpoint;
 use crate::projects;
 use crate::runloop::{run, Ctx, Decision, Mode, Model, Outcome};
@@ -111,7 +112,7 @@ async fn change_settings(State(app): S, Json(b): Json<Value>) -> R {
 
 async fn hello() -> Json<Value> {
     Json(
-        json!({"product": "basalt-agent", "version": env!("CARGO_PKG_VERSION"), "os": std::env::consts::OS, "arch": std::env::consts::ARCH, "compact_at": crate::compact::SHORTEN_AT, "summarize_at": crate::compact::SUMMARIZE_AT}),
+        json!({"product": "basalt-agent", "version": env!("CARGO_PKG_VERSION"), "os": std::env::consts::OS, "arch": std::env::consts::ARCH, "compact_at": crate::room::SHORTEN_AT, "summarize_at": crate::compact::SUMMARIZE_AT}),
     )
 }
 
@@ -170,6 +171,7 @@ fn view(app: &App, s: &Sess) -> Value {
 
 fn register(app: &App, id: String, rec: Record, ephemeral: bool) -> Arc<Sess> {
     let s = Arc::new(Sess {
+        saved: rec.updated.into(),
         turns: Turns::new(rec.turns, Some((app.events.clone(), id.clone()))),
         id: id.clone(),
         folder: rec.folder.into(),
@@ -182,7 +184,7 @@ fn register(app: &App, id: String, rec: Record, ephemeral: bool) -> Arc<Sess> {
     s
 }
 
-/// The conversation `id`: the open one, else the saved one.
+/// The conversation `id`: the open one, else the saved one, with what a reply left open when the agent died settled.
 fn session(app: &App, id: &str) -> Result<Arc<Sess>, Bad> {
     let _guard = app.chat_io.lock().unwrap();
     if let Some(s) = app.session(id) {
@@ -190,6 +192,17 @@ fn session(app: &App, id: &str) -> Result<Arc<Sess>, Bad> {
     }
     let mut rec = app.chats.get(id).map_err(|e| Bad(StatusCode::NOT_FOUND, e))?;
     rec.folder = projects::placed(&mut app.work.places(), rec.folder);
+    let file = app.chats.path(id)?;
+    if crate::interrupted::settle(&mut rec.turns, rec.updated, &file) {
+        // until it is saved, what the reply left stays beside it
+        match app.chats.put(rec.clone()) {
+            Ok(saved) => {
+                rec = saved;
+                crate::interrupted::remove(&file);
+            }
+            Err(e) => eprintln!("basalt-agent: {e}"),
+        }
+    }
     Ok(register(app, id.to_string(), rec, false))
 }
 
@@ -404,6 +417,7 @@ fn reply(app: &Arc<App>, replies: &mut tokio::task::JoinSet<()>, s: &Arc<Sess>, 
     ctx.set_mode(b.mode);
     s.turns.status(true, false, || *s.running.lock().unwrap() = Some(ctx.clone()));
     let (a, s2) = (app.clone(), s.clone());
+    let keeper = Keeper::start(app, s);
     replies.spawn(async move {
         let started = std::time::Instant::now();
         let out = run(&ctx, &s2.turns, agent.as_ref(), true).await;
@@ -412,7 +426,10 @@ fn reply(app: &Arc<App>, replies: &mut tokio::task::JoinSet<()>, s: &Arc<Sess>, 
             s2.turns.edit(last, |t| t["took"] = json!(started.elapsed().as_secs_f64()));
         }
         s2.turns.flush();
-        let _ = a.save(&s2);
+        let saved = a.save(&s2).is_ok();
+        if let Some(k) = keeper {
+            k.end(saved);
+        }
         let stopped = out == Outcome::Stopped && ctx.cancel.is_cancelled();
         s2.turns.status(false, stopped, || *s2.running.lock().unwrap() = None);
         if out == Outcome::Done || out == Outcome::Capped {

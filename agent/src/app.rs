@@ -1,6 +1,7 @@
 //! The agent's shared state: folders, chats, the conversations that are open, the event channel, and docs.
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
@@ -11,6 +12,7 @@ use futures_util::StreamExt;
 
 use crate::chats::ChatStore;
 use crate::model::{request, Clients, Endpoint};
+use crate::outputs::Outputs;
 use crate::paths::Paths;
 use crate::runloop::Ctx;
 use crate::settings::SettingsStore;
@@ -27,6 +29,8 @@ pub struct Sess {
     /// Chats that are not saved: Salty's.
     pub ephemeral: bool,
     pub running: Mutex<Option<Arc<Ctx>>>,
+    /// The time its file was last saved (`updated` in the file); 0 before the first time.
+    pub saved: AtomicU64,
 }
 
 pub struct App {
@@ -34,6 +38,7 @@ pub struct App {
     pub work: Work,
     pub settings: SettingsStore,
     pub chats: ChatStore,
+    pub outputs: Outputs,
     /// Serialize creating and reloading a chat with its final write or deletion. Taken after `replies`.
     pub chat_io: Mutex<()>,
     pub clients: Clients,
@@ -55,7 +60,10 @@ impl App {
         let settings = SettingsStore::load(paths.settings())?;
         let chats = ChatStore::new(paths.chats())?;
         crate::projects::adopt(&work, &chats);
+        let outputs = Outputs::new(paths.outputs());
+        outputs.sweep(|chat| chats.path(chat).is_ok_and(|f| f.exists()));
         Ok(Arc::new(App {
+            outputs,
             work,
             settings,
             chats,
@@ -201,7 +209,8 @@ impl App {
         if !self.session(&s.id).is_some_and(|active| std::ptr::eq(active.as_ref(), s)) {
             return Ok(());
         }
-        self.chats.put(rec).map(|_| ())
+        s.saved.store(self.chats.put(rec)?.updated, Ordering::SeqCst);
+        Ok(())
     }
 }
 

@@ -67,9 +67,11 @@ fn delete(app: &App, id: &str) -> Result<(), String> {
             app.chats.remove(id)?;
         }
         app.sessions.lock().unwrap().remove(id);
-        return Ok(());
+    } else {
+        app.chats.remove(id)?;
     }
-    app.chats.remove(id)
+    app.outputs.remove(id);
+    Ok(())
 }
 
 pub fn remove_chat(app: &App, id: &str) -> Result<(), String> {

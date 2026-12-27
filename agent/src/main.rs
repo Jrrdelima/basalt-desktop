@@ -8,20 +8,28 @@ mod chats;
 mod compact;
 mod docs;
 mod folders;
+mod interrupted;
 #[cfg(test)]
 mod loop_tests;
 mod model;
+mod outputs;
 mod paths;
 #[cfg(test)]
 mod project_tests;
 mod projects;
+mod repeat;
 mod results;
+mod retry;
+mod room;
 mod runloop;
 mod salty;
 mod sent;
 mod settings;
 #[cfg(test)]
 mod settings_tests;
+mod size;
+#[cfg(test)]
+mod solid_tests;
 mod stream;
 mod title;
 mod tools;

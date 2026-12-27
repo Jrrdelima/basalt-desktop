@@ -1,4 +1,5 @@
-//! One round: the request, and the reply streamed into its turn piece by piece.
+//! One round: the request, and the reply streamed into its turn piece by piece. A reply the engine could not finish is
+//! asked for again on the same turn (`retry` says when and how often).
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -6,14 +7,10 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 
 use crate::agents::Agent;
-use crate::model::{error_text, stream_error, Sse, CUT_OFF};
+use crate::model::Sse;
+use crate::retry::{self, Fail, Tries, Why};
 use crate::runloop::{Ctx, Think};
 use crate::turns::Turns;
-
-pub enum Fail {
-    Aborted,
-    Error(String),
-}
 
 pub struct Round {
     pub finish: String,
@@ -70,13 +67,95 @@ pub fn finish_calls(acc: Vec<Option<(String, String, String)>>) -> Vec<Value> {
         .collect()
 }
 
-/// Stream one round into turn `m`: its text, reasoning, usage and stats; the finish reason and the calls it made.
+/// Clear a turn for the first piece of a reply: what an earlier try left on it is replaced from here on, and the line
+/// about waiting goes, or says that the text was written again after `why`.
+fn begin(t: &mut Value, why: Option<Why>) {
+    let Some(o) = t.as_object_mut() else { return };
+    let had = |k: &str| o.get(k).and_then(Value::as_str).is_some_and(|x| !x.is_empty());
+    let replaced = had("content") || had("reasoning") || o.get("retry").is_some_and(|r| r["replaced"] == true);
+    for k in ["content", "reasoning"] {
+        o.insert(k.into(), json!(""));
+    }
+    for k in ["usage", "stats"] {
+        o.remove(k);
+    }
+    let n = o.remove("retry").map_or(Value::Null, |r| r["n"].clone());
+    if let Some(why) = why.filter(|_| replaced) {
+        o.insert("retry".into(), json!({"why": why.written_again(), "n": n, "waiting": false, "replaced": true}));
+    }
+}
+
+/// What a try wrote before it failed.
+#[derive(Default)]
+struct Half {
+    content: Value,
+    reasoning: Value,
+}
+
+impl Half {
+    /// Keep what turn `t` holds, when it is more than what is kept.
+    fn keep(&mut self, t: &Value) {
+        let len = |content: &Value, reasoning: &Value| {
+            (content.as_str().map_or(0, str::len), reasoning.as_str().map_or(0, str::len))
+        };
+        if len(&t["content"], &t["reasoning"]) > len(&self.content, &self.reasoning) {
+            *self = Half { content: t["content"].clone(), reasoning: t["reasoning"].clone() };
+        }
+    }
+}
+
+/// Stream one round into turn `m`: its text, reasoning, usage and stats; the finish reason and the calls it made. While
+/// a failed reply waits to be asked for again, its turn keeps the half reply and says why in `retry`; when it ends
+/// without a whole one, the turn has the longest half.
 pub async fn stream(
     ctx: &Arc<Ctx>,
     turns: &Arc<Turns>,
     m: usize,
     agent: Option<&Agent>,
     sent: Vec<Value>,
+) -> Result<Round, Fail> {
+    let (mut tries, mut half, mut n, mut why) = (Tries::default(), Half::default(), 0, None);
+    let failed = loop {
+        let again = match attempt(ctx, turns, m, agent, &sent, why).await {
+            Err(Fail::Again(a)) => a,
+            Err(f) => break f,
+            Ok(r) => return Ok(r),
+        };
+        half.keep(&turns.read(|t| t[m].clone()));
+        n += 1;
+        if !again.why.waits() {
+            why = Some(again.why);
+        }
+        let say = |line: String| {
+            turns.edit(m, |t| {
+                let replaced = t["retry"]["replaced"].clone();
+                t["retry"] = json!({"why": line, "n": n, "waiting": true, "replaced": replaced});
+            });
+            turns.flush();
+        };
+        if let Err(f) = tries.wait(ctx, again, say).await {
+            break f;
+        }
+    };
+    turns.edit(m, |t| {
+        half.keep(t);
+        if n > 0 {
+            t["content"] = json!(half.content.as_str().unwrap_or(""));
+            t["reasoning"] = json!(half.reasoning.as_str().unwrap_or(""));
+        }
+        t.as_object_mut().map(|o| o.remove("retry"));
+    });
+    Err(failed)
+}
+
+/// Send the request once and stream its reply into turn `m`. `why` an earlier try failed.
+async fn attempt(
+    ctx: &Arc<Ctx>,
+    turns: &Arc<Turns>,
+    m: usize,
+    agent: Option<&Agent>,
+    sent: &[Value],
+    why: Option<Why>,
 ) -> Result<Round, Fail> {
     if ctx.cancel.is_cancelled() {
         return Err(Fail::Aborted);
@@ -104,10 +183,12 @@ pub async fn stream(
         .header("x-client-request-id", &rid)
         .json(&body)
         .send();
-    let resp = tokio::select! { _ = ctx.cancel.cancelled() => return Err(Fail::Aborted), r = send => r.map_err(|e| Fail::Error(e.to_string()))? };
+    let resp = tokio::select! { _ = ctx.cancel.cancelled() => return Err(Fail::Aborted), r = send => r.map_err(|e| retry::of_send(&e))? };
     let status = resp.status();
     if !status.is_success() {
-        return Err(Fail::Error(error_text(status.as_u16(), &resp.text().await.unwrap_or_default())));
+        let after = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).map(String::from);
+        let body = resp.text().await.unwrap_or_default();
+        return Err(retry::of_status(status.as_u16(), after.as_deref(), &body));
     }
     let mut bytes = resp.bytes_stream();
     let (mut sse, mut tail) = (Sse::default(), Vec::<u8>::new());
@@ -116,14 +197,14 @@ pub async fn stream(
     // A tool call arrives whole: its tokens were made before the first piece, so a reply that starts with one has no speed.
     let mut timed = false;
     let mut done = false;
-    let mut failed: Option<String> = None;
+    let mut failed: Option<Fail> = None;
     'read: loop {
         let piece = tokio::select! { _ = ctx.cancel.cancelled() => break 'read, p = bytes.next() => p };
         let Some(piece) = piece else { break };
         let piece = match piece {
             Ok(p) => p,
             Err(_) => {
-                failed = Some(CUT_OFF.into());
+                failed = Some(retry::cut_off());
                 break;
             }
         };
@@ -143,8 +224,9 @@ pub async fn stream(
             let Ok(d) = serde_json::from_str::<Value>(&data) else { continue };
             // the engine failed after the stream began; it still ends the stream with [DONE]
             if !d["error"].is_null() {
+                // with text on the turn, of this try or one before, it is a reply that was cut off
                 let begun = turns.read(|t| !s(&t[m], "content").is_empty() || !s(&t[m], "reasoning").is_empty());
-                failed = Some(stream_error(&d["error"], begun));
+                failed = Some(retry::of_frame(&d["error"], begun));
                 break 'read;
             }
             if d["usage"].is_object() {
@@ -172,6 +254,7 @@ pub async fn stream(
             }
             let now = Instant::now();
             if first.is_none() {
+                turns.edit(m, |t| begin(t, why));
                 first = Some(now);
                 timed = !(rc.is_empty() && content.is_empty());
             }
@@ -192,7 +275,7 @@ pub async fn stream(
             done = d == "[DONE]";
         }
         if !done {
-            failed = Some(CUT_OFF.into());
+            failed = Some(retry::cut_off());
         }
     }
     let n = usage["completion_tokens"].as_u64().unwrap_or(chunks);
@@ -219,7 +302,8 @@ pub async fn stream(
         return Err(Fail::Aborted);
     }
     match failed {
-        Some(e) => Err(Fail::Error(e)),
+        Some(f) => Err(f),
+        None if first.is_none() && finish != "length" => Err(retry::empty()),
         None => Ok(Round { finish, calls: finish_calls(acc) }),
     }
 }

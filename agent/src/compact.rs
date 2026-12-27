@@ -7,20 +7,16 @@
 //! What is sent is the latest summary and the turns after it; an earlier summary stays in
 //! the chat as a marker, and the next one folds it in. Editing or regenerating from a turn before the marker drops the
 //! marker with everything after, so the full history is sent again.
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
 
 use crate::agents::Agent;
+use crate::retry::{self, Fail};
 use crate::runloop::Ctx;
 use crate::turns::Turns;
 
-/// Shorten long tool results from before the latest question when the context holds this share of the model's maximum.
-pub const SHORTEN_AT: f64 = 0.7;
-/// What a shortened result keeps of its start, in characters.
-const KEEP_CHARS: usize = 300;
 /// Summarize when the context holds this share of the model's maximum. The tool-result shortening at 0.7 has had its
 /// chance by then, and 15% stays free for the summary request's own prompt, the next reply and the next tool result.
 pub const SUMMARIZE_AT: f64 = 0.85;
@@ -40,7 +36,7 @@ const ROUNDS_SHARE: f64 = 0.3;
 /// the middle of the last question instead.
 const TAIL_SHARE: f64 = 0.5;
 /// A token is about this many characters, for the turns the server has not counted yet.
-const CHARS_PER_TOKEN: f64 = 3.5;
+pub const CHARS_PER_TOKEN: f64 = 3.5;
 /// The summary request stops waiting after this long.
 /// The least a summary may take; with less room than that the whole chat is not asked.
 const MIN_ANSWER: u64 = 256;
@@ -99,44 +95,7 @@ pub fn used_tokens(turns: &[Value]) -> u64 {
         .map_or(0, |t| t["usage"]["prompt"].as_u64().unwrap_or(0) + t["usage"]["completion"].as_u64().unwrap_or(0))
 }
 
-/// Shorten long tool results from before the latest question, once, when the last round used more than SHORTEN_AT of
-/// the context. Everything after the cut point is sent as before, so the server's cache holds from the next round on.
-pub fn shorten(turns: &Arc<Turns>, max_context: u64) -> usize {
-    // turns before a summary are not sent, and the count from before it no longer holds
-    let from = turns.read(|t| last_marker(t).map_or(0, |i| i + 1));
-    if max_context == 0 || (turns.read(|t| used_tokens(&t[from..])) as f64) < SHORTEN_AT * max_context as f64 {
-        return 0;
-    }
-    let last_user = turns.read(|t| t.iter().rposition(|x| x["role"] == "user")).unwrap_or(0);
-    let n = std::sync::atomic::AtomicUsize::new(0);
-    turns.each(|i, t| {
-        if i < from || i >= last_user || t["role"] != "tool" || t["compacted"] == true {
-            return false;
-        }
-        let text = t["content"].as_str().unwrap_or("").to_string();
-        // a picture's result is one short line; what goes is the picture, which the step on screen keeps
-        if t["image"].as_str().is_some_and(|i| !i.is_empty()) {
-            t["content"] = json!(format!(
-                "{}\n[picture removed to save context; call view_image again to see it]",
-                text.replacen("attached below", "shown earlier", 1)
-            ));
-            t["compacted"] = json!(true);
-            n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            return true;
-        }
-        if text.chars().count() <= KEEP_CHARS * 2 {
-            return false;
-        }
-        let head: String = text.chars().take(KEEP_CHARS).collect();
-        t["content"] = json!(format!("{head}\n[shortened to save context; call the tool again for the rest]"));
-        t["compacted"] = json!(true);
-        n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        true
-    });
-    n.into_inner()
-}
-
-fn chars_of(t: &Value) -> usize {
+pub fn chars_of(t: &Value) -> usize {
     let text = |v: &Value| v.as_str().map_or(0, str::len);
     let files: usize = t["files"].as_array().map_or(0, |f| f.iter().map(|f| text(&f["text"])).sum());
     let calls: usize = t["tool_calls"]
@@ -182,6 +141,11 @@ pub fn plan(turns: &[Value], max_context: u64, overhead: usize) -> Option<Plan> 
     if max_context == 0 || (used_now(turns, overhead) as f64) < SUMMARIZE_AT * max_context as f64 {
         return None;
     }
+    boundary(turns, max_context)
+}
+
+/// `plan` for a chat that has to get shorter, whatever its size is reckoned to be.
+pub fn boundary(turns: &[Value], max_context: u64) -> Option<Plan> {
     if turns.iter().any(|t| t["pending"].is_object() && t["decided"].is_null()) {
         return None;
     }
@@ -195,7 +159,7 @@ pub fn plan(turns: &[Value], max_context: u64, overhead: usize) -> Option<Plan> 
     let tail = |q: usize| tokens_of(turns[q..].iter().map(chars_of).sum());
     let share = |x: f64| (x * max_context as f64) as u64;
     let mut keep = KEEP_QUESTIONS;
-    if questions.len() > keep && tail(questions[questions.len() - keep]) > share(KEEP_SHARE) {
+    if questions.len() >= keep && tail(questions[questions.len() - keep]) > share(KEEP_SHARE) {
         keep = 1;
     }
     if questions.len() > keep {
@@ -293,25 +257,26 @@ fn transcript(previous: Option<&str>, turns: &[Value], room: u64) -> Option<Stri
 const TOO_LONG: &str = "the summary did not fit its length limit";
 
 /// Send a summary request; the text of the answer, or why there is none.
-async fn post(ctx: &Arc<Ctx>, body: Value) -> Result<String, String> {
+async fn post(ctx: &Arc<Ctx>, body: Value) -> Result<String, Fail> {
     let model = &ctx.model;
-    let client = ctx.app.clients.get(&model.ep)?;
+    let failed = |e: String| Fail::Error(e);
+    let client = ctx.app.clients.get(&model.ep).map_err(failed)?;
     let send =
         client.post(model.ep.url("/v1/chat/completions")).bearer_auth(&model.ep.token).timeout(WAIT).json(&body).send();
-    let resp = tokio::select! { _ = ctx.cancel.cancelled() => return Err("stopped".into()), r = send => r.map_err(|e| e.to_string())? };
+    let resp = tokio::select! { _ = ctx.cancel.cancelled() => return Err(Fail::Aborted), r = send => r.map_err(|e| retry::of_send(&e))? };
     let status = resp.status();
-    let raw = tokio::select! { _ = ctx.cancel.cancelled() => return Err("stopped".into()), r = resp.text() => r.map_err(|e| e.to_string())? };
+    let raw = tokio::select! { _ = ctx.cancel.cancelled() => return Err(Fail::Aborted), r = resp.text() => r.map_err(|e| retry::of_send(&e))? };
     if !status.is_success() {
-        return Err(crate::model::error_text(status.as_u16(), &raw));
+        return Err(retry::of_status(status.as_u16(), None, &raw));
     }
-    let v: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let v: Value = serde_json::from_str(&raw).map_err(|e| failed(e.to_string()))?;
     let choice = &v["choices"][0];
     if choice["finish_reason"] == "length" {
-        return Err(TOO_LONG.into());
+        return Err(failed(TOO_LONG.into()));
     }
     let out = crate::title::without_think(choice["message"]["content"].as_str().unwrap_or("")).trim().to_string();
     if out.is_empty() {
-        return Err("the model gave no summary".into());
+        return Err(failed("the model gave no summary".into()));
     }
     Ok(out)
 }
@@ -326,7 +291,7 @@ async fn ask_chat(
     agent: Option<&Agent>,
     tokens: u64,
     words: u64,
-) -> Result<String, String> {
+) -> Result<String, Fail> {
     sent.push(json!({"role": "user", "content": format!("{ASK} Use at most {words} words.")}));
     let model = &ctx.model;
     let mut body = json!({"model": model.name, "messages": sent, "max_tokens": tokens, "stream": false});
@@ -340,7 +305,7 @@ async fn ask_chat(
 
 /// Ask for the summary of a transcript of the turns to replace, in a request of its own: the way when the whole chat
 /// and the answer do not fit the context together.
-async fn ask(ctx: &Arc<Ctx>, text: String, tokens: u64, words: u64) -> Result<String, String> {
+async fn ask(ctx: &Arc<Ctx>, text: String, tokens: u64, words: u64) -> Result<String, Fail> {
     let model = &ctx.model;
     let body = json!({
         "model": model.name, "max_tokens": tokens, "stream": false, "reasoning_effort": "none",
@@ -353,37 +318,64 @@ async fn ask(ctx: &Arc<Ctx>, text: String, tokens: u64, words: u64) -> Result<St
     post(ctx, body).await
 }
 
-/// Before a round: when the context is nearly full, summarize the older turns and put the summary into the chat.
-/// Anything that goes wrong leaves the chat as it was, says why on stderr, and is not tried again in this question.
-/// Returns whether a summary was added. `state` is Salty's live state, which his system prompt carries.
-pub async fn summarize_if_needed(
+fn ran_past(r: &Result<String, Fail>) -> bool {
+    matches!(r, Err(Fail::Error(e)) if e == TOO_LONG)
+}
+
+/// What a request carries besides the turns.
+#[derive(Clone, Copy)]
+pub struct Head<'a> {
+    pub agent: Option<&'a Agent>,
+    /// Salty's live state, which his system prompt carries.
+    pub state: Option<&'a str>,
+}
+
+impl Head<'_> {
+    /// The prompt and the tool list in characters.
+    pub fn chars(&self) -> usize {
+        let tools = |a: &Agent| a.tools.iter().map(|t| t.to_string().len()).sum::<usize>();
+        self.agent.map_or(0, |a| a.prompt.len() + tools(a)) + self.state.map_or(0, str::len)
+    }
+}
+
+/// How a summary went.
+#[derive(Debug, PartialEq)]
+pub enum Summary {
+    Added,
+    /// The user pressed stop, or the engine is away for a moment: a later round asks again.
+    NotNow,
+    Failed,
+}
+
+/// Put a summary of the turns in `plan` into the chat: asked of the whole chat as the engine has it in its cache
+/// (`whole`), or else of the turns alone. Anything that goes wrong leaves the chat as it was and says why on stderr.
+pub async fn summarize(
     ctx: &Arc<Ctx>,
     turns: &Arc<Turns>,
-    agent: Option<&Agent>,
-    state: Option<&str>,
-) -> bool {
-    if ctx.summary_failed.load(Ordering::SeqCst) || ctx.cancel.is_cancelled() {
-        return false;
+    head: Head<'_>,
+    plan: Plan,
+    max: u64,
+    whole: bool,
+) -> Summary {
+    if ctx.cancel.is_cancelled() {
+        return Summary::NotNow;
     }
-    let max = ctx.model.max_context;
-    let overhead = agent.map_or(0, |a| a.prompt.len() + a.tools.iter().map(|t| t.to_string().len()).sum::<usize>());
-    let (len, plan) = turns.read(|t| (t.len(), plan(t, max, overhead)));
-    let Some(plan) = plan else { return false };
+    let len = turns.read(|t| t.len());
     let replaced = turns.read(|t| tokens_of(t[plan.from..plan.boundary].iter().map(chars_of).sum()));
     // the whole chat, the question and the answer must fit together, with 2% to spare for a count that is a little off
-    let used = turns.read(|t| used_now(t, overhead));
+    let used = turns.read(|t| used_now(t, head.chars()));
     let room = max.saturating_sub(used + tokens_of(ASK.len()) + max / 50);
     let mut found = None;
-    if room >= MIN_ANSWER {
+    if whole && room >= MIN_ANSWER {
         let tokens = budget(max).min(room);
-        let sent = turns.read(|t| crate::sent::outgoing(t, agent, state));
+        let sent = turns.read(|t| crate::sent::outgoing(t, head.agent, head.state));
         // a model that runs past its limit gets one more try, asked for half the words
-        let mut r = ask_chat(ctx, sent.clone(), agent, tokens, tokens * 2 / 5).await;
-        if r.as_ref().is_err_and(|e| e == TOO_LONG) {
-            r = ask_chat(ctx, sent, agent, tokens, tokens / 5).await;
+        let mut r = ask_chat(ctx, sent.clone(), head.agent, tokens, tokens * 2 / 5).await;
+        if ran_past(&r) {
+            r = ask_chat(ctx, sent, head.agent, tokens, tokens / 5).await;
         }
         match r {
-            Err(e) if !ctx.cancel.is_cancelled() => {
+            Err(Fail::Error(e) | Fail::TooLong { said: e, .. }) => {
                 eprintln!("basalt-agent: the summary of the whole chat failed: {e}")
             }
             r => found = Some(r),
@@ -391,42 +383,43 @@ pub async fn summarize_if_needed(
     }
     let first = match found {
         Some(r) => r,
-        None if ctx.cancel.is_cancelled() => return false,
         None => {
             // no room for the whole chat and an answer, or the engine refused: ask about the turns being replaced,
             // cut down to fit, in a request of their own (the engine reads that fresh)
             let tokens = budget(max);
             let room = ((max as f64 * 0.9) as u64).saturating_sub(tokens + 400);
-            let Some(text) = turns.read(|t| transcript(plan.previous.as_deref(), &t[plan.from..plan.boundary], room))
-            else {
-                ctx.summary_failed.store(true, Ordering::SeqCst);
+            let text = turns.read(|t| transcript(plan.previous.as_deref(), &t[plan.from..plan.boundary], room));
+            let Some(text) = text else {
                 eprintln!("basalt-agent: not summarizing this chat: the context is too small");
-                return false;
+                return Summary::Failed;
             };
             let mut r = ask(ctx, text.clone(), tokens, tokens * 2 / 5).await;
-            if r.as_ref().is_err_and(|e| e == TOO_LONG) {
+            if ran_past(&r) {
                 r = ask(ctx, text, tokens, tokens / 5).await;
             }
             r
         }
     };
     let summary = match first {
-        Ok(s) if tokens_of(s.len()) * 2 > replaced => Err("the summary is not shorter than the turns".to_string()),
-        r => r,
-    };
-    let summary = match summary {
-        Ok(s) => s,
-        Err(e) => {
-            if !ctx.cancel.is_cancelled() {
-                eprintln!("basalt-agent: could not summarize this chat, sending it whole: {e}");
-                ctx.summary_failed.store(true, Ordering::SeqCst);
-            }
-            return false;
+        Ok(s) if tokens_of(s.len()) * 2 <= replaced => s,
+        Ok(_) => {
+            eprintln!("basalt-agent: not summarizing this chat: the summary is not shorter than the turns");
+            return Summary::Failed;
+        }
+        Err(Fail::Aborted) => return Summary::NotNow,
+        // the engine is away for a moment: the round after this waits for it, and the one after that asks again
+        Err(Fail::Again(a)) => {
+            eprintln!("basalt-agent: could not summarize this chat for now: {}", a.said);
+            return Summary::NotNow;
+        }
+        Err(Fail::Error(e) | Fail::TooLong { said: e, .. }) => {
+            eprintln!("basalt-agent: could not summarize this chat, sending it whole: {e}");
+            return Summary::Failed;
         }
     };
-    // only this question changes the chat while it runs; if it moved anyway, the plan no longer holds
+    // only this run changes the chat while it goes on; if it moved anyway, the plan no longer holds
     if ctx.cancel.is_cancelled() || turns.read(|t| t.len()) != len {
-        return false;
+        return Summary::NotNow;
     }
     let mut marker = json!({"role": "summary", "content": summary, "covers": plan.boundary - plan.from});
     if plan.mid {
@@ -437,7 +430,7 @@ pub async fn summarize_if_needed(
     if let Err(e) = turns.checkpoint(&ctx.app) {
         eprintln!("basalt-agent: could not save the summary: {e}");
     }
-    true
+    Summary::Added
 }
 
 #[cfg(test)]
@@ -640,7 +633,6 @@ mod tests {
             let sent = r.script.lock().unwrap().1.clone();
             assert_eq!(sent.iter().filter(|b| b["stream"] != true).count(), 1, "{poison}");
             assert_eq!(sent.last().unwrap()["messages"].as_array().unwrap().len(), 11);
-            assert!(r.ctx.summary_failed.load(Ordering::SeqCst));
         }
     }
 
@@ -652,9 +644,10 @@ mod tests {
         }
         r.turns.push(user("Q6"));
         r.ctx.stop();
-        assert!(!summarize_if_needed(&r.ctx, &r.turns, None, None).await);
+        let plan = r.turns.read(|t| plan(t, 4000, 0)).unwrap();
+        let head = Head { agent: None, state: None };
+        assert_eq!(summarize(&r.ctx, &r.turns, head, plan, 4000, true).await, Summary::NotNow, "not a failure");
         assert!(r.turns.snapshot().iter().all(|t| !is_marker(t)));
-        assert!(!r.ctx.summary_failed.load(Ordering::SeqCst), "a stop is not a failure");
     }
 
     #[tokio::test]
@@ -672,6 +665,7 @@ mod tests {
             named: true.into(),
             ephemeral: false,
             running: None.into(),
+            saved: 0.into(),
         };
         let sess = Arc::new(sess);
         r.app.sessions.lock().unwrap().insert(id.clone(), sess.clone());

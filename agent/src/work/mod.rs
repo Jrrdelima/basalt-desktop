@@ -194,15 +194,15 @@ impl Work {
     /// One tool call in a folder. read, search and list answer now. write, edit and run wait for approval, unless
     /// Auto mode or, for a command in Ask mode, a prefix allowed always lets them through. What a mode forbids has been
     /// refused before (`tools::refused`).
-    pub fn tool(&self, folder: &str, name: &str, args: &Value, mode: Mode) -> Result<Answer, String> {
+    pub fn tool(&self, folder: &str, name: &str, args: &Value, mode: Mode, max: usize) -> Result<Answer, String> {
         let f = self.folder(folder)?;
         let s = |k: &str| args.get(k).and_then(Value::as_str);
         let n = |k: &str| args.get(k).and_then(Value::as_u64).map(|v| v as usize);
         let need = |k: &str| s(k).ok_or_else(|| format!("{name} needs \"{k}\""));
         let done = |v: Result<Value, String>| v.map(Answer::Done);
         match name {
-            "read" => done(fs::read(&f.path, need("path")?, n("from").unwrap_or(1), n("limit")).map(|r| json!(r))),
-            "search" => done(fs::search(&f.path, s("path").unwrap_or(""), need("query")?).map(|h| json!({"hits": h}))),
+            "read" => done(fs::read(&f.path, need("path")?, n("from").unwrap_or(1), n("limit"), max).map(|r| json!(r))),
+            "search" => done(fs::search(&f.path, s("path").unwrap_or(""), need("query")?).map(|h| json!(h))),
             "list" => {
                 done(fs::tree(&f.path, s("path").unwrap_or(""), n("depth").unwrap_or(2)).map(|t| json!({"entries": t})))
             }
@@ -465,8 +465,9 @@ mod tests {
         assert_eq!(w.add(dir.path().to_str().unwrap()).unwrap().id, f.id);
         assert!(w.add("relative/path").is_err());
 
-        let Answer::Pending(p) =
-            w.tool(&f.id, "edit", &json!({"path": "a.txt", "old": "old", "new": "new"}), Mode::Ask).unwrap()
+        let Answer::Pending(p) = w
+            .tool(&f.id, "edit", &json!({"path": "a.txt", "old": "old", "new": "new"}), Mode::Ask, usize::MAX)
+            .unwrap()
         else {
             panic!("an edit must wait")
         };
@@ -478,7 +479,8 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "new\n");
         assert!(w.decide(&f.id, id, true).is_err());
 
-        let Answer::Pending(r) = w.tool(&f.id, "run", &json!({"command": "echo hi > ran.txt"}), Mode::Ask).unwrap()
+        let Answer::Pending(r) =
+            w.tool(&f.id, "run", &json!({"command": "echo hi > ran.txt"}), Mode::Ask, usize::MAX).unwrap()
         else {
             panic!("a command must wait")
         };
@@ -486,9 +488,11 @@ mod tests {
         assert!(matches!(denied, Answer::Done(v) if v["denied"] == true));
         assert!(!dir.path().join("ran.txt").exists());
 
-        let Answer::Done(v) = w.tool(&f.id, "read", &json!({"path": "a.txt"}), Mode::Ask).unwrap() else { panic!() };
+        let Answer::Done(v) = w.tool(&f.id, "read", &json!({"path": "a.txt"}), Mode::Ask, usize::MAX).unwrap() else {
+            panic!()
+        };
         assert_eq!(v["text"], "1\tnew");
-        assert!(w.tool(&f.id, "delete", &json!({}), Mode::Ask).is_err());
+        assert!(w.tool(&f.id, "delete", &json!({}), Mode::Ask, usize::MAX).is_err());
         let kept = Work::load(&Paths::new(data.path().to_path_buf(), None)).unwrap().folders();
         assert_eq!(kept.iter().map(|k| k.id.clone()).collect::<Vec<_>>(), vec![f.id]);
     }
@@ -500,21 +504,23 @@ mod tests {
         let w = Work::load(&Paths::new(data.path().to_path_buf(), None)).unwrap();
         let f = w.add(dir.path().to_str().unwrap()).unwrap();
         let args = json!({"path": "sub/new.txt", "content": "hi\n"});
-        let Answer::Pending(p) = w.tool(&f.id, "write", &args, Mode::Ask).unwrap() else { panic!("a write must wait") };
+        let Answer::Pending(p) = w.tool(&f.id, "write", &args, Mode::Ask, usize::MAX).unwrap() else {
+            panic!("a write must wait")
+        };
         assert_eq!(p["create"], true);
         assert!(!dir.path().join("sub/new.txt").exists());
         w.decide(&f.id, p["id"].as_str().unwrap(), true).unwrap();
         assert_eq!(std::fs::read_to_string(dir.path().join("sub/new.txt")).unwrap(), "hi\n");
         let again = json!({"path": "sub/new.txt", "content": "yo\n"});
-        let Answer::Done(v) = w.tool(&f.id, "write", &again, Mode::Auto).unwrap() else {
+        let Answer::Done(v) = w.tool(&f.id, "write", &again, Mode::Auto, usize::MAX).unwrap() else {
             panic!("Auto applies writes without asking")
         };
         assert_eq!((v["added"].as_u64(), v["removed"].as_u64()), (Some(1), Some(1)));
         assert_eq!(std::fs::read_to_string(dir.path().join("sub/new.txt")).unwrap(), "yo\n");
         // edit needs old, and never creates
-        assert!(w.tool(&f.id, "edit", &json!({"path": "sub/new.txt", "new": "x"}), Mode::Auto).is_err());
+        assert!(w.tool(&f.id, "edit", &json!({"path": "sub/new.txt", "new": "x"}), Mode::Auto, usize::MAX).is_err());
         let gone = json!({"path": "nope.txt", "old": "a", "new": "b"});
-        assert!(w.tool(&f.id, "edit", &gone, Mode::Auto).err().unwrap().contains("use write"));
+        assert!(w.tool(&f.id, "edit", &gone, Mode::Auto, usize::MAX).err().unwrap().contains("use write"));
     }
 
     #[test]
@@ -524,9 +530,11 @@ mod tests {
         let w = Work::load(&Paths::new(data.path().to_path_buf(), None)).unwrap();
         let f = w.add(dir.path().to_str().unwrap()).unwrap();
         let held = |c: &'static str| {
-            matches!(w.tool(&f.id, "run", &json!({"command": c}), Mode::Ask).unwrap(), Answer::Pending(_))
+            matches!(w.tool(&f.id, "run", &json!({"command": c}), Mode::Ask, usize::MAX).unwrap(), Answer::Pending(_))
         };
-        let Answer::Pending(p) = w.tool(&f.id, "run", &json!({"command": "echo  hi there"}), Mode::Ask).unwrap() else {
+        let Answer::Pending(p) =
+            w.tool(&f.id, "run", &json!({"command": "echo  hi there"}), Mode::Ask, usize::MAX).unwrap()
+        else {
             panic!("a command must wait")
         };
         assert_eq!(p["prefix"], "echo hi");
@@ -542,7 +550,9 @@ mod tests {
         assert!(held("echo hi > out.txt"));
         let again = Work::load(&Paths::new(data.path().to_path_buf(), None)).unwrap();
         assert_eq!(again.folders()[0].allow, vec!["echo hi".to_string()]);
-        let Answer::Pending(p) = w.tool(&f.id, "run", &json!({"command": "echo a | cat"}), Mode::Ask).unwrap() else {
+        let Answer::Pending(p) =
+            w.tool(&f.id, "run", &json!({"command": "echo a | cat"}), Mode::Ask, usize::MAX).unwrap()
+        else {
             panic!("a chained command must wait")
         };
         assert!(p.get("prefix").is_none());
@@ -556,16 +566,19 @@ mod tests {
         std::fs::write(dir.path().join("a.txt"), "old\n").unwrap();
         let w = Work::load(&Paths::new(data.path().to_path_buf(), None)).unwrap();
         let f = w.add(dir.path().to_str().unwrap()).unwrap();
-        let Answer::Done(v) =
-            w.tool(&f.id, "edit", &json!({"path": "a.txt", "old": "old", "new": "new"}), Mode::Auto).unwrap()
+        let Answer::Done(v) = w
+            .tool(&f.id, "edit", &json!({"path": "a.txt", "old": "old", "new": "new"}), Mode::Auto, usize::MAX)
+            .unwrap()
         else {
             panic!("Auto applies edits without asking")
         };
         assert_eq!((v["added"].as_u64(), v["removed"].as_u64()), (Some(1), Some(1)));
         assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "new\n");
         let command = json!({"command": " echo hi "});
-        assert!(matches!(w.tool(&f.id, "run", &command, Mode::Auto).unwrap(), Answer::Run(c) if c == "echo hi"));
-        let Answer::Pending(p) = w.tool(&f.id, "run", &command, Mode::Ask).unwrap() else {
+        assert!(
+            matches!(w.tool(&f.id, "run", &command, Mode::Auto, usize::MAX).unwrap(), Answer::Run(c) if c == "echo hi")
+        );
+        let Answer::Pending(p) = w.tool(&f.id, "run", &command, Mode::Ask, usize::MAX).unwrap() else {
             panic!("a command must wait")
         };
         let id = p["id"].as_str().unwrap();

@@ -1,7 +1,9 @@
 //! A stand-in for the Basalt engine, for the end-to-end tests that run without a GPU: `basalt serve --config C
 //! --api-key-file K --host H --port P`. It reports one loaded model and answers chat completions by the markers in the
 //! last question: [slow], [cut], [diff], [create], [edit], [run], [reads], [sweep], [task], [code], [mix], [fast], [think], [docs], [steady]; anything else gets a
-//! short greeting. `GET /v1/fake/log` lists every chat request as `{id, started_ms, ended_ms, end}` where `end` is "done" or
+//! short greeting. [die] breaks off half way the first time it is asked, as an engine that died does, and is answered whole
+//! the next time; [die always] breaks off every time; [pages] reads big.txt page by page to its end.
+//! BASALT_FAKE_CONTEXT=N refuses a request of more than N tokens (three characters each) in the engine's words. `GET /v1/fake/log` lists every chat request as `{id, started_ms, ended_ms, end}` where `end` is "done" or
 //! "cancelled" (its client went away before the reply was whole), null while it runs. `POST /v1/answer_now` ends a running reply's thinking, by its `x-client-request-id`. A request without streaming that asks for a commit message gets one, and one that asks to compress a long conversation gets a short summary.
 use std::convert::Infallible;
 use std::time::Duration;
@@ -409,7 +411,14 @@ fn text_of(m: &Value) -> String {
 
 /// What the model does this round: words to say, or calls to make (after a short note, when it has one).
 enum Step {
-    Say { words: Vec<String>, delay: u64, cut: bool, think: Vec<String> },
+    Say {
+        words: Vec<String>,
+        delay: u64,
+        cut: bool,
+        think: Vec<String>,
+    },
+    /// Say this much, then fail as the engine's server does when the engine dies under a reply.
+    Die(&'static str),
     Call(Vec<(&'static str, String)>),
     Note(&'static str, Vec<(&'static str, String)>),
 }
@@ -515,6 +524,24 @@ fn decide(b: &Value) -> Step {
             Step::Call(vec![("read", json!({"path": "big.txt"}).to_string())])
         };
     }
+    if q.contains("[die") {
+        static DIED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        let mut died = DIED.lock().unwrap();
+        if q.contains("[die always]") || !died.contains(&q) {
+            died.push(q);
+            return Step::Die("The first half of a reply that ");
+        }
+        return say("The whole reply, from an engine that runs again.");
+    }
+    if tools > 0 && q.contains("[pages]") {
+        // a large file in parts: on from where each part says, or from its start
+        let page = if last["role"] == "tool" { text_of(&last) } else { "[go on with from: 1]".into() };
+        let next = page.rsplit_once("[go on with from: ").and_then(|(_, n)| n.split(']').next()?.parse::<u64>().ok());
+        return match next {
+            Some(from) => Step::Call(vec![("read", json!({"path": "big.txt", "from": from}).to_string())]),
+            None => say("Read big.txt to its end."),
+        };
+    }
     if last["role"] == "tool" {
         return say("All done.");
     }
@@ -601,6 +628,21 @@ fn decide(b: &Value) -> Step {
 async fn chat(headers: axum::http::HeaderMap, Json(b): Json<Value>) -> Response {
     let tracked = Tracked::new();
     let rid = headers.get("x-client-request-id").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    if let Some(context) = std::env::var("BASALT_FAKE_CONTEXT").ok().and_then(|v| v.parse::<usize>().ok()) {
+        let sent: usize = b["messages"].as_array().map_or(0, |m| m.iter().map(|x| x.to_string().len()).sum());
+        let tokens = (sent + b["tools"].to_string().len()) / 3;
+        if tokens >= context {
+            let message = format!(
+                "request exceeds the context window: prompt ({tokens} tokens) leaves no room to answer in the context ({context}); requests are never truncated"
+            );
+            tracked.finish();
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": {"type": "invalid_request_error", "message": message}})),
+            )
+                .into_response();
+        }
+    }
     if b["stream"] != true {
         let commit = b["messages"][0]["content"].as_str().is_some_and(|s| s.contains("commit message"));
         // the agent's summary of a long chat, from its instructions to the model
@@ -646,6 +688,15 @@ async fn chat(headers: axum::http::HeaderMap, Json(b): Json<Value>) -> Response 
                 items.push((0, Some(format!("data: {}\n\n", json!({"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": prompt, "completion_tokens": n}}))), false));
                 items.push((0, Some("data: [DONE]\n\n".into()), false));
             }
+        }
+        Step::Die(said) => {
+            for w in said.split_inclusive(' ') {
+                items.push((30, Some(chunk(json!({"content": w}))), false));
+            }
+            let error = "the engine stopped (exit code -9); the next request restarts it";
+            let error = json!({"error": {"type": "server_error", "message": error}});
+            items.push((0, Some(format!("data: {error}\n\n")), false));
+            items.push((0, Some("data: [DONE]\n\n".into()), false));
         }
         Step::Call(calls) => call_frames(&mut items, prompt, "", &calls),
         Step::Note(note, calls) => call_frames(&mut items, prompt, note, &calls),

@@ -9,13 +9,20 @@ use crate::agents::{self, Agent, Kind};
 use crate::results::{describe, plural};
 use crate::runloop::{run, Ctx, Decision, Mode};
 use crate::turns::Turns;
-use crate::work::{Answer, Folder};
+use crate::work::{fs, Answer, Folder};
 
 /// How much of a running command's output a step keeps while it streams: the tail.
 const LIVE_MAX: usize = 32 << 10;
 
-/// Run call `c`, whose tool turn is `t`; answers the text the model gets back.
-pub async fn exec(ctx: &Arc<Ctx>, agent: &Agent, c: &Value, turns: &Arc<Turns>, t: usize) -> Result<String, String> {
+/// Run call `c`, whose tool turn is `t`; answers the text the model gets back, of at most about `max` bytes.
+pub async fn exec(
+    ctx: &Arc<Ctx>,
+    agent: &Agent,
+    c: &Value,
+    turns: &Arc<Turns>,
+    t: usize,
+    max: usize,
+) -> Result<String, String> {
     let name = c["function"]["name"].as_str().unwrap_or("");
     let Ok(args) =
         serde_json::from_str::<Value>(c["function"]["arguments"].as_str().filter(|s| !s.is_empty()).unwrap_or("{}"))
@@ -37,8 +44,15 @@ pub async fn exec(ctx: &Arc<Ctx>, agent: &Agent, c: &Value, turns: &Arc<Turns>, 
         return Ok(format!("Error: {why}"));
     }
     match name {
-        "task" => Ok(task(ctx, folder, &args, turns, t).await),
-        _ => workspace(ctx, folder, name, &args, turns, t).await,
+        "task" => Ok(task(ctx, folder, &args, turns, t, max).await),
+        "read" | "search" => {
+            let kept = args["path"].as_str().and_then(|p| Some((p, ctx.app.outputs.find(&turns.chat(), p)?)));
+            match kept {
+                Some((path, file)) => output(name, &args, path, &file?, turns, t, max),
+                None => workspace(ctx, folder, name, &args, turns, t, max).await,
+            }
+        }
+        _ => workspace(ctx, folder, name, &args, turns, t, max).await,
     }
 }
 
@@ -85,7 +99,7 @@ async fn salty(
 
 /// A subagent on its own turns: its steps show on turn `t`, and what it holds for approval is answered in the chat like
 /// any other.
-async fn task(ctx: &Arc<Ctx>, folder: &Folder, args: &Value, turns: &Arc<Turns>, t: usize) -> String {
+async fn task(ctx: &Arc<Ctx>, folder: &Folder, args: &Value, turns: &Arc<Turns>, t: usize, max: usize) -> String {
     let sub = Turns::following(vec![json!({"role": "user", "content": args["task"].as_str().unwrap_or("")})], turns, t);
     let h = agents::subagent(folder, &ctx.settings);
     run(ctx, &sub, Some(&h), false).await;
@@ -100,7 +114,40 @@ async fn task(ctx: &Arc<Ctx>, folder: &Folder, args: &Value, turns: &Arc<Turns>,
         (a, v.iter().filter(|x| x["role"] == "tool").count())
     });
     turns.edit(t, |x| x["note"] = json!(plural(steps, "step", "steps")));
-    answer
+    if answer.len() <= max {
+        return answer;
+    }
+    let cut = crate::work::run::clip(&answer, max);
+    match ctx.app.outputs.save(&turns.chat(), "task", &answer) {
+        Ok(name) => {
+            let rest = format!("{cut}\n[read {name} for all of it]");
+            turns.edit(t, |x| x["full"] = json!(name));
+            rest
+        }
+        Err(_) => cut,
+    }
+}
+
+/// `read` or `search` in a result that was too long for the conversation, kept in `file`.
+fn output(
+    tool: &str,
+    args: &Value,
+    name: &str,
+    file: &std::path::Path,
+    turns: &Arc<Turns>,
+    t: usize,
+    max: usize,
+) -> Result<String, String> {
+    let n = |k: &str| args[k].as_u64().map(|v| v as usize);
+    let result = if tool == "read" {
+        json!(fs::read_part(file, name, n("from").unwrap_or(1), n("limit"), max)?)
+    } else {
+        let query = args["query"].as_str().ok_or("search needs \"query\"")?;
+        json!(fs::search_in(vec![(file.to_path_buf(), name.to_string())], query)?)
+    };
+    let (text, note) = describe(tool, &result, max);
+    turns.edit(t, |x| x["note"] = json!(note));
+    Ok(text)
 }
 
 /// Hold an edit or a command (`pending`: what the card shows, with its `id`) on turn `t` until the user decides. It
@@ -129,13 +176,14 @@ async fn workspace(
     args: &Value,
     turns: &Arc<Turns>,
     t: usize,
+    max: usize,
 ) -> Result<String, String> {
     if name == "run" {
         turns.edit(t, |x| x["command"] = args["command"].clone());
         turns.checkpoint(&ctx.app)?;
     }
     let work = &ctx.app.work;
-    let mut answer = work.tool(&folder.id, name, args, ctx.mode())?;
+    let mut answer = work.tool(&folder.id, name, args, ctx.mode(), max)?;
     if let Answer::Pending(p) = answer {
         let id = p["id"].as_str().unwrap_or("").to_string();
         let d = match hold(ctx, turns, t, p).await {
@@ -160,7 +208,7 @@ async fn workspace(
         }
     }
     let result = match answer {
-        Answer::Run(c) => command(ctx, folder, &c, turns, t).await?,
+        Answer::Run(c) => command(ctx, folder, &c, turns, t, max).await?,
         Answer::Done(v) | Answer::Pending(v) => v,
     };
     // what the step shows besides its note: an edit's diff, or the picture (which the loop sends with the result)
@@ -171,7 +219,7 @@ async fn workspace(
     if name == agents::VIEW_TOOL {
         turns.edit(t, |x| x["image"] = result["image"].clone());
     }
-    let (text, note) = describe(name, &result);
+    let (text, note) = describe(name, &result, max);
     turns.edit(t, |x| x["note"] = json!(note));
     Ok(text)
 }
@@ -183,6 +231,7 @@ async fn command(
     command: &str,
     turns: &Arc<Turns>,
     t: usize,
+    max: usize,
 ) -> Result<Value, String> {
     let out = |piece: &str| {
         turns.edit(t, |x| {
@@ -197,7 +246,9 @@ async fn command(
             x["output"] = json!(o);
         })
     };
-    let result = json!(crate::work::run::run(&folder.path, command, &ctx.settings.limits(), &ctx.cancel, &out).await?);
+    let mut limits = ctx.settings.limits();
+    limits.output_max = limits.output_max.min(max);
+    let result = json!(crate::work::run::run(&folder.path, command, &limits, &ctx.cancel, &out).await?);
     turns.edit(t, |x| {
         x["output"] = result["output"].clone();
         x["exit"] = result["exit"].clone();
