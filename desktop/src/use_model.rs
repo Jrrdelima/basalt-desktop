@@ -401,13 +401,13 @@ mod tests {
         let qwen4_first = json!({"models":[
             {"id":"qwen4","status":{"value":"loaded"}},
             {"id":"qwen3","status":{"value":"unloaded"}}]});
-        // qwen3 runs; or nothing does, because the settings just changed kept it from loading
-        for (qwen3, edited) in [("loaded", "qwen4"), ("failed", "qwen3")] {
+        // qwen3 runs; or nothing does, because its settings kept it from loading, and it is asked for by name
+        for (qwen3, with) in [("loaded", ""), ("failed", "qwen3")] {
             let mut s = state(json!([
                 {"id":"qwen4","status":{"value":"unloaded"}},
                 {"id":"qwen3","status":{"value":qwen3}}]));
             s.page = Page::Models;
-            s.restart_engine(edited);
+            s.restart_engine(with);
             let answer = |s: &mut State, state: &str| {
                 let id = s.outbox.last().unwrap()["id"].clone();
                 s.receive(json!({"id":id,"reply":{"ok":true,"value":{"state":state}}}));

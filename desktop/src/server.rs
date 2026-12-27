@@ -237,10 +237,9 @@ impl State {
         let args = json!(["PUT", "/m/v1/config", body]);
         self.write_config(args, self.server["state"] == "running");
     }
-    /// Stop the engine and start it again with the model that is loaded now, or with `edited` when none is.
-    pub(crate) fn restart_engine(&mut self, edited: &str) {
-        let loaded = self.model();
-        let back = if loaded.is_empty() { edited } else { loaded }.to_owned();
+    /// Stop the engine and start it again with the model `with`, or with the one that is loaded now when it is empty.
+    pub(crate) fn restart_engine(&mut self, with: &str) {
+        let back = if with.is_empty() { self.model() } else { with }.to_owned();
         self.cache.insert("engine-busy".into(), json!(true));
         self.request("manager:request", json!(["POST", "/m/v1/server/stop"]), move |s, r| {
             s.cache.remove("engine-busy");
