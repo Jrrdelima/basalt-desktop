@@ -215,10 +215,7 @@ pub fn spawn(mut cmd: tokio::process::Command) -> std::io::Result<(tokio::proces
         cmd.process_group(0);
         let child = cmd.spawn()?;
         let root = root_of(&child);
-        let watcher = match child.id() {
-            Some(pid) => std::env::current_exe().and_then(|me| watcher(&me, &[], pid)).ok(),
-            None => None,
-        };
+        let watcher = root.and_then(|root| std::env::current_exe().and_then(|me| watcher(&me, &[], root)).ok());
         Ok((child, Guard { _watcher: watcher, root }))
     }
     #[cfg(windows)]
@@ -236,14 +233,14 @@ pub fn spawn(mut cmd: tokio::process::Command) -> std::io::Result<(tokio::proces
     }
 }
 
-/// Start the watcher for the engine `pid`: `program args… engine-watch PID` with a pipe on its stdin that only this
-/// process holds. Returns the pipe's end; dropping it (or this process ending) closes the pipe.
+/// Start the watcher for the engine `pid`, started at `start`: `program args… engine-watch PID START` with a pipe on its
+/// stdin that only this process holds. Returns the pipe's end; dropping it (or this process ending) closes the pipe.
 #[cfg(unix)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub fn watcher(program: &Path, args: &[&str], pid: u32) -> std::io::Result<tokio::process::ChildStdin> {
+pub fn watcher(program: &Path, args: &[&str], (pid, start): (u32, u64)) -> std::io::Result<tokio::process::ChildStdin> {
     let mut w = tokio::process::Command::new(program);
     w.args(args)
-        .args(["engine-watch", &pid.to_string()])
+        .args(["engine-watch", &pid.to_string(), &start.to_string()])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -256,16 +253,11 @@ pub fn watcher(program: &Path, args: &[&str], pid: u32) -> std::io::Result<tokio
     Ok(pipe)
 }
 
-/// The watcher's body (`basalt-manager engine-watch PID`): note the engine `pid`, which must be a child of the
-/// process that started the watcher, wait until stdin closes, then stop the engine if it still runs.
+/// The watcher's body (`basalt-manager engine-watch PID START`): wait until stdin closes, then stop the engine if it still
+/// runs. The Manager says which process that is: it may be gone before the watcher could look.
 #[cfg(unix)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub fn watch(pid: u32) {
-    // SAFETY: getppid has no preconditions.
-    let manager = unsafe { libc::getppid() } as u32;
-    let Some(engine) = find(&snapshot(), pid).filter(|p| p.parent == Some(manager)).map(|p| (p.pid, p.start)) else {
-        return;
-    };
+pub fn watch(pid: u32, start: u64) {
     let mut buf = [0u8; 64];
     loop {
         match std::io::Read::read(&mut std::io::stdin(), &mut buf) {
@@ -275,7 +267,7 @@ pub fn watch(pid: u32) {
             Err(_) => break,
         }
     }
-    stop_tree(engine.0, engine.1, GRACE);
+    stop_tree(pid, start, GRACE);
 }
 
 /// The one thread that starts engines, so the death signal they get is tied to a thread that never ends.
