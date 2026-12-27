@@ -1856,3 +1856,30 @@ fn a_blocked_local_pc_can_still_pair_by_address_code_and_ssh() {
     answer(&mut s, V::Null);
     assert_eq!(s.machine["id"], "ssh");
 }
+
+/// What is typed is given to the Agent once the typing pauses, not at every key.
+#[gpui::test]
+fn a_pause_in_the_typing_keeps_the_draft(cx: &mut TestAppContext) {
+    let (view, cx) = window(cx, Page::Chat);
+    cx.update(|w, app| {
+        view.update(app, |ui, cx| {
+            ui.s.chat.id = "c".into();
+            ui.s.chat.folder = json!({"id":"f"});
+            ui.s.focus = Some("message");
+            ui.sync(w, cx);
+        })
+    });
+    cx.run_until_parked();
+    let asked = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| {
+            let sent = view.read(app).s.outbox.iter().filter(|r| r["args"][0] == "PUT");
+            sent.map(|r| r["args"][2]["text"].clone()).collect::<Vec<_>>()
+        })
+    };
+    cx.simulate_keystrokes("h a l");
+    assert!(asked(cx).is_empty());
+    cx.simulate_keystrokes("f");
+    cx.executor().advance_clock(std::time::Duration::from_millis(400));
+    cx.run_until_parked();
+    assert_eq!(asked(cx), [json!("half")]);
+}

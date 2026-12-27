@@ -77,6 +77,7 @@ impl State {
             self.conv_mut(salty).files.clear();
             if !salty {
                 self.recalled = None;
+                self.keep_draft();
             }
         }
         if self.conv(salty).edit.is_some() {
@@ -126,6 +127,7 @@ impl State {
                         s.conv_mut(salty).id = id.clone();
                         s.conv_mut(salty).seq = v["seq"].as_u64().unwrap_or_default();
                         if !salty {
+                            s.draft_begun();
                             s.unfold_for(&s.chat.folder.clone());
                         }
                     } else if salty {
@@ -210,6 +212,9 @@ impl State {
             .join("\n");
         self.fields.insert(key, draft);
         self.conv_mut(salty).files.splice(..0, list(&body["files"]).iter().cloned());
+        if !salty {
+            self.keep_draft();
+        }
     }
 
     /// Start a reply in every chat that is due, once there is a model to ask.

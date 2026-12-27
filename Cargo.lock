@@ -866,6 +866,7 @@ dependencies = [
  "hmac 0.13.0",
  "http",
  "image",
+ "libc",
  "lol_html",
  "mdns-sd",
  "minisign",

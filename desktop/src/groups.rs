@@ -165,6 +165,7 @@ impl State {
         self.opening = None;
         self.leave();
         self.clear_chat();
+        self.show_draft(&V::Null);
         self.set_draft_folder(folder);
         if self.page == Page::Chat && !self.chat.folder.is_null() {
             self.focus = Some("message");
@@ -367,6 +368,7 @@ impl State {
         if self.opening.as_ref().is_some_and(|o| gone(o.id())) {
             self.opening = None;
         }
+        self.forget_drafts(&gone);
         if gone(&self.chat.id) {
             self.new_chat();
         }

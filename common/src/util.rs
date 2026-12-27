@@ -50,6 +50,10 @@ fn restrict(path: &Path) -> std::io::Result<()> {
 #[cfg(windows)]
 use crate::acl::restrict;
 
+/// How the Manager's answer begins when GitHub takes no more requests from this network for a while. The app keeps its
+/// own checks quiet then.
+pub const GITHUB_LIMIT: &str = "GitHub is limiting requests from your network.";
+
 /// 32 random bytes as hex.
 pub fn random_token() -> String {
     let b: [u8; 32] = rand::random();
@@ -143,8 +147,8 @@ mod windows_tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("key.der");
         std::fs::write(&file, "secret").unwrap();
-        // the Guests group alone
-        let out = Command::new("icacls").arg(&file).args(["/inheritance:r", "/grant:r", "*S-1-5-32-546:F"]).output();
+        // LocalService alone: an account, not a group that the user of a build machine may belong to
+        let out = Command::new("icacls").arg(&file).args(["/inheritance:r", "/grant:r", "*S-1-5-19:F"]).output();
         assert!(out.unwrap().status.success());
         assert_eq!(std::fs::read(&file).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
         assert_eq!(read_private(&file).unwrap(), b"secret");

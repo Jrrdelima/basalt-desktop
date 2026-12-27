@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use basalt_common::util::write_atomic;
 
@@ -52,6 +52,19 @@ struct Cached {
     mtime: u128,
     summary: Summary,
     text: String,
+}
+
+/// The draft of a chat that has not begun.
+pub const NEW: &str = "new";
+/// A draft lies beside the chat's file, under the same name: what is typed, and the attached files as a JSON list.
+const TYPED: &str = "draft";
+const ATTACHED: &str = "draft-files";
+
+fn delete(f: &std::path::Path) -> Result<(), String> {
+    match std::fs::remove_file(f) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {e}", f.display())),
+        _ => Ok(()),
+    }
 }
 
 pub struct ChatStore {
@@ -184,14 +197,53 @@ impl ChatStore {
     }
 
     pub fn remove(&self, id: &str) -> Result<(), String> {
-        let f = self.path(id)?;
-        match std::fs::remove_file(&f) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {e}", f.display())),
-            _ => {
-                crate::interrupted::remove(&f);
-                Ok(())
-            }
+        let chat = self.path(id)?;
+        for f in [&self.draft_file(id, TYPED)?, &self.draft_file(id, ATTACHED)?, &chat] {
+            delete(f)?;
         }
+        crate::interrupted::remove(&chat);
+        Ok(())
+    }
+
+    pub fn exists(&self, id: &str) -> bool {
+        self.path(id).is_ok_and(|f| f.is_file())
+    }
+
+    fn draft_file(&self, id: &str, part: &str) -> Result<PathBuf, String> {
+        if id != NEW && !valid_id(id) {
+            return Err(format!("not a chat id: {id}"));
+        }
+        Ok(self.dir.join(format!("{id}.{part}")))
+    }
+
+    /// What is typed (`text`) and attached (`files`) in a chat and not sent; empty when there is nothing.
+    pub fn draft(&self, id: &str) -> Result<Value, String> {
+        let read = |part| match std::fs::read_to_string(self.draft_file(id, part)?) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            r => r.map_err(|e| format!("{id}: {e}")),
+        };
+        let files: Value = match read(ATTACHED)? {
+            t if t.is_empty() => json!([]),
+            t => serde_json::from_str(&t).map_err(|e| format!("{id}: {e}"))?,
+        };
+        Ok(json!({"text": read(TYPED)?, "files": files}))
+    }
+
+    /// Keep the text or the files of a chat's draft, each only when given: the files can take megabytes, and the text
+    /// changes with every pause in the typing. Neither touches the chat itself nor its place in the list.
+    pub fn keep_draft(&self, id: &str, text: Option<&str>, files: Option<&[Value]>) -> Result<(), String> {
+        let keep = |part, content: Option<String>| -> Result<(), String> {
+            let Some(content) = content else { return Ok(()) };
+            let f = self.draft_file(id, part)?;
+            if content.is_empty() {
+                delete(&f)
+            } else {
+                write_atomic(&f, content.as_bytes())
+            }
+        };
+        let list = files.map(|f| if f.is_empty() { String::new() } else { json!(f).to_string() });
+        keep(TYPED, text.map(String::from))?;
+        keep(ATTACHED, list)
     }
 }
 
@@ -205,7 +257,6 @@ fn floor(s: &str, mut i: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     fn rec(id: &str, title: &str, q: &str) -> Record {
         Record {
@@ -214,6 +265,37 @@ mod tests {
             turns: vec![json!({"role":"user","content":q})],
             ..Record::default()
         }
+    }
+
+    #[test]
+    fn a_draft_stays_with_its_chat_and_goes_with_it() {
+        let d = tempfile::tempdir().unwrap();
+        let open = || ChatStore::new(d.path().to_path_buf()).unwrap();
+        let s = open();
+        let (a, b) = (new_id(), new_id());
+        s.put(rec(&a, "First", "q")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        s.put(rec(&b, "Second", "q")).unwrap();
+        let none = json!({"text": "", "files": []});
+        assert_eq!(s.draft(&a).unwrap(), none);
+        let long = "words and \u{1f30a} \n".repeat(200_000);
+        let files = [json!({"name": "a.png", "image": "data:image/png;base64,AAAA"})];
+        s.keep_draft(&a, Some(&long), Some(&files)).unwrap();
+        s.keep_draft(NEW, Some("an idea"), None).unwrap();
+        // the text alone changes, the files stay
+        s.keep_draft(&a, Some("short"), None).unwrap();
+        let later = open();
+        assert_eq!(later.draft(&a).unwrap(), json!({"text": "short", "files": files}));
+        assert_eq!(later.draft(NEW).unwrap()["text"], "an idea");
+        // a draft is no chat, is not searched and does not move its chat up
+        assert_eq!(later.list().iter().map(|c| c.title.as_str()).collect::<Vec<_>>(), ["Second", "First"]);
+        assert!(later.search("idea", 30).is_empty() && later.search("short", 30).is_empty());
+        // sent: nothing is left
+        later.keep_draft(NEW, Some(""), Some(&[])).unwrap();
+        assert_eq!(later.draft(NEW).unwrap(), none);
+        later.remove(&a).unwrap();
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1, "only the second chat's file");
+        assert!(later.keep_draft("../x", Some("y"), None).is_err());
     }
 
     #[test]

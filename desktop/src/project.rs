@@ -85,6 +85,7 @@ impl State {
             return;
         }
         self.chat.files.push(file);
+        self.keep_draft();
         if self.modal.is_none() {
             self.focus = Some("message");
         }
@@ -170,7 +171,8 @@ mod tests {
         assert_eq!(s.chat.files[0]["image"], "data:image/png;base64,YWJj");
         let data = STANDARD.encode(vec![b'x'; 256 * 1024 + 1]);
         assert!(attachment(&json!({"name":"big.txt","base64":data})).is_err());
-        assert!(s.outbox.is_empty());
+        // the attached picture is kept with the draft; nothing is sent
+        assert!(s.outbox.iter().all(|r| r["args"][1] == "/a/v1/chats/new/draft"));
     }
     #[test]
     fn late_attachments_do_not_leak_to_another_chat() {

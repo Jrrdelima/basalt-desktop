@@ -96,6 +96,8 @@ pub struct State {
     pub removal: Option<crate::preferences::Removal>,
     pub uninstall: crate::uninstall::Uninstall,
     pub update: V,
+    /// The app said once that its own check for engine versions failed.
+    pub(crate) versions_warned: bool,
     /// Updates keep running when the user selects another machine.
     pub(crate) manager_updates: HashMap<String, V>,
     pub manual_updates: bool,
@@ -125,6 +127,8 @@ pub struct State {
     pub(crate) returned: HashMap<String, Vec<V>>,
     /// The commands in the background of every chat.
     pub(crate) jobs: crate::jobs::Jobs,
+    pub(crate) drafts: HashMap<String, crate::drafts::Kept>,
+    pub(crate) draft_typed: u64,
     /// The chat being read from the Agent.
     pub(crate) opening: Option<crate::chat::Opening>,
     pub(crate) opened: u64,
@@ -406,6 +410,7 @@ impl State {
         self.discard_salty(&old_salty);
         self.reset_project();
         self.opening = None;
+        self.forget_saving();
         self.leave();
         self.sending.clear();
         self.changing.clear();
@@ -451,6 +456,7 @@ impl State {
         }
         self.call("stream:subscribe", json!([]), |_, _| {});
         self.load_chats();
+        self.reread_drafts();
         self.fetch("/a/v1/hello");
         self.connecting = 4;
         for key in ["engine", "server", "config", "setup"] {

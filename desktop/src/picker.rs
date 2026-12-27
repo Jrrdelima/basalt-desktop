@@ -336,13 +336,14 @@ mod tests {
         assert_eq!(s.outbox.len(), 1);
         assert!(text(&s.outbox[0]["args"][1]).ends_with("%2Fdemo%2Fa"));
         s.receive(json!({"id":1,"reply":{"ok":true,"value":{"name":"a","base64":"YQ=="}}}));
-        assert!(text(&s.outbox[1]["args"][1]).ends_with("%2Fdemo%2Fc"));
+        // beside the draft that now holds the first file, the second one is read
+        let next = s.outbox.iter().find(|r| text(&r["args"][1]).ends_with("%2Fdemo%2Fc")).unwrap()["id"].clone();
         assert_eq!(s.chat.reading_files, 1);
         s.chat.folder = json!({"id":"folder"});
         s.server = json!({"state":"starting"});
         s.send(false);
         assert!(!s.waits(false));
-        s.receive(json!({"id":2,"reply":{"ok":true,"value":{"name":"c","base64":"Yw=="}}}));
+        s.receive(json!({"id":next,"reply":{"ok":true,"value":{"name":"c","base64":"Yw=="}}}));
         assert_eq!(s.chat.reading_files, 0);
         assert_eq!(s.chat.files.len(), 2);
     }

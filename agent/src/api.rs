@@ -91,6 +91,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/a/v1/chats/{id}", get(open).delete(remove).patch(change))
         .route("/a/v1/chats/{id}/send", post(send).layer(DefaultBodyLimit::max(SEND_BODY_MAX)))
         .route("/a/v1/chats/{id}/queue/{message}", patch(change_queued).delete(remove_queued))
+        .route("/a/v1/chats/{id}/draft", get(draft).put(keep_draft).layer(DefaultBodyLimit::max(SEND_BODY_MAX)))
         .route("/a/v1/salty/suggest", post(suggest))
         .route("/a/v1/chats/{id}/stop", post(stop))
         .route("/a/v1/chats/{id}/jobs", post(act_on_job))
@@ -269,7 +270,32 @@ async fn create(State(app): S, Json(mut b): Json<New>) -> R {
 
 async fn open(State(app): S, Path(id): Path<String>) -> R {
     let s = session(&app, &id)?;
-    Ok(Json(view(&app, &s)))
+    let mut v = view(&app, &s);
+    if !s.ephemeral {
+        v["draft"] = app.chats.draft(&id)?;
+    }
+    Ok(Json(v))
+}
+
+async fn draft(State(app): S, Path(id): Path<String>) -> R {
+    Ok(Json(app.chats.draft(&id)?))
+}
+
+#[derive(Deserialize)]
+struct Draft {
+    text: Option<String>,
+    files: Option<Vec<Value>>,
+}
+
+/// Keep what is typed and attached in a chat and not sent, or in the chat that has not begun (`new`).
+async fn keep_draft(State(app): S, Path(id): Path<String>, Json(b): Json<Draft>) -> R {
+    // a chat that is being deleted takes its draft with it: none is written after it
+    let _io = app.chat_io.lock().unwrap();
+    if id != chats::NEW && app.session(&id).is_none() && !app.chats.exists(&id) {
+        return Err(Bad(StatusCode::NOT_FOUND, format!("no chat {id}")));
+    }
+    app.chats.keep_draft(&id, b.text.as_deref(), b.files.as_deref())?;
+    Ok(Json(json!({})))
 }
 
 #[derive(Deserialize)]

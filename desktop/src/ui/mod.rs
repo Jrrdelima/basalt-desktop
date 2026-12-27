@@ -325,6 +325,19 @@ impl Desktop {
                                 })
                                 .detach();
                             }
+                            if key == "message" {
+                                let typed = ui.s.draft_typed();
+                                cx.spawn_in(w, async move |this, cx| {
+                                    cx.background_executor().timer(std::time::Duration::from_millis(300)).await;
+                                    let _ = this.update_in(cx, |ui, w, cx| {
+                                        ui.s.keep_draft_if(typed);
+                                        if !ui.s.outbox.is_empty() {
+                                            ui.sync(w, cx)
+                                        }
+                                    });
+                                })
+                                .detach();
+                            }
                             if let Some(buddy) = ui.buddy.as_ref().filter(|_| matches!(key, "message" | "salty")) {
                                 let caret = field.read(cx).caret_x();
                                 buddy.update(cx, |b, cx| b.typed(key == "salty", caret, w.scale_factor(), cx));
@@ -679,7 +692,7 @@ impl Desktop {
             && self.s.page.shell()
             && matches!(self.s.modal.as_deref(), None | Some("chat-options" | "project-options"));
         match e.keystroke.key.as_str() {
-            "q" if e.keystroke.modifiers.platform => {
+            "q" if quits(&m) => {
                 if self.s.may_quit() {
                     cx.quit()
                 }
@@ -707,6 +720,10 @@ impl Desktop {
             .bg(rgba(0x151a1fd1))
             .child(self.inputs[key].clone())
     }
+}
+/// Whether Q with these keys quits: Cmd on a Mac, and Ctrl on Linux, where desktops keep the Super key for themselves.
+fn quits(m: &gpui::Modifiers) -> bool {
+    m.platform || (cfg!(target_os = "linux") && m.control && !m.shift && !m.alt)
 }
 impl Render for Desktop {
     fn render(&mut self, w: &mut Window, cx: &mut Cx) -> impl IntoElement {
@@ -942,6 +959,15 @@ mod no_window_tests {
         let text = super::no_window("cannot open windows while headless");
         assert!(text.starts_with("Basalt needs a graphical desktop"), "{text}");
         assert!(text.ends_with("(cannot open windows while headless)"), "{text}");
+    }
+    #[test]
+    fn ctrl_q_quits_on_linux_and_cmd_q_on_a_mac() {
+        use gpui::Modifiers;
+        let linux = cfg!(target_os = "linux");
+        assert!(super::quits(&Modifiers { platform: true, ..Default::default() }));
+        assert_eq!(super::quits(&Modifiers { control: true, ..Default::default() }), linux);
+        assert!(!super::quits(&Modifiers { control: true, shift: true, ..Default::default() }));
+        assert!(!super::quits(&Modifiers::default()));
     }
 }
 #[cfg(test)]

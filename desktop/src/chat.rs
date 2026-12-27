@@ -178,9 +178,10 @@ impl State {
             self.new_chat();
         }
     }
-    /// The open chat is left. What waits in it goes on waiting in the Agent.
+    /// The open chat is left: what is typed stays with it, and what waits in it goes on waiting in the Agent.
     pub(crate) fn leave(&mut self) {
         self.release_queued(false);
+        self.keep_draft();
     }
     /// Read chat `id` from the Agent, and make it the open one (`fresh`) or refresh it in place. The Agent numbers a
     /// chat's events and its answer says the number its state includes: the events that arrive meanwhile wait, and
@@ -228,6 +229,9 @@ impl State {
             s.set_jobs(&id, &v["jobs"]);
             s.sync_approval(false);
             s.sync_question();
+            if fresh {
+                s.show_draft(&v["draft"]);
+            }
             s.due.remove(&id);
             s.returned.remove(&id).into_iter().flatten().rev().for_each(|body| s.give_back(false, body));
             s.queue_changed(false, &v);
@@ -358,6 +362,9 @@ impl State {
         let files = &mut self.conv_mut(salty).files;
         if i < files.len() {
             files.remove(i);
+        }
+        if !salty {
+            self.keep_draft();
         }
     }
     pub fn answer_now(&mut self) {
