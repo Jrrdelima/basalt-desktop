@@ -1,8 +1,9 @@
 //! A stand-in for the Basalt engine, for the end-to-end tests that run without a GPU: `basalt serve --config C
 //! --api-key-file K --host H --port P`. It reports one loaded model and answers chat completions by the markers in the
-//! last question: [slow], [cut], [diff], [create], [edit], [run], [reads], [sweep], [task], [code], [mix], [fast], [think], [docs], [steady]; anything else gets a
+//! last question: [slow], [cut], [diff], [create], [edit], [run], [reads], [sweep], [task], [code], [mix], [fast], [think], [docs], [steady], [ask], [plan]; anything else gets a
 //! short greeting. [die] breaks off half way the first time it is asked, as an engine that died does, and is answered whole
 //! the next time; [die always] breaks off every time; [pages] reads big.txt page by page to its end.
+//! [bg] starts a server in the background and a command that is moved there after a while and fails.
 //! BASALT_FAKE_CONTEXT=N refuses a request of more than N tokens (three characters each) in the engine's words. `GET /v1/fake/log` lists every chat request as `{id, started_ms, ended_ms, end}` where `end` is "done" or
 //! "cancelled" (its client went away before the reply was whole), null while it runs. `POST /v1/answer_now` ends a running reply's thinking, by its `x-client-request-id`. A request without streaming that asks for a commit message gets one, and one that asks to compress a long conversation gets a short summary.
 use std::convert::Infallible;
@@ -374,9 +375,15 @@ fn chunk(d: Value) -> String {
     format!("data: {}\n\n", json!({"choices": [{"delta": d}]}))
 }
 
-/// The frames of a round that calls tools: its note first (when it has one), then each call with its arguments in two
-/// halves, then the end of the round.
-fn call_frames(items: &mut Vec<(u64, Option<String>, bool)>, prompt: usize, note: &str, calls: &[(&str, String)]) {
+/// The frames of a round that calls tools: its note first (when it has one), then each call with its arguments in
+/// pieces of `size` characters, one every `delay` ms (two halves when it is None), then the end of the round.
+fn call_frames(
+    items: &mut Vec<(u64, Option<String>, bool)>,
+    prompt: usize,
+    note: &str,
+    calls: &[(&str, String)],
+    typed: Option<(usize, u64)>,
+) {
     for w in note.split_inclusive(' ') {
         items.push((20, Some(chunk(json!({"content": w}))), false));
     }
@@ -386,16 +393,17 @@ fn call_frames(items: &mut Vec<(u64, Option<String>, bool)>, prompt: usize, note
         let id = format!("call_{round}_{i}");
         items.push((10, Some(chunk(json!({"tool_calls": [{"index": i, "id": id, "type": "function", "function": {"name": name, "arguments": ""}}]}))), false));
         let mid = args.len() / 2;
-        items.push((
-            10,
-            Some(chunk(json!({"tool_calls": [{"index": i, "function": {"arguments": &args[..mid]}}]}))),
-            false,
-        ));
-        items.push((
-            10,
-            Some(chunk(json!({"tool_calls": [{"index": i, "function": {"arguments": &args[mid..]}}]}))),
-            false,
-        ));
+        let (pieces, delay): (Vec<String>, u64) = match typed {
+            Some((size, delay)) => {
+                let chars: Vec<char> = args.chars().collect();
+                (chars.chunks(size).map(|c| c.iter().collect()).collect(), delay)
+            }
+            None => (vec![args[..mid].into(), args[mid..].into()], 10),
+        };
+        for piece in pieces {
+            let part = json!({"tool_calls": [{"index": i, "function": {"arguments": piece}}]});
+            items.push((delay, Some(chunk(part)), false));
+        }
     }
     items.push((0, Some(format!("data: {}\n\n", json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": prompt, "completion_tokens": 5}}))), false));
     items.push((0, Some("data: [DONE]\n\n".into()), false));
@@ -421,7 +429,12 @@ enum Step {
     Die(&'static str),
     Call(Vec<(&'static str, String)>),
     Note(&'static str, Vec<(&'static str, String)>),
+    /// Calls written out at the speed of a model.
+    Type(Vec<(&'static str, String)>),
 }
+
+/// A drawing with what models put into them: a gradient, a style sheet, copies, an effect, and a script that must not run.
+const PELICAN: &str = include_str!("pelican.svg");
 
 fn decide(b: &Value) -> Step {
     let msgs = b["messages"].as_array().cloned().unwrap_or_default();
@@ -542,8 +555,59 @@ fn decide(b: &Value) -> Step {
             None => say("Read big.txt to its end."),
         };
     }
+    if tools > 0 && q.contains("[ask]") {
+        // a question with answers to pick, then what was picked
+        let ask = json!({"question": "Which database?", "options": ["Postgres", "SQLite"]}).to_string();
+        return match last["role"].as_str() {
+            Some("tool") => say(&text_of(&last)),
+            _ => Step::Note("There are two ways to store it.", vec![("ask", ask)]),
+        };
+    }
+    if tools > 0 && (q.contains("[plan]") || q.contains("Go ahead with the plan")) {
+        // a write that plan mode refuses, then the plan; the same write once the plan is approved
+        let done = last["role"] == "tool";
+        return match (q.contains("[plan]"), done) {
+            (true, true) => say("## Plan\nAdd planned.txt.\n\n1. Write planned.txt with one line."),
+            (false, true) => say("All done."),
+            _ => Step::Call(vec![("write", json!({"path": "planned.txt", "content": "planned\n"}).to_string())]),
+        };
+    }
     if last["role"] == "tool" {
         return say("All done.");
+    }
+    if tools > 0 && q.contains("[type]") {
+        // files written a few characters at a time: a long one, then a change to another
+        let rows = |i: usize| format!("  {{ id: {i}, name: \"Column {i}\", height: {} }},\n", 40 + i * 7 % 60);
+        let long = format!("export const columns = [\n{}];\n", (0..120).map(rows).collect::<String>());
+        // the path first, as models write it: an object of serde_json would sort its names
+        let page = format!(r#"{{"path": "src/columns.ts", "content": {}}}"#, json!(long));
+        let edit = r#"{"path": "greet.txt", "old": "world\n", "new": "columns\nand a second line\n"}"#;
+        return Step::Type(vec![("write", page), ("edit", edit.into())]);
+    }
+    if tools > 0 && q.contains("[draw]") {
+        return Step::Type(vec![("write", format!(r#"{{"path": "pelican.svg", "content": {}}}"#, json!(PELICAN)))]);
+    }
+    if let Some(news) = q.strip_prefix("[Not from the user] ") {
+        // the end of a command in the background reaches the model in the user's place
+        return say(&format!("I see. {}", news.lines().next().unwrap_or_default()));
+    }
+    if tools > 0 && q.contains("[bg]") {
+        // a server in the background, then a command that is moved there when it takes too long, and fails
+        let (serve, build) = if cfg!(windows) {
+            (
+                "echo Local: http://localhost:8123/& for /L %i in (1,1,9999) do @(echo request %i& ping -n 3 127.0.0.1 >nul)",
+                "(for /L %i in (1,1,40) do @(echo Compiling part %i& ping -n 2 127.0.0.1 >nul)) & echo error: part 40 failed& exit 1",
+            )
+        } else {
+            (
+                "echo 'Local: http://localhost:8123/'; i=0; while sleep 2; do i=$((i+1)); echo \"request $i\"; done",
+                "for i in $(seq 40); do echo \"Compiling part $i\"; sleep 1; done; echo 'error: part 40 failed'; exit 1",
+            )
+        };
+        return Step::Call(vec![
+            ("run", json!({"command": serve, "background": true}).to_string()),
+            ("run", json!({"command": build}).to_string()),
+        ]);
     }
     if tools > 0 && q.contains("[img]") {
         // an image written as a new file: a one-line SVG
@@ -698,8 +762,9 @@ async fn chat(headers: axum::http::HeaderMap, Json(b): Json<Value>) -> Response 
             items.push((0, Some(format!("data: {error}\n\n")), false));
             items.push((0, Some("data: [DONE]\n\n".into()), false));
         }
-        Step::Call(calls) => call_frames(&mut items, prompt, "", &calls),
-        Step::Note(note, calls) => call_frames(&mut items, prompt, note, &calls),
+        Step::Call(calls) => call_frames(&mut items, prompt, "", &calls, None),
+        Step::Note(note, calls) => call_frames(&mut items, prompt, note, &calls, None),
+        Step::Type(calls) => call_frames(&mut items, prompt, "", &calls, Some((6, 5))),
     }
     let s = stream::unfold((items.into_iter(), tracked), move |(mut it, tracked)| {
         let rid = rid.clone();

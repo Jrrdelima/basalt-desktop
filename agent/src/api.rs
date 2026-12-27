@@ -9,7 +9,7 @@ use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use futures_util::{Stream, StreamExt};
 use serde::Deserialize;
@@ -22,10 +22,12 @@ use crate::agents::{self, Agent};
 use crate::app::{App, Sess};
 use crate::chats::{self, Record};
 use crate::interrupted::Keeper;
+use crate::jobs::{Act, Jobs};
 use crate::model::Endpoint;
 use crate::projects;
-use crate::runloop::{run, Ctx, Decision, Mode, Model, Outcome};
-use crate::turns::Turns;
+use crate::queue::{self, Queue, Waiting};
+use crate::runloop::{run, unsaved, Ctx, Decision, Mode, Model, Outcome};
+use crate::turns::{End, Turns};
 
 type S = State<Arc<App>>;
 type R = Result<Json<Value>, Bad>;
@@ -88,8 +90,11 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/a/v1/chats", get(list).merge(post(create).layer(DefaultBodyLimit::max(ENGINE_BODY_MAX))))
         .route("/a/v1/chats/{id}", get(open).delete(remove).patch(change))
         .route("/a/v1/chats/{id}/send", post(send).layer(DefaultBodyLimit::max(SEND_BODY_MAX)))
+        .route("/a/v1/chats/{id}/queue/{message}", patch(change_queued).delete(remove_queued))
         .route("/a/v1/salty/suggest", post(suggest))
         .route("/a/v1/chats/{id}/stop", post(stop))
+        .route("/a/v1/chats/{id}/jobs", post(act_on_job))
+        .route("/a/v1/chats/{id}/output/{name}", get(output))
         .route("/a/v1/chats/{id}/answer_now", post(answer_now))
         .route("/a/v1/chats/{id}/decide", post(decide))
         .route("/a/v1/chats/{id}/title", post(title))
@@ -149,26 +154,37 @@ fn listed(app: &App) -> Vec<Value> {
             c.folder = projects::placed(&mut places, c.folder);
             let mut v = json!(c);
             if let Some(s) = app.session(&c.id) {
-                let ((streaming, waiting), seq) = s.turns.observe(|t| {
+                let ((streaming, waiting, due), seq) = s.turns.observe(|t| {
                     let live = s.running.lock().unwrap().is_some();
-                    (live, crate::turns::waiting(t, live))
+                    let due = s.turns.queued(|q| q.due(crate::turns::busy(t, live)).map(str::to_string));
+                    (live, crate::turns::waiting(t, live), due)
                 });
+                v["due"] = json!(due);
                 v["streaming"] = json!(streaming);
                 v["waiting"] = json!(waiting);
                 v["seq"] = json!(seq);
+                v["jobs"] = json!(app.jobs.names(&c.id));
             }
             v
         })
         .collect()
 }
 
-/// The chat as the app reads it. `seq` is the number of the last event this state includes: the app applies the events
-/// numbered above it and no others, so a reply that ends or a patch that lands while it reads is neither lost nor
-/// counted twice.
+/// The chat as the app reads it, with what waits in it (the fields of a `queue` event). `seq` is the number of the last
+/// event this state includes: the app applies the events numbered above it and no others, so a reply that ends or a
+/// patch that lands while it reads is neither lost nor counted twice.
 fn view(app: &App, s: &Sess) -> Value {
-    let ((turns, streaming), seq) = s.turns.observe(|t| (t.to_vec(), s.running.lock().unwrap().is_some()));
-    json!({"id": s.id, "title": *s.title.lock().unwrap(), "named": *s.named.lock().unwrap(), "folder": *s.folder.lock().unwrap(),
-           "mode": *s.mode.lock().unwrap(), "turns": turns, "streaming": streaming, "seq": seq, "ephemeral": s.ephemeral, "name": app.name})
+    let ((turns, writing, streaming, queue), seq) = s.turns.observe(|t| {
+        let live = s.running.lock().unwrap().is_some();
+        (t.to_vec(), s.turns.writing(), live, s.turns.queued(|q| q.view(crate::turns::busy(t, live))))
+    });
+    let mut v = json!({"id": s.id, "title": *s.title.lock().unwrap(), "named": *s.named.lock().unwrap(), "folder": *s.folder.lock().unwrap(),
+           "mode": *s.mode.lock().unwrap(), "turns": turns, "writing": writing, "streaming": streaming, "seq": seq, "ephemeral": s.ephemeral, "name": app.name});
+    for key in ["queue", "paused", "due"] {
+        v[key] = queue[key].clone();
+    }
+    v["jobs"] = json!(app.jobs.view(&s.id));
+    v
 }
 
 fn register(app: &App, id: String, rec: Record, ephemeral: bool) -> Arc<Sess> {
@@ -183,6 +199,9 @@ fn register(app: &App, id: String, rec: Record, ephemeral: bool) -> Arc<Sess> {
         running: None.into(),
         mode: Mode::of(&rec.mode).into(),
     });
+    if !rec.queue.is_empty() {
+        s.turns.queue(|q| *q = Queue::read_back(rec.queue));
+    }
     app.sessions.lock().unwrap().insert(id, s.clone());
     s
 }
@@ -206,6 +225,7 @@ fn session(app: &App, id: &str) -> Result<Arc<Sess>, Bad> {
             Err(e) => eprintln!("basalt-agent: {e}"),
         }
     }
+    crate::jobs::orphaned(&mut rec.turns, false);
     Ok(register(app, id.to_string(), rec, false))
 }
 
@@ -224,7 +244,9 @@ struct New {
     ephemeral: bool,
 }
 
-async fn create(State(app): S, Json(b): Json<New>) -> R {
+async fn create(State(app): S, Json(mut b): Json<New>) -> R {
+    b.turns.iter_mut().filter_map(|t| t.get_mut("files")).for_each(crate::attached::whole);
+    crate::jobs::orphaned(&mut b.turns, true);
     let id = if b.ephemeral { format!("e_{}", &basalt_common::util::random_token()[..16]) } else { chats::new_id() };
     let named = !b.title.is_empty();
     let title = if named { b.title.clone() } else { chats::title_of(&b.turns) };
@@ -282,9 +304,7 @@ async fn change(State(app): S, Path(id): Path<String>, Json(b): Json<Change>) ->
         *s.named.lock().unwrap() = true;
         app.emit(json!({"type": "title", "chat": s.id, "title": t}));
     }
-    if !s.ephemeral && !s.turns.snapshot().is_empty() {
-        app.save(&s)?;
-    }
+    app.save(&s)?;
     Ok(Json(view_head(&app, &s)))
 }
 
@@ -385,13 +405,18 @@ async fn send(State(app): S, Path(id): Path<String>, Json(b): Json<Send>) -> R {
     let replies =
         registration.as_mut().ok_or_else(|| Bad(StatusCode::SERVICE_UNAVAILABLE, "Agent is closing".into()))?;
     let s = session(&app, &id)?;
-    if s.running.lock().unwrap().is_some() {
-        return Err(Bad(StatusCode::CONFLICT, "a reply is already running in this chat".into()));
+    let running = s.running.lock().unwrap().is_some();
+    let conflict = |why: &str| Err(Bad(StatusCode::CONFLICT, why.into()));
+    if running && (b.from.is_some() || b.answer.is_some()) {
+        return conflict("a reply is already running in this chat");
+    }
+    if b.from.is_some() && s.turns.queued(Queue::shows) {
+        return conflict("Send or delete the waiting messages first.");
     }
     if let Some(a) = &b.answer {
         let place = |t: &[Value]| crate::ask::open(t).into_iter().find(|i| t[*i]["tool_call_id"] == a.id);
         let Some(at) = s.turns.read(place) else {
-            return Err(Bad(StatusCode::CONFLICT, "This question is no longer open.".into()));
+            return conflict("This question is no longer open.");
         };
         let asked = s.turns.read(|t| t[at].clone());
         let mut answered = asked.clone();
@@ -403,55 +428,67 @@ async fn send(State(app): S, Path(id): Path<String>, Json(b): Json<Send>) -> R {
             return Ok(Json(view_head(&app, &s)));
         }
         // when the reply cannot go on, the question is still there to be answered
-        if let Err(e) = app.save(&s).map_err(Bad::from).and_then(|_| reply(&app, replies, &s, b)) {
+        if let Err(e) = app.save(&s).map_err(Bad::from).and_then(|_| reply(&app, replies, &s, b, None)) {
             s.turns.edit(at, |t| *t = asked);
             s.turns.flush();
             return Err(e);
         }
         return Ok(Json(view_head(&app, &s)));
     }
-    if b.resume {
-        let open = |t: &[Value]| t.last().is_some_and(|t| t["role"] != "assistant" && t["role"] != "summary");
-        if !s.turns.read(open) {
-            return Err(Bad(StatusCode::CONFLICT, "there is nothing to answer in this chat".into()));
-        }
+    let new = if b.resume { None } else { Some(question(&app, &s, &b)?) };
+    // a message written while questions of the model are open is the answer to them, and goes before what waits
+    let open = if b.resume { vec![] } else { s.turns.read(crate::ask::open) };
+    let asked = s.turns.read(|t| open.iter().map(|i| (*i, t[*i].clone())).collect::<Vec<_>>());
+    open.iter().for_each(|i| s.turns.edit(*i, crate::ask::answer_in_words));
+    let first = !open.is_empty();
+    // a running reply takes the message at its next step; without a model it waits for one
+    let taken = if running || b.model.is_empty() {
+        new.map_or(Ok(()), |w| queue::add(&app, &s, w, first)).map_err(Bad::from)
     } else {
-        question(&app, &s, &b)?;
+        reply(&app, replies, &s, b, new.map(|w| (w, first)))
+    };
+    if taken.is_err() {
+        asked.into_iter().for_each(|(i, was)| s.turns.edit(i, |t| *t = was));
+        s.turns.flush();
     }
-    reply(&app, replies, &s, b)?;
+    taken?;
     Ok(Json(view_head(&app, &s)))
 }
 
-/// Add the question to the chat, in the place of turn `from` and everything after it when it says so.
-fn question(app: &App, s: &Sess, b: &Send) -> Result<(), Bad> {
-    let kept = s.turns.read(|t| pictures(&t[..b.from.unwrap_or(t.len()).min(t.len())]));
-    if kept + pictures(&[json!({"files": b.files})]) > app.pictures_max.load(std::sync::atomic::Ordering::Relaxed) {
-        return Err(Bad(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "This chat holds too many pictures to send together. Start a new chat for this question.".into(),
-        ));
-    }
-    if let Some(n) = b.from {
-        s.turns.truncate(n);
-    }
-    for i in s.turns.read(crate::ask::open) {
-        s.turns.edit(i, crate::ask::answer_in_words);
-    }
+/// The question as it waits for a reply, refused when the chat would hold more pictures than one request takes.
+fn question(app: &App, s: &Sess, b: &Send) -> Result<Waiting, Bad> {
     let mut q = json!({"role": "user", "content": b.text});
     if b.agent == "work" {
         q["mode"] = json!(b.mode);
     }
     if !b.files.is_empty() {
         q["files"] = json!(b.files);
+        crate::attached::whole(&mut q["files"]);
     }
-    s.turns.push(q);
-    s.turns.flush();
-    app.save(s)?;
-    Ok(())
+    let q = Waiting::new(q, b.model.clone(), b.think.clone());
+    let kept = s.turns.read(|t| pictures(&t[..b.from.unwrap_or(t.len()).min(t.len())]));
+    let waits = s.turns.queued(|q| q.turns().map(|t| pictures(std::slice::from_ref(t))).sum::<usize>());
+    if kept + waits + pictures(std::slice::from_ref(&q.turn))
+        > app.pictures_max.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return Err(Bad(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "This chat holds too many pictures to send together. Start a new chat for this question.".into(),
+        ));
+    }
+    Ok(q)
 }
 
-/// Start a reply to what the chat ends with. Every run of a chat starts here.
-fn reply(app: &Arc<App>, replies: &mut tokio::task::JoinSet<()>, s: &Arc<Sess>, b: Send) -> Result<(), Bad> {
+/// Start a reply to what waits, `new` last or first of it (and in the place of turn `from` and everything after it when
+/// it says so), or to what the chat ends with (a tool's result, a notice). Every run of a chat starts here. A refusal
+/// changes nothing.
+fn reply(
+    app: &Arc<App>,
+    replies: &mut tokio::task::JoinSet<()>,
+    s: &Arc<Sess>,
+    b: Send,
+    new: Option<(Waiting, bool)>,
+) -> Result<(), Bad> {
     while replies.try_join_next().is_some() {}
     if s.turns.read(|t| !crate::ask::open(t).is_empty()) {
         return Err(Bad(StatusCode::CONFLICT, "a question waits for your answer in this chat".into()));
@@ -467,6 +504,21 @@ fn reply(app: &Arc<App>, replies: &mut tokio::task::JoinSet<()>, s: &Arc<Sess>, 
         ("work", Some(f)) => Some(agents::work(&f, &app.name, b.vision, &settings)),
         _ => None,
     };
+    if let Some(n) = b.from {
+        s.turns.truncate(n);
+        if !s.turns.queued(Queue::is_empty) {
+            let kept = s.turns.snapshot();
+            s.turns.queue(|q| q.cut_back(&kept));
+        }
+        s.turns.read(|t| Jobs::keep_only(app, &s.id, t));
+    }
+    // a chat that goes on by itself stays in its own mode, whatever the app shows
+    let mode = if b.resume { s.mode.lock().unwrap().unwrap_or(b.mode) } else { b.mode };
+    let asked = queue::ask(app, s, new, mode)?;
+    if !asked && !s.turns.read(|t| t.last().is_some_and(|t| t["role"] != "assistant" && t["role"] != "summary")) {
+        // what waited was taken back meanwhile
+        return Ok(());
+    }
     let model = Model {
         ep: ep.clone(),
         name: b.model.clone(),
@@ -477,29 +529,99 @@ fn reply(app: &Arc<App>, replies: &mut tokio::task::JoinSet<()>, s: &Arc<Sess>, 
     let ctx = Ctx::new(app.clone(), model, settings);
     s.turns.status(true, false, || *s.running.lock().unwrap() = Some(ctx.clone()));
     if !salty {
-        app.set_mode(s, b.mode);
+        app.set_mode(s, mode);
     }
     let (a, s2) = (app.clone(), s.clone());
-    let keeper = Keeper::start(app, s);
+    let mut keeper = Keeper::start(app, s);
     replies.spawn(async move {
-        let started = std::time::Instant::now();
-        let out = run(&ctx, &s2.turns, agent.as_ref(), true).await;
-        // how long the question took, tool rounds included, on its last turn ("Worked for 9 s")
-        if let Some(last) = s2.turns.read(|t| t.len().checked_sub(1)) {
-            s2.turns.edit(last, |t| t["took"] = json!(started.elapsed().as_secs_f64()));
+        let mut out = run(&ctx, &s2.turns, agent.as_ref(), true).await;
+        let mut answered = false;
+        loop {
+            answered |= out != Outcome::Stopped;
+            if out == Outcome::Done {
+                // what was sent during the last words is answered next
+                match queue::join(&ctx, &s2.turns, true) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        out = run(&ctx, &s2.turns, agent.as_ref(), true).await;
+                        continue;
+                    }
+                    Err(e) => out = unsaved(&s2.turns, &e),
+                }
+            }
+            ctx.lap(&s2.turns);
+            s2.turns.flush();
+            let saved = a.save(&s2).is_ok();
+            if let Some(k) = keeper.take() {
+                k.end(saved);
+            }
+            let stopped = out == Outcome::Stopped && ctx.cancel.is_cancelled();
+            let more = |q: &Queue| q.ready(|w| w.fits(&ctx.model, true));
+            let end = End {
+                goes_on: out == Outcome::Done,
+                failed: matches!(out, Outcome::Stopped | Outcome::Capped),
+                stopped,
+            };
+            if s2.turns.finish(end, more, || *s2.running.lock().unwrap() = None) {
+                break;
+            }
+            // a message came at the last moment: it goes on
+            keeper = Keeper::start(&a, &s2);
         }
-        s2.turns.flush();
-        let saved = a.save(&s2).is_ok();
-        if let Some(k) = keeper {
-            k.end(saved);
-        }
-        let stopped = out == Outcome::Stopped && ctx.cancel.is_cancelled();
-        s2.turns.status(false, stopped, || *s2.running.lock().unwrap() = None);
-        if out != Outcome::Stopped {
+        if answered {
             tokio::spawn(async move { name_chat(&a, &s2, &ep, &b.model).await });
         }
     });
     Ok(())
+}
+
+/// Stop a command of the chat, or let the reply go on without the one it waits for.
+async fn act_on_job(State(app): S, Path(id): Path<String>, Json(b): Json<Act>) -> R {
+    app.jobs.act(&session(&app, &id)?.id, &b).await;
+    Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+struct Part {
+    /// Only this many bytes of the end, from a whole line on.
+    last: Option<usize>,
+}
+
+/// What a command printed, from its file: `text`, its whole size, and where the file is.
+async fn output(State(app): S, Path((id, name)): Path<(String, String)>, Query(q): Query<Part>) -> R {
+    let gone = |e: String| Bad(StatusCode::NOT_FOUND, e);
+    let file = app.outputs.find(&id, &format!("{}{name}", crate::outputs::PREFIX)).expect("it has the prefix");
+    let file = file.map_err(gone)?;
+    let (text, size) = crate::jobs::end_of(&file, q.last.unwrap_or(usize::MAX))
+        .map_err(|e| gone(format!("{}: {e}", file.display())))?;
+    Ok(Json(json!({"text": text, "size": size, "path": file})))
+}
+
+/// Change a message that waits: its words, its place, that it is held while the user edits it, or "Send now".
+async fn change_queued(State(app): S, Path((id, message)): Path<(String, String)>, Json(b): Json<queue::Change>) -> R {
+    let s = session(&app, &id)?;
+    let now = b.now;
+    s.turns.queue(|q| q.change(&message, b)).map_err(refused)?;
+    app.save(&s)?;
+    if now {
+        let ctx = s.running.lock().unwrap().clone();
+        if let Some(ctx) = ctx {
+            ctx.cut();
+        }
+    }
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn remove_queued(State(app): S, Path((id, message)): Path<(String, String)>) -> R {
+    let s = session(&app, &id)?;
+    s.turns.queue(|q| q.remove(&message)).map_err(refused)?;
+    app.save(&s)?;
+    Ok(Json(json!({"ok": true})))
+}
+
+fn refused(why: String) -> Bad {
+    let gone = why == queue::GONE;
+    Bad(if gone { StatusCode::CONFLICT } else { StatusCode::BAD_REQUEST }, why)
 }
 
 fn view_head(app: &App, s: &Sess) -> Value {

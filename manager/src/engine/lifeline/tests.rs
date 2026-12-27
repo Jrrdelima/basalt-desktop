@@ -1,4 +1,6 @@
 use super::*;
+use std::ffi::OsString;
+use std::path::PathBuf;
 
 fn p(pid: u32, parent: u32, start: u64, user: &str, cmd: &[&str]) -> Proc {
     Proc {

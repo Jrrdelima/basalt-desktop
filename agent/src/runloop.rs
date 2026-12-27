@@ -3,6 +3,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use serde_json::{json, Value};
 use tokio::sync::oneshot;
@@ -100,6 +101,10 @@ pub struct Ctx {
     mode: Mutex<Mode>,
     pub cancel: CancellationToken,
     pub waiting: Mutex<std::collections::HashMap<String, Held>>,
+    /// When the question that is being answered was asked.
+    asked: Mutex<Instant>,
+    /// Ends the reply being written, for a message that goes out now. None while a tool runs.
+    cut: Mutex<Option<CancellationToken>>,
     /// The engine request streaming now, by the `x-client-request-id` it was sent with: what Answer now names.
     pub request: Mutex<Option<String>>,
 }
@@ -113,6 +118,8 @@ impl Ctx {
             mode: Default::default(),
             cancel: CancellationToken::new(),
             waiting: Default::default(),
+            asked: Mutex::new(Instant::now()),
+            cut: Default::default(),
             request: Default::default(),
         })
     }
@@ -130,6 +137,26 @@ impl Ctx {
             for (_, h) in edits {
                 let _ = h.tx.send(Decision::planning());
             }
+        }
+    }
+
+    /// The answer up to here is one of its own: how long it took goes on its last turn ("Worked for 9 s").
+    pub fn lap(&self, turns: &Arc<Turns>) {
+        let took = self.asked.lock().unwrap().elapsed().as_secs_f64();
+        if let Some(last) = turns.read(|t| t.len().checked_sub(1)) {
+            turns.edit(last, |t| t["took"] = json!(took));
+        }
+    }
+
+    /// Another question starts now.
+    pub fn asks(&self) {
+        *self.asked.lock().unwrap() = Instant::now();
+    }
+
+    /// "Send now": the reply being written ends where it is. A tool that runs is left alone.
+    pub fn cut(&self) {
+        if let Some(cut) = &*self.cut.lock().unwrap() {
+            cut.cancel();
         }
     }
 
@@ -185,6 +212,17 @@ pub fn run<'a>(ctx: &'a Arc<Ctx>, turns: &'a Arc<Turns>, agent: Option<&'a Agent
         let head = Head { agent, state: state.map(String::as_str) };
         let (mut room, mut repeats, mut round) = (Room::new(ctx.model.max_context), Repeats::default(), 0);
         loop {
+            if main {
+                // what the user sent meanwhile is a question of its own, with rounds of its own
+                match crate::queue::join(ctx, turns, false) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        round = 0;
+                        repeats.reset();
+                    }
+                    Err(e) => return unsaved(turns, &e),
+                }
+            }
             if room.make(ctx, turns, head).await {
                 repeats.reset();
             }
@@ -196,7 +234,16 @@ pub fn run<'a>(ctx: &'a Arc<Ctx>, turns: &'a Arc<Turns>, agent: Option<&'a Agent
                 sent.push(json!({"role": "system", "content": a.last_round}));
             }
             let (mut calls, mut error, mut ended) = (vec![], None, None);
-            let reply = stream(ctx, turns, m, agent.filter(|_| !last), sent).await;
+            // only the chat's own reply can be cut short, not a subagent's
+            let cut = CancellationToken::new();
+            if main {
+                *ctx.cut.lock().unwrap() = Some(cut.clone());
+            }
+            let reply = stream(ctx, turns, m, agent.filter(|_| !last), sent, &cut).await;
+            if main {
+                *ctx.cut.lock().unwrap() = None;
+            }
+            let short = matches!(reply, Err(Fail::Cut));
             let too_long = match &reply {
                 Err(Fail::TooLong { prompt, context, .. }) => Some((*prompt, *context)),
                 Ok(r) if r.finish == "length" => turns.read(|t| filled(&t[m], room.context)),
@@ -212,6 +259,8 @@ pub fn run<'a>(ctx: &'a Arc<Ctx>, turns: &'a Arc<Turns>, agent: Option<&'a Agent
                 m = turns.push(half);
             }
             match reply {
+                // what waits joins before the next round
+                Err(Fail::Cut) => {}
                 Err(Fail::Aborted) => ended = Some(Outcome::Stopped),
                 Err(Fail::TooLong { .. }) if ctx.cancel.is_cancelled() => ended = Some(Outcome::Stopped),
                 Err(Fail::Error(e) | Fail::TooLong { said: e, .. }) => {
@@ -235,6 +284,7 @@ pub fn run<'a>(ctx: &'a Arc<Ctx>, turns: &'a Arc<Turns>, agent: Option<&'a Agent
             let plan = main && ended == Some(Outcome::Done) && turns.read(|t| crate::plan::made(t, m, ctx.mode()));
             // a round is closed here, in one edit: no patch shows half of its end
             turns.edit(m, |t| {
+                turns.written(m);
                 if plan {
                     t["plan"] = json!(true);
                 }
@@ -247,7 +297,13 @@ pub fn run<'a>(ctx: &'a Arc<Ctx>, turns: &'a Arc<Turns>, agent: Option<&'a Agent
                 if !calls.is_empty() {
                     t["tool_calls"] = json!(calls);
                 }
+                if short {
+                    t["cut"] = json!(true);
+                }
             });
+            if short {
+                continue;
+            }
             let (Some(agent), None) = (agent, &ended) else { return ended.unwrap_or(Outcome::Done) };
             room.fits();
             let max = crate::size::per_result(room.context, calls.len());
@@ -262,6 +318,12 @@ pub fn run<'a>(ctx: &'a Arc<Ctx>, turns: &'a Arc<Turns>, agent: Option<&'a Agent
             round += 1;
         }
     })
+}
+
+/// The chat could not be saved: the reply ends, and its last line says why.
+pub fn unsaved(turns: &Arc<Turns>, e: &str) -> Outcome {
+    turns.push(json!({"role": "assistant", "content": "", "error": format!("Could not save this chat. {e}")}));
+    Outcome::Stopped
 }
 
 /// The prompt a reply came after, when the reply `t` filled the context to its end and the prompt had most of it: with a
@@ -313,7 +375,8 @@ async fn call_tools(
         }))
         .await;
         for ((c, t), out) in batch.into_iter().zip(results) {
-            if let Some(note) = repeats.see(c, &out) {
+            // a question to the user has no result yet
+            if let Some(note) = Some(&out).filter(|o| !o.is_empty()).and_then(|o| repeats.see(c, o)) {
                 turns.edit(t, |x| x["content"] = json!(format!("{out}\n{note}")));
             }
         }

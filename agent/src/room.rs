@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
+use crate::agents::Agent;
 use crate::app::App;
+use crate::attached;
 use crate::compact::{
     boundary, chars_of, kept_question, last_marker, plan, summarize, used_tokens, Head, Plan, Summary, CHARS_PER_TOKEN,
 };
@@ -36,9 +38,12 @@ impl Room {
         Room { context, failed: false, refused: false }
     }
 
-    /// Before a round: when the context is filling up, shorten the results of earlier questions, and when it is nearly
+    /// Before a round: cut the files of a new question to size. When the context is filling up, shorten the results of earlier questions, and when it is nearly
     /// full, summarize the older turns. Answers whether a summary was added.
     pub async fn make(&mut self, ctx: &Arc<Ctx>, turns: &Arc<Turns>, head: Head<'_>) -> bool {
+        if head.agent.is_some_and(Agent::reads) {
+            attached::fit_new(&ctx.app, turns, self.context);
+        }
         if shorten(&ctx.app, turns, self.context) > 0 {
             // the shortened results show in the next round's count, which decides on a summary
             turns.flush();
@@ -56,7 +61,7 @@ impl Room {
     }
 
     /// The engine refused the turns as too long (`prompt` tokens for its `context`; 0 when it did not say): summarize
-    /// what can be, then cut the longest results until the rest fits. Answers whether to send again; one time only.
+    /// what can be, then cut the longest results and files until the rest fits. Answers whether to send again; one time only.
     pub async fn refused(
         &mut self,
         ctx: &Arc<Ctx>,
@@ -84,11 +89,8 @@ impl Room {
             None => false,
         };
         let room = (self.context as f64 * AFTER_REFUSAL * per_token) as usize;
-        let (all, results) = turns.read(|t| {
-            let from = last_marker(t).map_or(0, |i| i + 1);
-            (sent(t), t[from..].iter().filter(|t| t["role"] == "tool").map(chars_of).sum::<usize>())
-        });
-        let cut = all > room && cut_results(&ctx.app, turns, room.saturating_sub(all - results));
+        let all = turns.read(sent);
+        let cut = all > room && cut_to_fit(&ctx.app, turns, all, room, head.agent.is_some_and(Agent::reads));
         turns.flush();
         !ctx.cancel.is_cancelled() && (summarized || cut)
     }
@@ -162,24 +164,45 @@ pub fn shorten(app: &App, turns: &Arc<Turns>, max_context: u64) -> usize {
     n
 }
 
-/// Cut the longest results the next request would carry, the newest included, until they take `room` bytes together.
-/// Answers whether any was long enough to cut.
-fn cut_results(app: &App, turns: &Arc<Turns>, room: usize) -> bool {
-    let from = turns.read(|t| last_marker(t).map_or(0, |i| i + 1));
+/// Cut the longest results and attached files of the next request, the newest included, until its `all` bytes are `room`.
+/// A model that cannot read (`reads`) keeps its files whole. Answers whether any was long enough to cut.
+fn cut_to_fit(app: &App, turns: &Arc<Turns>, all: usize, room: usize, reads: bool) -> bool {
+    let (from, kept) = turns.read(|t| {
+        let marker = last_marker(t);
+        (marker.map_or(0, |i| i + 1), marker.and_then(|i| kept_question(t, i)))
+    });
+    let sent = |i: usize| i >= from || Some(i) == kept;
     let len = |t: &Value| t["content"].as_str().map_or(0, str::len);
-    let sizes: Vec<usize> = turns.read(|t| t[from..].iter().filter(|t| t["role"] == "tool").map(len).collect());
-    let limit = size::level(&sizes, room).max(SHORTEST_RESULT);
+    let sizes: Vec<usize> = turns.read(|t| {
+        let mut out = Vec::new();
+        for (_, t) in t.iter().enumerate().filter(|(i, _)| sent(*i)) {
+            if t["role"] == "tool" {
+                out.push(len(t));
+            } else if reads {
+                out.extend(t["files"].as_array().into_iter().flatten().map(attached::len));
+            }
+        }
+        out
+    });
+    let fixed = all.saturating_sub(sizes.iter().sum());
+    let limit = size::level(&sizes, room.saturating_sub(fixed)).max(SHORTEST_RESULT);
     let chat = turns.chat();
     let mut any = false;
     turns.each(|i, t| {
-        // the line about the rest takes some room too
-        if i < from || t["role"] != "tool" || len(t) <= limit + 200 {
-            return false;
-        }
-        let text = t["content"].as_str().unwrap_or("").to_string();
-        put_cut(app, &chat, t, &text, &crate::work::run::clip(&text, limit));
-        any = true;
-        true
+        let cut = if !sent(i) {
+            false
+        } else if t["role"] != "tool" {
+            reads && attached::cut_all(app, &chat, t, limit)
+        } else if len(t) > limit + 200 {
+            // the line about the rest takes some room too
+            let text = t["content"].as_str().unwrap_or("").to_string();
+            put_cut(app, &chat, t, &text, &crate::work::output::clip(&text, limit, None));
+            true
+        } else {
+            false
+        };
+        any |= cut;
+        cut
     });
     any
 }

@@ -1,10 +1,12 @@
 //! The agent workspace on this machine: folders the user opened, the tools the model calls in them, and the writes
 //! and commands that wait for the user's approval before they happen.
+pub mod files;
 pub mod fs;
 pub mod git;
 pub mod image;
 pub mod named;
-pub mod run;
+pub mod output;
+pub mod process;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -106,6 +108,7 @@ pub struct Work {
     file: PathBuf,
     folders: Mutex<Vec<Folder>>,
     pending: Mutex<HashMap<String, (String, Action)>>,
+    pub files: files::Index,
 }
 
 /// What a tool call answers: its result now, an action waiting for approval, or a command that may run (the caller
@@ -125,7 +128,12 @@ impl Work {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(format!("{}: {e}", file.display())),
         };
-        Ok(Work { file, folders: Mutex::new(normalized(folders)), pending: Mutex::new(HashMap::new()) })
+        Ok(Work {
+            file,
+            folders: Mutex::new(normalized(folders)),
+            pending: Mutex::new(HashMap::new()),
+            files: files::Index::default(),
+        })
     }
 
     fn save(&self, list: &[Folder]) -> Result<(), String> {
@@ -222,7 +230,7 @@ impl Work {
             }
             "run" => {
                 let command = need("command")?.trim().to_string();
-                if let Some(why) = run::refused(&command) {
+                if let Some(why) = process::refused(&command) {
                     return Err(why.into());
                 }
                 if mode == Mode::Auto || mode == Mode::Ask && allowed(&f.allow, &command) {

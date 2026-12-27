@@ -25,6 +25,9 @@ pub struct Record {
     pub mode: Value,
     #[serde(default)]
     pub turns: Vec<Value>,
+    /// Messages that no reply had taken yet when the chat was saved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queue: Vec<crate::queue::Waiting>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -69,8 +72,8 @@ pub fn new_id() -> String {
 }
 
 /// The first question, squeezed to one line of at most 60 characters: a chat's title until a model names it.
-pub fn title_of(turns: &[Value]) -> String {
-    let q = turns.iter().find(|t| t["role"] == "user").and_then(|t| t["content"].as_str()).unwrap_or("New chat");
+pub fn title_of<'a>(turns: impl IntoIterator<Item = &'a Value>) -> String {
+    let q = turns.into_iter().find(|t| t["role"] == "user").and_then(|t| t["content"].as_str()).unwrap_or("New chat");
     q.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect()
 }
 

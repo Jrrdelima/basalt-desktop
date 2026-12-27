@@ -220,7 +220,7 @@ async fn a_tool_round_then_an_answer() {
     let sent = r.script.lock().unwrap().1.clone();
     assert_eq!(sent[0]["stream_options"]["include_usage"], true);
     assert!(sent[0].get("chat_template_kwargs").is_none(), "no level picked: the template's default");
-    assert_eq!(sent[0]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(sent[0]["tools"].as_array().unwrap().len(), 9);
     // the second request carries the calls and both results, in order
     let m = sent[1]["messages"].as_array().unwrap();
     assert_eq!(
@@ -548,10 +548,10 @@ async fn compaction_shortens_old_results_once_the_context_fills() {
 #[test]
 fn a_question_goes_with_its_files_as_fenced_text_and_image_parts() {
     let t = json!({"role": "user", "content": "look", "files": [{"name": "a.py", "size": 4, "text": "x=1"}]});
-    assert_eq!(crate::sent::user_content(&t), json!("look\n\na.py:\n```\nx=1\n```"));
+    assert_eq!(crate::sent::user_content(&t, true), json!("look\n\na.py:\n```\nx=1\n```"));
     let t = json!({"role": "user", "content": "look", "files": [{"name": "a.py", "text": "x=1"}, {"name": "s.png", "image": "data:image/png;base64,AAA"}]});
     assert_eq!(
-        crate::sent::user_content(&t),
+        crate::sent::user_content(&t, true),
         json!([{"type": "text", "text": "look\n\na.py:\n```\nx=1\n```"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}}])
     );
 }
@@ -564,13 +564,6 @@ fn results_read_as_the_model_and_the_row_expect() {
         describe("search", &json!({"hits": [{"path": "a.ts", "line": 3, "text": "legend"}]}), MAX),
         ("a.ts:3: legend".into(), "1 match".into())
     );
-    assert_eq!(describe("run", &json!({"exit": 0, "seconds": 4.21, "output": "ok"}), MAX).1, "exit 0");
-    assert!(describe("run", &json!({"exit": null, "stopped": true, "seconds": 3, "output": ""}), MAX)
-        .0
-        .starts_with("stopped by the user"));
-    assert!(describe("run", &json!({"exit": null, "timed_out": true, "seconds": 300, "output": ""}), MAX)
-        .0
-        .starts_with("stopped at the time limit"));
     assert_eq!(
         describe("read", &json!({"path": "a.ts", "from": 2, "lines": 2, "total": 9, "text": "2\tb\n3\tc"}), MAX).0,
         "a.ts lines 2-3 of 9\n2\tb\n3\tc"
@@ -673,7 +666,7 @@ async fn suggest_config_answers_each_target_block_and_writes_nothing() {
 /// The whole path the app uses: create a chat, ask, read the events and the saved chat, the title, and a refusal.
 #[tokio::test]
 async fn the_api_runs_a_chat_end_to_end() {
-    let (ep, _script) = fake_model(vec![&text_reply("Hello there.")]).await;
+    let (ep, _script) = fake_model(vec![&text_reply("Hello there."), &text_reply("Hello again.")]).await;
     let data = tempfile::tempdir().unwrap();
     let app = App::new(Paths::new(data.path().to_path_buf(), None), "box".into(), "tok".into()).unwrap();
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -693,9 +686,9 @@ async fn the_api_runs_a_chat_end_to_end() {
     let body = json!({"text": "say hello to me", "agent": "none", "think": {"effort": "high"}, "model": "m", "endpoint": {"host": ep.host, "port": ep.port, "token": "t"}});
     let r = call(reqwest::Method::POST, &format!("/a/v1/chats/{id}/send")).json(&body).send().await.unwrap();
     assert!(r.status().is_success(), "{:?}", r.text().await);
-    // a second question while it runs is refused
+    // a second question while it runs is answered after it
     let again = call(reqwest::Method::POST, &format!("/a/v1/chats/{id}/send")).json(&body).send().await.unwrap();
-    assert!(matches!(again.status().as_u16(), 409 | 200));
+    assert_eq!(again.status().as_u16(), 200);
     let mut titled = None;
     let mut ended = false;
     while titled.is_none() {
@@ -708,7 +701,6 @@ async fn the_api_runs_a_chat_end_to_end() {
     }
     assert!(ended);
     assert_eq!(titled.unwrap(), "Greeting test");
-    // a quick machine may have finished the first reply before the second question came, which then ran as well
     let mut got: Value = Value::Null;
     for _ in 0..100 {
         got = call(reqwest::Method::GET, &format!("/a/v1/chats/{id}")).send().await.unwrap().json().await.unwrap();
@@ -721,7 +713,8 @@ async fn the_api_runs_a_chat_end_to_end() {
         (got["named"].as_bool(), got["title"].as_str(), got["streaming"].as_bool()),
         (Some(true), Some("Greeting test"), Some(false))
     );
-    assert_eq!(got["turns"][1]["content"], "Hello there.");
+    let said = |i: usize| got["turns"][i]["content"].as_str().unwrap();
+    assert_eq!((said(1), said(3)), ("Hello there.", "Hello again."));
     // the chat is on disk, and the list and the search find it
     let list: Value = call(reqwest::Method::GET, "/a/v1/chats").send().await.unwrap().json().await.unwrap();
     assert_eq!(list["chats"][0]["id"], id.as_str());
@@ -1144,7 +1137,7 @@ async fn a_viewed_image_goes_to_the_model_in_its_tool_result() {
     assert_eq!(t[2]["note"], "1568\u{d7}523");
     assert!(t[2]["image"].as_str().unwrap().starts_with("data:image/png;base64,"));
     let sent = r.script.lock().unwrap().1.clone();
-    assert_eq!(sent[0]["tools"].as_array().unwrap().len(), 9);
+    assert_eq!(sent[0]["tools"].as_array().unwrap().len(), 10);
     let m = sent[1]["messages"].as_array().unwrap();
     assert_eq!(
         m.iter().map(|x| x["role"].as_str().unwrap()).collect::<Vec<_>>(),

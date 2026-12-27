@@ -11,9 +11,6 @@ use crate::runloop::{run, Ctx, Decision, Held, Mode};
 use crate::turns::Turns;
 use crate::work::{fs, Answer, Folder};
 
-/// How much of a running command's output a step keeps while it streams: the tail.
-const LIVE_MAX: usize = 32 << 10;
-
 /// Run call `c`, whose tool turn is `t`; answers the text the model gets back, of at most about `max` bytes.
 pub async fn exec(
     ctx: &Arc<Ctx>,
@@ -53,6 +50,11 @@ pub async fn exec(
                 None => workspace(ctx, folder, name, &args, turns, t, max).await,
             }
         }
+        agents::JOBS_TOOL => {
+            let (text, note) = crate::jobs::tool(ctx, &args, turns, max.min(ctx.settings.output_max())).await?;
+            turns.edit(t, |x| x["note"] = json!(note));
+            Ok(text)
+        }
         // the run ends with this round, and the answer becomes this turn's result
         crate::ask::TOOL => {
             let question = crate::ask::question(&args)?;
@@ -65,7 +67,8 @@ pub async fn exec(
 
 /// The tools plan mode lets through: they change nothing, or (a command) ask the user every time. A tool that is not
 /// here is refused, so a new one is safe until it is listed.
-const PLAN_TOOLS: [&str; 7] = ["read", "search", "list", agents::VIEW_TOOL, "task", crate::ask::TOOL, "run"];
+const PLAN_TOOLS: [&str; 8] =
+    ["read", "search", "list", agents::VIEW_TOOL, "task", crate::ask::TOOL, "run", agents::JOBS_TOOL];
 
 /// Why the mode does not let the tool run, for the model; None when it may.
 fn refused(mode: Mode, name: &str) -> Option<String> {
@@ -124,7 +127,7 @@ async fn task(ctx: &Arc<Ctx>, folder: &Folder, args: &Value, turns: &Arc<Turns>,
     if answer.len() <= max {
         return answer;
     }
-    let cut = crate::work::run::clip(&answer, max);
+    let cut = crate::work::output::clip(&answer, max, None);
     match ctx.app.outputs.save(&turns.chat(), "task", &answer) {
         Ok(name) => {
             let rest = format!("{cut}\n[read {name} for all of it]");
@@ -195,7 +198,13 @@ async fn workspace(
     }
     let work = &ctx.app.work;
     let mut answer = work.tool(&folder.id, name, args, ctx.mode(), max)?;
-    if let Answer::Pending(p) = answer {
+    if let Answer::Pending(mut p) = answer {
+        // the card says how the command is to run
+        for how in ["background", "timeout"] {
+            if name == "run" && !args[how].is_null() {
+                p[how] = args[how].clone();
+            }
+        }
         let id = p["id"].as_str().unwrap_or("").to_string();
         let d = match hold(ctx, turns, t, p).await {
             Ok(d) => d,
@@ -219,7 +228,10 @@ async fn workspace(
         }
     }
     let result = match answer {
-        Answer::Run(c) => command(ctx, folder, &c, turns, t, max).await?,
+        // its step is written as it runs
+        Answer::Run(c) => {
+            return crate::jobs::run(ctx, &folder.path, &c, args, turns, t, max.min(ctx.settings.output_max())).await
+        }
         Answer::Done(v) | Answer::Pending(v) => v,
     };
     // what the step shows besides its note: an edit's diff, or the picture (which the loop sends with the result)
@@ -233,36 +245,4 @@ async fn workspace(
     let (text, note) = describe(name, &result, max);
     turns.edit(t, |x| x["note"] = json!(note));
     Ok(text)
-}
-
-/// Run a command that may run; its output shows on turn `t` as it comes.
-async fn command(
-    ctx: &Arc<Ctx>,
-    folder: &Folder,
-    command: &str,
-    turns: &Arc<Turns>,
-    t: usize,
-    max: usize,
-) -> Result<Value, String> {
-    let out = |piece: &str| {
-        turns.edit(t, |x| {
-            let mut o = x["output"].as_str().unwrap_or("").to_string() + piece;
-            if o.len() > LIVE_MAX {
-                let mut cut = o.len() - LIVE_MAX;
-                while !o.is_char_boundary(cut) {
-                    cut += 1;
-                }
-                o.drain(..cut);
-            }
-            x["output"] = json!(o);
-        })
-    };
-    let mut limits = ctx.settings.limits();
-    limits.output_max = limits.output_max.min(max);
-    let result = json!(crate::work::run::run(&folder.path, command, &limits, &ctx.cancel, &out).await?);
-    turns.edit(t, |x| {
-        x["output"] = result["output"].clone();
-        x["exit"] = result["exit"].clone();
-    });
-    Ok(result)
 }

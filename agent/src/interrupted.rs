@@ -131,7 +131,7 @@ pub fn settle(turns: &mut Vec<Value>, updated: u64, chat: &Path) -> bool {
             _ => turns.push(json!({"role": "assistant", "content": "", "error": INTERRUPTED})),
         }
         for t in turns.iter_mut().rev().take_while(|t| t["role"] != "user") {
-            if let Some(o) = t.as_object_mut() {
+            if let Some(o) = t.as_object_mut().filter(|o| o.get("retry").is_some_and(|r| r["waiting"] == true)) {
                 o.remove("retry");
             }
         }
@@ -158,16 +158,24 @@ fn settle_calls(turns: &mut Vec<Value>) {
                 continue;
             };
             i += 1;
-            if !t["content"].as_str().unwrap_or("").is_empty() || open_question(t) {
-                continue;
+            settle_result(t);
+            // a subagent's calls show on its step, and wait for the user there
+            for s in t.get_mut("steps").and_then(Value::as_array_mut).into_iter().flatten() {
+                settle_result(&mut s["res"]);
             }
-            let undecided = t["pending"].is_object() && t["decided"].is_null();
-            if undecided {
-                t["decided"] = json!("lost");
-            }
-            t["content"] = json!(if undecided { UNDECIDED } else { UNKNOWN });
         }
     }
+}
+
+fn settle_result(t: &mut Value) {
+    if !t["content"].as_str().unwrap_or("").is_empty() || open_question(t) {
+        return;
+    }
+    let undecided = t["pending"].is_object() && t["decided"].is_null();
+    if undecided {
+        t["decided"] = json!("lost");
+    }
+    t["content"] = json!(if undecided { UNDECIDED } else { UNKNOWN });
 }
 
 #[cfg(test)]
@@ -196,7 +204,7 @@ mod tests {
         let (_d, f) = chat();
         let saved = vec![user("q"), calls(&["a"]), result("a", "ok")];
         let mut live = saved.clone();
-        live.push(json!({"role": "assistant", "content": "Half an ans", "reasoning": "hm", "retry": {"say": "x"}}));
+        live.push(json!({"role": "assistant", "content": "Half an ans", "reasoning": "hm", "retry": {"why": "x", "waiting": true}}));
         Part::of(&live, 5).write(&f).unwrap();
         let mut t = saved.clone();
         assert!(settle(&mut t, 5, &f));
@@ -252,6 +260,24 @@ mod tests {
         let once = t.clone();
         settle(&mut t, 5, &f);
         assert_eq!(t, once);
+    }
+
+    #[test]
+    fn what_a_subagent_held_for_the_user_no_longer_waits() {
+        let (_d, f) = chat();
+        let mut task = result("a", "");
+        task["steps"] = json!([
+            {"call": {"id": "s1"}, "res": {"role": "tool", "content": "a.txt"}},
+            {"call": {"id": "s2"}, "res": {"role": "tool", "content": "", "pending": {"id": "p", "kind": "edit"}}},
+            {"call": {"id": "s3"}, "res": null},
+        ]);
+        let mut t = vec![user("q"), calls(&["a"]), task];
+        assert!(crate::turns::waiting(&t, true));
+        settle(&mut t, 5, &f);
+        assert!(!crate::turns::waiting(&t, true));
+        assert_eq!(t[2]["content"], UNKNOWN);
+        let said: Vec<&Value> = t[2]["steps"].as_array().unwrap().iter().map(|s| &s["res"]["content"]).collect();
+        assert_eq!(said, ["a.txt", UNDECIDED, UNKNOWN]);
     }
 
     #[test]

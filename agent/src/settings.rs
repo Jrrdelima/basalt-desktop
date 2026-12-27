@@ -2,12 +2,10 @@
 //! command limits, the subagents, the user's own instructions and whether a folder's AGENTS.md is read.
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::work::run::Limits;
 use basalt_common::util::write_atomic;
 
 /// The command output sizes the app offers, in KB.
@@ -22,8 +20,13 @@ const TIMEOUT_MAX: u64 = 7 * 86_400;
 pub struct Settings {
     /// Tool rounds the assistant gets per message; 0 is no limit.
     pub tool_rounds: u32,
-    /// Seconds a command may run; 0 is no limit (Stop still ends it).
+    /// Seconds a command may run that the assistant gave no limit; 0 is no limit (Stop still ends it). One that it started
+    /// in the background, or that serves pages on this computer, is not held to it.
     pub command_timeout_s: u64,
+    /// The most seconds the assistant may give a command; 0 is no limit.
+    pub command_timeout_max_s: u64,
+    /// Seconds after which a command goes on in the background and the assistant goes on too; 0 is never.
+    pub background_after_s: u64,
     /// KB of a command's output the model reads.
     pub command_output_kb: u32,
     /// The assistant can hand a task to a subagent.
@@ -43,6 +46,8 @@ impl Default for Settings {
         Settings {
             tool_rounds: 0,
             command_timeout_s: 600,
+            command_timeout_max_s: 3600,
+            background_after_s: 30,
             command_output_kb: 16,
             subagents: true,
             subagents_edit: false,
@@ -58,7 +63,7 @@ impl Settings {
         if self.tool_rounds > ROUNDS_MAX || self.subagent_rounds > ROUNDS_MAX {
             return Err(format!("Rounds go from 0 to {ROUNDS_MAX}"));
         }
-        if self.command_timeout_s > TIMEOUT_MAX {
+        if self.command_timeout_s.max(self.command_timeout_max_s).max(self.background_after_s) > TIMEOUT_MAX {
             return Err("A command's time limit is at most a week".into());
         }
         if !OUTPUT_KB.contains(&self.command_output_kb) {
@@ -70,12 +75,9 @@ impl Settings {
         Ok(())
     }
 
-    /// What a command may use: its time and the output the model reads.
-    pub fn limits(&self) -> Limits {
-        Limits {
-            timeout: (self.command_timeout_s > 0).then(|| Duration::from_secs(self.command_timeout_s)),
-            output_max: self.command_output_kb as usize * 1024,
-        }
+    /// The bytes of a command's output the model reads.
+    pub fn output_max(&self) -> usize {
+        self.command_output_kb as usize * 1024
     }
 }
 
@@ -137,14 +139,7 @@ mod tests {
         let d = Settings::default();
         assert_eq!((d.tool_rounds, d.subagent_rounds, d.command_timeout_s, d.command_output_kb), (0, 0, 600, 16));
         assert!(d.subagents && !d.subagents_edit && d.read_agents_md && d.system_prompt.is_empty());
-        assert_eq!(d.limits().timeout, Some(Duration::from_secs(600)));
-        assert_eq!(d.limits().output_max, 16 << 10);
-    }
-
-    #[test]
-    fn no_time_limit_is_no_deadline() {
-        let s = Settings { command_timeout_s: 0, ..Settings::default() };
-        assert_eq!(s.limits().timeout, None);
+        assert_eq!((d.background_after_s, d.command_timeout_max_s, d.output_max()), (30, 3600, 16 << 10));
     }
 
     #[test]

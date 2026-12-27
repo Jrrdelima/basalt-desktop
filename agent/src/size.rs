@@ -19,8 +19,17 @@ pub fn per_result(max_context: u64, calls: usize) -> usize {
     if max_context == 0 {
         return usize::MAX;
     }
-    let bytes = |share: f64| (max_context as f64 * share * BYTES_PER_TOKEN) as usize;
-    bytes(RESULT_SHARE).min(bytes(ROUND_SHARE) / calls.max(1)).max(RESULT_MIN)
+    let one = (max_context as f64 * RESULT_SHARE * BYTES_PER_TOKEN) as usize;
+    one.min(round(max_context) / calls.max(1)).max(RESULT_MIN)
+}
+
+/// The bytes the results of a round, or the files of a question, may take together; no limit when the context is not
+/// known (0).
+pub fn round(max_context: u64) -> usize {
+    if max_context == 0 {
+        return usize::MAX;
+    }
+    (max_context as f64 * ROUND_SHARE * BYTES_PER_TOKEN) as usize
 }
 
 /// As many whole lines as fit into `max` bytes, and how many were left out.

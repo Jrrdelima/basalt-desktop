@@ -72,23 +72,6 @@ pub fn describe(name: &str, r: &Value, max: usize) -> (String, String) {
             ),
             format!("+{} \u{2212}{}", n(r, "added"), n(r, "removed")),
         ),
-        "run" => {
-            let exit = match r["exit"].as_i64() {
-                Some(c) => format!("exit {c}"),
-                None if r["stopped"] == true => "stopped by the user".into(),
-                None if r["timed_out"] == true => "stopped at the time limit".into(),
-                None => "ended by a signal".into(),
-            };
-            (
-                format!("{exit} after {:.1} s\n{}", n(r, "seconds"), text("output")),
-                crate::work::run::summary(
-                    &text("output"),
-                    r["exit"].as_i64(),
-                    r["timed_out"] == true,
-                    r["stopped"] == true,
-                ),
-            )
-        }
         _ => (r.to_string(), String::new()),
     }
 }

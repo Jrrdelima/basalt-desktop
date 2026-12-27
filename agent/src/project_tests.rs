@@ -113,8 +113,7 @@ fn names(v: &[Value]) -> Vec<&str> {
 
 pub(crate) const EDIT: &str = r#"{"path":"a.txt","old":"old","new":"new"}"#;
 
-/// "resume" answers what a chat ends with, here a notice, and adds no question; after a finished reply there is nothing to
-/// answer.
+/// "resume" answers what a chat ends with, here a notice, and adds no question; after a finished reply it does nothing.
 #[tokio::test]
 async fn a_reply_can_go_on_from_a_notice_without_a_new_question() {
     let r = Rig::new().await;
@@ -124,8 +123,8 @@ async fn a_reply_can_go_on_from_a_notice_without_a_new_question() {
     let ep = json!({"host": ep.host, "port": ep.port, "token": ep.token});
     let resume = json!({"agent": "work", "resume": true, "model": "m", "max_context": 8192, "endpoint": ep});
     let route = format!("/chats/{id}/send");
-    let (code, v) = r.call(Method::POST, &route, resume.clone()).await;
-    assert_eq!((code, v["error"].as_str()), (409, Some("there is nothing to answer in this chat")));
+    // what waited may have been taken back while the app asked: nothing starts, and that is no error
+    assert_eq!(r.ok(Method::POST, &route, resume.clone()).await["streaming"], false);
     r.app.session(&id).unwrap().turns.push(json!({"role": "notice", "content": "The build ended: exit 0"}));
     r.ok(Method::POST, &route, resume).await;
     r.settled().await;

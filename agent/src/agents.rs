@@ -16,6 +16,8 @@ const READ_TOOLS: [&str; 3] = ["read", "search", "list"];
 const EDIT_TOOLS: [&str; 3] = ["write", "edit", "run"];
 /// What the tools list leaves out for a model that takes no images.
 pub const VIEW_TOOL: &str = "view_image";
+/// Looks at, waits for and stops commands in the background. A subagent has none there.
+pub const JOBS_TOOL: &str = "jobs";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
@@ -39,6 +41,11 @@ pub struct Agent {
 }
 
 impl Agent {
+    /// Whether it can read on in a file it got the start of.
+    pub fn reads(&self) -> bool {
+        self.tools.iter().any(|t| t["function"]["name"] == "read")
+    }
+
     /// Whether a call may run at the same time as its neighbours: reads and read-only subagents, never edits or commands.
     pub fn parallel(&self, c: &Value) -> bool {
         let n = c["function"]["name"].as_str().unwrap_or("");
@@ -74,11 +81,13 @@ fn work_tools() -> Vec<Value> {
         tool(crate::ask::TOOL, "Ask the user when a choice is theirs to make. They pick one of your options or answer in their own words.",
             json!({"question": {"type": "string"}, "options": {"type": "array", "items": {"type": "string"}, "description": "One to four short answers"}, "multiple": {"type": "boolean", "description": "Several may be picked"}}), &["question", "options"]),
         tool("run", if cfg!(windows) {
-            "Run a command in the folder with cmd, such as a build or the tests. One line only: join commands with &&, or write a script file and run that. The user approves it first. Output is cut to the start and the end when long."
+            "Run a command in the folder with cmd, such as a build or the tests. One line only: join commands with &&, or write a script file and run that. The user approves it first. Output is cut to the start and the end when long. A long command moves to the background by itself; its end comes as a message."
         } else {
-            "Run a shell command in the folder, such as a build or the tests. The user approves it first. Output is cut to the start and the end when long."
+            "Run a shell command in the folder, such as a build or the tests. The user approves it first. Output is cut to the start and the end when long. A long command moves to the background by itself; its end comes as a message."
         },
-            json!({"command": {"type": "string"}}), &["command"]),
+            json!({"command": {"type": "string"}, "background": {"type": "boolean", "description": "Start it there: for servers"}, "timeout": {"type": "integer", "description": "Seconds until it is stopped"}}), &["command"]),
+        tool(JOBS_TOOL, "Commands in the background: look at one or all, wait for one, or stop it.",
+            json!({"id": {"type": "string"}, "do": {"type": "string", "enum": ["look", "wait", "stop"]}, "seconds": {"type": "integer", "description": "How long to wait"}}), &[]),
     ]
 }
 
@@ -311,5 +320,6 @@ mod tests {
         assert!(a.prompt.len() <= PROMPT && tools <= TOOLS, "prompt {}, tools {tools}", a.prompt.len());
     }
     const PROMPT: usize = 1500;
-    const TOOLS: usize = 3600;
+    // the last 600 are commands in the background: two choices on `run`, and `jobs` to look, wait and stop
+    const TOOLS: usize = 4200;
 }

@@ -317,3 +317,154 @@ async fn a_subagents_wait_for_the_engine_shows_on_its_step() {
     sub.edit(m, |t| t["retry"]["waiting"] = json!(false));
     assert!(parent.snapshot()[0]["retry"].is_null());
 }
+
+/// A saved chat of the app with these turns.
+fn chat(r: &Rig, turns: Vec<Value>) -> (String, std::sync::Arc<crate::app::Sess>) {
+    let id = crate::chats::new_id();
+    let sess = std::sync::Arc::new(crate::app::Sess {
+        id: id.clone(),
+        turns: Turns::new(turns, Some((r.app.events.clone(), id.clone()))),
+        folder: Value::Null.into(),
+        title: "t".to_string().into(),
+        named: true.into(),
+        ephemeral: false,
+        running: None.into(),
+        saved: 0.into(),
+        mode: Default::default(),
+    });
+    r.app.sessions.lock().unwrap().insert(id.clone(), sess.clone());
+    (id, sess)
+}
+
+/// What was left out of a result is read and searched by its name, a page at a time, and only in its own chat.
+#[tokio::test]
+async fn a_kept_output_is_read_and_searched_by_its_name() {
+    let calls = call_reply(&[
+        ("a", "read", r#"{"path":"output:run-1"}"#),
+        ("b", "read", r#"{"path":"output:run-1","from":3999,"limit":5}"#),
+        ("c", "search", r#"{"path":"output:run-1","query":"LINE 3999"}"#),
+        ("d", "read", r#"{"path":"output:run-2"}"#),
+    ]);
+    let r = rig_with(8192, vec![], vec![&calls, &text_reply("done")]).await;
+    let (id, sess) = chat(&r, vec![user("x")]);
+    let whole: String = (1..=4000).map(|i| format!("line {i}\n")).collect();
+    assert_eq!(r.app.outputs.save(&id, "run", &whole).unwrap(), "output:run-1");
+    r.app.outputs.save("c_other", "run", "secret").unwrap();
+    r.app.outputs.save("c_other", "run", "secret").unwrap();
+    let agent = work(&r);
+    assert_eq!(run(&r.ctx, &sess.turns, Some(&agent), true).await, Outcome::Done);
+    let t = sess.turns.snapshot();
+    let said: Vec<&str> = t[2..6].iter().map(|t| t["content"].as_str().unwrap()).collect();
+    assert!(said[0].starts_with("output:run-1 lines 1-") && said[0].contains(" of 4000\n1\tline 1\n"), "{}", said[0]);
+    assert!(said[0].contains("[go on with from: "));
+    assert_eq!(said[1], "output:run-1 lines 3999-4000 of 4000\n3999\tline 3999\n4000\tline 4000");
+    assert_eq!(said[2], "output:run-1:3999: line 3999");
+    assert_eq!(said[3], "Error: output:run-2 is not kept in this chat");
+    // they go with the chat, once its commands have ended
+    crate::projects::remove_chat(&r.app, &id).unwrap();
+    let gone = async {
+        while r.app.outputs.find(&id, "output:run-1").unwrap().is_ok() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), gone).await.expect("the outputs go");
+}
+
+/// The messages of a request with the role `user`, as text.
+fn asked(b: &Value) -> Vec<&str> {
+    let m = b["messages"].as_array().unwrap();
+    m.iter().filter(|m| m["role"] == "user").map(|m| m["content"].as_str().unwrap()).collect()
+}
+
+fn log_file(lines: usize) -> Value {
+    let text: String = (1..=lines).map(|i| format!("line {i} of the log\n")).collect();
+    json!({"name": "app.log", "size": text.len(), "text": text})
+}
+
+#[tokio::test]
+async fn an_attached_file_too_long_for_the_context_goes_as_its_start_and_is_read_on() {
+    let read = |from: usize| format!(r#"{{"path":"output:file-1","from":{from},"limit":2}}"#);
+    let first = text_reply("I see.");
+    let on = call_reply(&[("a", "read", &read(3999))]);
+    let r = rig_with(8192, vec![], vec![&first, &on, &text_reply("done")]).await;
+    let small = json!({"name": "a.txt", "size": 3, "text": "abc"});
+    let (_, sess) = chat(&r, vec![json!({"role": "user", "content": "why?", "files": [log_file(4000), small]})]);
+    let agent = work(&r);
+    assert_eq!(run(&r.ctx, &sess.turns, Some(&agent), true).await, Outcome::Done);
+    sess.turns.push(user("and the end?"));
+    assert_eq!(run(&r.ctx, &sess.turns, Some(&agent), true).await, Outcome::Done);
+    let (sent, summaries) = requests(&r);
+    assert!(summaries.is_empty());
+    let question = asked(&sent[0])[0];
+    assert!(question.starts_with("why?\n\napp.log:\n```\nline 1 of the log\n"), "{}", &question[..60]);
+    let n: usize = question.split_once("[only the first ").unwrap().1.split(' ').next().unwrap().parse().unwrap();
+    let rest = format!(
+        "line {n} of the log\n```\n[only the first {n} of 4000 lines: go on with read, path output:file-1, from {}]",
+        n + 1
+    );
+    assert!(
+        question.contains(&rest) && question.ends_with("a.txt:\n```\nabc\n```"),
+        "{}",
+        &question[question.len() - 200..]
+    );
+    assert!((8000..10_200).contains(&question.len()), "{} bytes", question.len());
+    // what was sent for the question stays the same
+    assert_eq!(asked(&sent[1])[0], question);
+    assert_eq!(asked(&sent[2])[0], question);
+    let t = sess.turns.snapshot();
+    assert_eq!(t[0]["files"][0]["text"], log_file(4000)["text"], "the turn keeps the whole");
+    let result = t.iter().find(|t| t["role"] == "tool").unwrap();
+    assert_eq!(
+        result["content"],
+        "output:file-1 lines 3999-4000 of 4000\n3999\tline 3999 of the log\n4000\tline 4000 of the log"
+    );
+}
+
+#[tokio::test]
+async fn a_file_that_fits_and_a_model_that_cannot_read_get_it_whole() {
+    let question = |lines: usize| json!({"role": "user", "content": "why?", "files": [log_file(lines)]});
+    for (lines, tools) in [(300, true), (4000, false)] {
+        let r = rig_with(8192, vec![], vec![&text_reply("ok")]).await;
+        let (_, sess) = chat(&r, vec![question(lines)]);
+        let agent = work(&r);
+        assert_eq!(run(&r.ctx, &sess.turns, tools.then_some(&agent), true).await, Outcome::Done);
+        let last = format!("line {lines} of the log\n\n```");
+        assert!(asked(&requests(&r).0[0])[0].ends_with(&last));
+        assert!(sess.turns.snapshot()[0]["files"][0]["start"].is_null());
+    }
+}
+
+#[tokio::test]
+async fn a_question_refused_for_its_file_is_sent_again_with_the_start() {
+    // the app does not know the context, so the file goes whole at first
+    let replies = [refused(30_000, 8192), text_reply("ok")];
+    let r = rig_with(0, vec![], vec![&replies[0], &replies[1]]).await;
+    let (_, sess) = chat(&r, vec![json!({"role": "user", "content": "why?", "files": [log_file(4000)]})]);
+    let agent = work(&r);
+    assert_eq!(run(&r.ctx, &sess.turns, Some(&agent), true).await, Outcome::Done);
+    let (sent, _) = requests(&r);
+    assert_eq!(sent.len(), 2);
+    let size = |b: &Value| (b["messages"].to_string().len() + b["tools"].to_string().len()) as f64;
+    let tokens = size(&sent[1]) / (size(&sent[0]) / 30_000.0);
+    assert!((4500.0..6300.0).contains(&tokens), "{tokens} tokens of 8192");
+    assert!(asked(&sent[1])[0].contains("go on with read, path output:file-1"));
+}
+
+#[tokio::test]
+async fn a_summary_names_the_files_attached_to_what_it_replaces() {
+    let r = rig_with(8192, vec![], vec![&text_reply("ok")]).await;
+    let file = json!({"role": "user", "content": "why?", "files": [log_file(4000)]});
+    let failed = json!({"role": "assistant", "content": "", "error": "too small"});
+    let (id, sess) = chat(&r, vec![file, failed, user("well?")]);
+    let agent = work(&r);
+    assert_eq!(run(&r.ctx, &sess.turns, Some(&agent), true).await, Outcome::Done);
+    let (sent, summaries) = requests(&r);
+    assert_eq!((sent.len(), summaries.len()), (1, 1));
+    let carried = asked(&sent[0])[0];
+    assert!(
+        carried.ends_with("Files the user attached, to read again when needed: app.log is output:file-1."),
+        "{carried}"
+    );
+    let kept = r.app.outputs.find(&id, "output:file-1").unwrap().unwrap();
+    assert_eq!(std::fs::read_to_string(kept).unwrap(), log_file(4000)["text"].as_str().unwrap());
+}

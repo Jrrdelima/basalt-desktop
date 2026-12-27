@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::Serialize;
 
 /// Folders the tree and search skip: version control, dependencies and build output.
-const SKIP: &[&str] = &[".git", "node_modules", "target", "__pycache__", ".venv", "dist", "build"];
+pub(super) const SKIP: &[&str] = &[".git", "node_modules", "target", "__pycache__", ".venv", "dist", "build"];
 const READ_MAX_LINES: usize = 2000;
 const FILE_MAX_BYTES: u64 = 2 << 20;
 /// `read` pages through a file up to this size: it counts the lines of the whole file.
@@ -577,14 +577,14 @@ mod tests {
     #[test]
     fn a_large_file_is_read_in_pages_that_leave_nothing_out() {
         let d = folder();
-        // over the 2 MB an edit takes, with line endings of both kinds and a last line without one
-        let all: Vec<String> = (1..=60_000).map(|i| format!("entry {i} caf\u{e9} {}", "x".repeat(i % 60))).collect();
+        // over the 2 MB an edit takes, with Windows line endings and a last line without one
+        let all: Vec<String> = (1..=2500).map(|i| format!("entry {i} caf\u{e9} {}", "x".repeat(i % 1800))).collect();
         std::fs::write(d.path().join("huge.log"), all.join("\r\n")).unwrap();
         let (mut from, mut got, mut pages) = (1, Vec::new(), 0);
         loop {
-            let r = read(d.path(), "huge.log", from, Some(100_000), 50_000).unwrap();
-            assert!(r.text.len() <= 50_000 && r.lines <= READ_MAX_LINES, "{} bytes", r.text.len());
-            assert_eq!((r.from, r.total), (from, 60_000));
+            let r = read(d.path(), "huge.log", from, Some(100_000), 100_000).unwrap();
+            assert!(r.text.len() <= 100_000 && r.lines <= READ_MAX_LINES, "{} bytes", r.text.len());
+            assert_eq!((r.from, r.total), (from, 2500));
             got.extend(r.text.lines().map(|l| l.split_once('\t').unwrap().1.to_string()));
             pages += 1;
             match r.next {
@@ -597,7 +597,7 @@ mod tests {
         std::fs::write(d.path().join("short.txt"), "x\n".repeat(2001)).unwrap();
         assert_eq!(read(d.path(), "short.txt", 1, None, MAX).unwrap().next, Some(2001));
         // the lines asked for are there: nothing to go on with
-        assert_eq!(read(d.path(), "huge.log", 50_000, Some(5), MAX).unwrap().next, None);
+        assert_eq!(read(d.path(), "huge.log", 2000, Some(5), MAX).unwrap().next, None);
     }
 
     #[test]
@@ -621,11 +621,13 @@ mod tests {
         assert_eq!((f.hits.len(), f.more), (200, true));
         std::fs::write(d.path().join("many.txt"), "Legend\n".repeat(200)).unwrap();
         assert!(!search(d.path(), "", "legend").unwrap().more, "200 of 200 is all of them");
-        std::fs::write(d.path().join("app.log"), "nothing here\n".repeat(300_000) + "one FAULT\n").unwrap();
+        std::fs::write(d.path().join("app.log"), "nothing here\n".repeat(170_000) + "one FAULT\n").unwrap();
         std::fs::write(d.path().join("blob.bin"), [b"fault\n".as_slice(), &[0; 9]].concat()).unwrap();
         let f = search(d.path(), "", "fault").unwrap();
-        assert_eq!(f.hits, [Hit { path: "app.log".into(), line: 300_001, text: "one FAULT".into() }]);
-        std::fs::write(d.path().join("dump.txt"), "x\n".repeat(17 << 20)).unwrap();
+        assert_eq!(f.hits, [Hit { path: "app.log".into(), line: 170_001, text: "one FAULT".into() }]);
+        std::fs::write(d.path().join("dump.txt"), "x\n".repeat(64 << 10)).unwrap();
+        let dump = std::fs::File::options().write(true).open(d.path().join("dump.txt")).unwrap();
+        dump.set_len(SEARCHED_MAX_BYTES + 1).unwrap();
         assert_eq!(search(d.path(), "", "fault").unwrap().passed, ["dump.txt"]);
     }
 

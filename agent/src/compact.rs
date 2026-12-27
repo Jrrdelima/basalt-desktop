@@ -97,7 +97,7 @@ pub fn used_tokens(turns: &[Value]) -> u64 {
 
 pub fn chars_of(t: &Value) -> usize {
     let text = |v: &Value| v.as_str().map_or(0, str::len);
-    let files: usize = t["files"].as_array().map_or(0, |f| f.iter().map(|f| text(&f["text"])).sum());
+    let files: usize = t["files"].as_array().map_or(0, |f| f.iter().map(crate::attached::len).sum());
     let calls: usize = t["tool_calls"]
         .as_array()
         .map_or(0, |c| c.iter().map(|c| text(&c["function"]["arguments"]) + text(&c["function"]["name"])).sum());
@@ -406,7 +406,7 @@ pub async fn summarize(
             eprintln!("basalt-agent: not summarizing this chat: the summary is not shorter than the turns");
             return Summary::Failed;
         }
-        Err(Fail::Aborted) => return Summary::NotNow,
+        Err(Fail::Aborted | Fail::Cut) => return Summary::NotNow,
         // the engine is away for a moment: the round after this waits for it, and the one after that asks again
         Err(Fail::Again(a)) => {
             eprintln!("basalt-agent: could not summarize this chat for now: {}", a.said);
@@ -421,7 +421,12 @@ pub async fn summarize(
     if ctx.cancel.is_cancelled() || turns.read(|t| t.len()) != len {
         return Summary::NotNow;
     }
-    let mut marker = json!({"role": "summary", "content": summary, "covers": plan.boundary - plan.from});
+    let files = if head.agent.is_some_and(Agent::reads) {
+        crate::attached::named(&ctx.app, turns, plan.boundary)
+    } else {
+        String::new()
+    };
+    let mut marker = json!({"role": "summary", "content": summary + &files, "covers": plan.boundary - plan.from});
     if plan.mid {
         marker["mid"] = json!(true);
     }

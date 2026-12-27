@@ -5,9 +5,11 @@ use std::time::Instant;
 
 use futures_util::StreamExt;
 use serde_json::{json, Value};
+use tokio_util::sync::CancellationToken;
 
 use crate::agents::Agent;
 use crate::model::Sse;
+use crate::partial::Files;
 use crate::retry::{self, Fail, Tries, Why};
 use crate::runloop::{Ctx, Think};
 use crate::turns::Turns;
@@ -113,10 +115,11 @@ pub async fn stream(
     m: usize,
     agent: Option<&Agent>,
     sent: Vec<Value>,
+    cut: &CancellationToken,
 ) -> Result<Round, Fail> {
     let (mut tries, mut half, mut n, mut why) = (Tries::default(), Half::default(), 0, None);
     let failed = loop {
-        let again = match attempt(ctx, turns, m, agent, &sent, why).await {
+        let again = match attempt(ctx, turns, m, agent, &sent, cut, why).await {
             Err(Fail::Again(a)) => a,
             Err(f) => break f,
             Ok(r) => return Ok(r),
@@ -133,7 +136,11 @@ pub async fn stream(
             });
             turns.flush();
         };
-        if let Err(f) = tries.wait(ctx, again, say).await {
+        let waited = tokio::select! {
+            _ = cut.cancelled() => Err(Fail::Cut),
+            r = tries.wait(ctx, again, say) => r,
+        };
+        if let Err(f) = waited {
             break f;
         }
     };
@@ -155,6 +162,7 @@ async fn attempt(
     m: usize,
     agent: Option<&Agent>,
     sent: &[Value],
+    cut: &CancellationToken,
     why: Option<Why>,
 ) -> Result<Round, Fail> {
     if ctx.cancel.is_cancelled() {
@@ -183,7 +191,11 @@ async fn attempt(
         .header("x-client-request-id", &rid)
         .json(&body)
         .send();
-    let resp = tokio::select! { _ = ctx.cancel.cancelled() => return Err(Fail::Aborted), r = send => r.map_err(|e| retry::of_send(&e))? };
+    let resp = tokio::select! {
+        _ = ctx.cancel.cancelled() => return Err(Fail::Aborted),
+        _ = cut.cancelled() => return Err(Fail::Cut),
+        r = send => r.map_err(|e| retry::of_send(&e))?,
+    };
     let status = resp.status();
     if !status.is_success() {
         let after = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).map(String::from);
@@ -196,10 +208,11 @@ async fn attempt(
     let (mut chunks, mut finish, mut usage, mut acc) = (0u64, String::new(), Value::Null, Vec::new());
     // A tool call arrives whole: its tokens were made before the first piece, so a reply that starts with one has no speed.
     let mut timed = false;
+    let mut files = Files::default();
     let mut done = false;
     let mut failed: Option<Fail> = None;
     'read: loop {
-        let piece = tokio::select! { _ = ctx.cancel.cancelled() => break 'read, p = bytes.next() => p };
+        let piece = tokio::select! { _ = ctx.cancel.cancelled() => break 'read, _ = cut.cancelled() => break 'read, p = bytes.next() => p };
         let Some(piece) = piece else { break };
         let piece = match piece {
             Ok(p) => p,
@@ -254,12 +267,20 @@ async fn attempt(
             }
             let now = Instant::now();
             if first.is_none() {
-                turns.edit(m, |t| begin(t, why));
+                turns.edit(m, |t| {
+                    turns.written(m);
+                    begin(t, why)
+                });
                 first = Some(now);
                 timed = !(rc.is_empty() && content.is_empty());
             }
             end = Some(now);
             chunks += 1;
+            // what the new pieces add to a file being written; the turn itself takes only words
+            turns.write(m, files.feed(&dl["tool_calls"]));
+            if rc.is_empty() && content.is_empty() {
+                continue;
+            }
             turns.edit(m, |t| {
                 if !rc.is_empty() {
                     t["reasoning"] = json!(format!("{}{rc}", s(t, "reasoning")));
@@ -270,7 +291,9 @@ async fn attempt(
             });
         }
     }
-    if failed.is_none() && !done && !ctx.cancel.is_cancelled() {
+    // a reply that was complete already is not cut
+    let short = !done && cut.is_cancelled();
+    if failed.is_none() && !done && !short && !ctx.cancel.is_cancelled() {
         if let Some(d) = sse.rest() {
             done = d == "[DONE]";
         }
@@ -302,6 +325,7 @@ async fn attempt(
         return Err(Fail::Aborted);
     }
     match failed {
+        _ if short => Err(Fail::Cut),
         Some(f) => Err(f),
         None if first.is_none() && finish != "length" => Err(retry::empty()),
         None => Ok(Round { finish, calls: finish_calls(acc) }),

@@ -10,12 +10,13 @@ fn s<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or("")
 }
 
-/// A question as sent: its text files follow it in fenced blocks, and its images go as image parts.
-pub fn user_content(t: &Value) -> Value {
+/// A question as sent: its text files follow it in fenced blocks, and its images go as image parts. `reads` when the
+/// model can read on in a file that was cut.
+pub fn user_content(t: &Value, reads: bool) -> Value {
     let files = t["files"].as_array().cloned().unwrap_or_default();
     let mut text = s(t, "content").to_string();
     for f in files.iter().filter(|f| f["text"].is_string()) {
-        text.push_str(&format!("\n\n{}:\n```\n{}\n```", s(f, "name"), s(f, "text")));
+        text.push_str(&format!("\n\n{}", crate::attached::sent(f, reads)));
     }
     let images: Vec<&Value> = files.iter().filter(|f| f["image"].as_str().is_some_and(|i| !i.is_empty())).collect();
     if images.is_empty() {
@@ -51,6 +52,7 @@ pub fn messages(turns: &[Value], agent: Option<&Agent>) -> Vec<Value> {
         out.push(json!({"role": "user", "content": n}));
         out.push(json!({"role": "assistant", "content": crate::compact::ACKNOWLEDGED}));
     }
+    let reads = agent.is_some_and(Agent::reads);
     let mut allowed: Option<HashSet<String>> = None;
     let mut mode = Mode::Ask;
     for (i, m) in turns.iter().enumerate() {
@@ -59,7 +61,7 @@ pub fn messages(turns: &[Value], agent: Option<&Agent>) -> Vec<Value> {
                 allowed = None;
                 let before = mode;
                 mode = Mode::of(&m["mode"]).unwrap_or(before);
-                let mut content = user_content(m);
+                let mut content = user_content(m, reads);
                 if let Some(note) = crate::plan::note(before, mode) {
                     // after the words, where the text of a question with images is its first part
                     let text = if content.is_array() { &mut content[0]["text"] } else { &mut content };
@@ -85,7 +87,9 @@ pub fn messages(turns: &[Value], agent: Option<&Agent>) -> Vec<Value> {
                     allowed = Some(calls.iter().map(|c| s(c, "id").to_string()).collect());
                 } else {
                     allowed = None;
-                    if calls.is_empty() || !s(m, "content").is_empty() {
+                    // a reply cut short before its first word said nothing
+                    let nothing = !calls.is_empty() || m["cut"] == true;
+                    if !nothing || !s(m, "content").is_empty() {
                         out.push(json!({"role": "assistant", "content": s(m, "content")}));
                     }
                 }

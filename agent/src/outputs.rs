@@ -30,8 +30,9 @@ impl Outputs {
     /// Keep a result that is cut in the conversation; answers what the model reads it by.
     pub fn save(&self, chat: &str, kind: &str, text: &str) -> Result<String, String> {
         let mut o = self.open(chat, kind)?;
-        o.append(text);
-        o.error.map_or(Ok(o.name), Err)
+        // it is all here already: only what a running command prints without end has to give
+        o.file.write_all(text.as_bytes()).map_err(|e| format!("{}: {e}", o.path.display()))?;
+        Ok(o.name)
     }
 
     /// A new output to append to while a command runs. `kind` starts its name: `run` makes `output:run-1`, a `task` after
@@ -204,8 +205,8 @@ mod tests {
     fn a_long_output_keeps_its_end_from_a_whole_line_on() {
         let (_d, o) = outputs();
         let mut w = o.open(CHAT, "run").unwrap();
-        let line = |i: usize| format!("line {i:>8} caf\u{e9}\n");
-        let all = 700_000;
+        let line = |i: usize| format!("line {i:>8} caf\u{e9} {}\n", "x".repeat(480));
+        let all = 28_000;
         for i in (0..all).step_by(1000) {
             w.append(&(i..i + 1000).map(line).collect::<String>());
         }

@@ -25,6 +25,8 @@ const RESTARTING: u32 = 5;
 pub enum Fail {
     /// The user pressed stop.
     Aborted,
+    /// The user sent a message that goes out now: what is written so far stands.
+    Cut,
     /// The conversation is longer than the context: the engine's count of it and the context (0 when it did not say).
     TooLong {
         said: String,

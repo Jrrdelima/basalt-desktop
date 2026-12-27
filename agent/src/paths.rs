@@ -30,6 +30,10 @@ impl Paths {
     pub fn outputs(&self) -> PathBuf {
         self.root.join("output")
     }
+    /// The commands that run, so that a start after a crash finds what the last one left.
+    pub fn jobs(&self) -> PathBuf {
+        self.root.join("jobs.json")
+    }
     /// The bearer token the app presents; owner-only.
     pub fn token(&self) -> PathBuf {
         self.root.join("agent.token")

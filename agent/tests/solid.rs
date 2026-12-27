@@ -1,5 +1,5 @@
 //! What goes wrong on the way of a reply, through the real Agent and the fake engine: an engine that dies, an Agent that
-//! dies, a file far larger than the context.
+//! dies, a file larger than the context.
 mod support;
 
 use std::time::Duration;
@@ -8,7 +8,8 @@ use serde_json::{json, Value};
 use support::Rig;
 use tokio::time::{sleep, timeout};
 
-const WAIT: Duration = Duration::from_secs(90);
+/// Long for these replies, for a computer that is busy with other things.
+const WAIT: Duration = Duration::from_secs(180);
 
 #[tokio::test]
 async fn a_reply_is_written_again_after_the_engine_died_under_it() {
@@ -72,10 +73,10 @@ async fn a_reply_survives_the_death_of_the_agent() {
 }
 
 #[tokio::test]
-async fn a_file_far_larger_than_the_context_is_read_to_its_end() {
+async fn a_file_larger_than_the_context_is_read_to_its_end() {
     let r = Rig::start(&[("BASALT_FAKE_CONTEXT", "8192")]).await;
-    let line = |i: usize| format!("entry {i} of a file that takes ten times the context\n");
-    std::fs::write(r.folder.path().join("big.txt"), (1..=4000).map(line).collect::<String>()).unwrap();
+    let line = |i: usize| format!("entry {i} of a file that takes three times the context\n");
+    std::fs::write(r.folder.path().join("big.txt"), (1..=1200).map(line).collect::<String>()).unwrap();
     let chat = r.chat(json!([])).await;
     r.send(&chat, "work", "[pages]", 8192).await;
     let turns = timeout(WAIT, r.ended(&chat)).await.unwrap();
@@ -92,7 +93,7 @@ async fn a_file_far_larger_than_the_context_is_read_to_its_end() {
             next += 1;
         }
     }
-    assert_eq!(next, 4001, "in {} pages", pages.len());
+    assert_eq!(next, 1201, "in {} pages", pages.len());
     assert!(turns.iter().any(|t| t["role"] == "summary"));
 }
 

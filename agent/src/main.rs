@@ -6,21 +6,27 @@ mod app;
 mod ask;
 #[cfg(test)]
 mod asking_tests;
+mod attached;
 mod browse;
 mod chats;
 mod compact;
 mod docs;
 mod folders;
 mod interrupted;
+mod jobs;
 #[cfg(test)]
 mod loop_tests;
 mod model;
 mod outputs;
+mod partial;
 mod paths;
 mod plan;
 #[cfg(test)]
 mod project_tests;
 mod projects;
+mod queue;
+#[cfg(test)]
+mod queue_tests;
 mod repeat;
 mod results;
 mod retry;
@@ -39,6 +45,8 @@ mod title;
 mod tools;
 mod turns;
 mod work;
+#[cfg(test)]
+mod writing_tests;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;

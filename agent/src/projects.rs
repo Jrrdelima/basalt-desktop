@@ -2,6 +2,7 @@
 //! project it belongs to is decided here, the same way for the chat list, for opening a chat and for removing one.
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::Arc;
 
 use serde_json::{json, Value};
 
@@ -53,11 +54,11 @@ pub fn work_folder(app: &App, folder: &Value) -> Result<Option<Folder>, String> 
     Ok(Some(f))
 }
 
-/// Delete one chat: its reply stops (what it held for approval is denied) and its file goes. The chat leaves memory
+/// Delete one chat: its reply and its commands stop (what it held for approval is denied) and its file goes. The chat leaves memory
 /// only after its file did, so one that could not be deleted still saves the end of its reply. The caller holds
 /// `replies` and `chat_io`: nothing starts, reads or saves a chat meanwhile, and a reply that ends later finds the
 /// chat gone and saves nothing.
-fn delete(app: &App, id: &str) -> Result<(), String> {
+fn delete(app: &Arc<App>, id: &str) -> Result<(), String> {
     if let Some(s) = app.session(id) {
         let running = s.running.lock().unwrap().clone();
         if let Some(ctx) = running {
@@ -70,11 +71,11 @@ fn delete(app: &App, id: &str) -> Result<(), String> {
     } else {
         app.chats.remove(id)?;
     }
-    app.outputs.remove(id);
+    crate::jobs::Jobs::forget(app, id);
     Ok(())
 }
 
-pub fn remove_chat(app: &App, id: &str) -> Result<(), String> {
+pub fn remove_chat(app: &Arc<App>, id: &str) -> Result<(), String> {
     let _replies = app.replies.lock().unwrap();
     let _io = app.chat_io.lock().unwrap();
     delete(app, id)
@@ -83,12 +84,12 @@ pub fn remove_chat(app: &App, id: &str) -> Result<(), String> {
 /// Remove a project: its chats, then its allowed commands and its place in the list. Files in the folder are not
 /// touched. Answers the chats that are gone. When some chats cannot be deleted the others still are, and the project
 /// stays with the ones left, so asking again finishes it.
-pub fn remove(app: &App, id: &str) -> Result<Vec<String>, String> {
+pub fn remove(app: &Arc<App>, id: &str) -> Result<Vec<String>, String> {
     let _replies = app.replies.lock().unwrap();
     let _io = app.chat_io.lock().unwrap();
     let mut places = app.work.places();
     let mut mine = |folder: &Value| path(folder).and_then(|p| places.of(p)).is_some_and(|f| f.id == id);
-    let open: Vec<std::sync::Arc<Sess>> = app.sessions.lock().unwrap().values().cloned().collect();
+    let open: Vec<Arc<Sess>> = app.sessions.lock().unwrap().values().cloned().collect();
     // an open chat is where its session says; its file may not exist yet
     let held: BTreeSet<&str> = open.iter().map(|s| s.id.as_str()).collect();
     let mut chats: Vec<String> =

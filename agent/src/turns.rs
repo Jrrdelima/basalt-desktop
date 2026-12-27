@@ -7,8 +7,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use basalt_common::writing::Writing;
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
+
+use crate::queue::Queue;
 
 pub const PATCH_EVERY: Duration = Duration::from_millis(30);
 
@@ -26,8 +29,24 @@ pub struct Turns {
     seq: AtomicU64,
     /// Whether a reply runs, as the last status event said.
     live: AtomicBool,
+    /// What waits to join the turns. Locked after them.
+    queue: Mutex<Queue>,
+    /// Wakes who waits for the queue to change.
+    requeued: tokio::sync::Notify,
     /// Counts the changes, for who looks now and then whether there were any.
     changes: AtomicU64,
+    /// Locked after the turns.
+    writing: Mutex<Files>,
+}
+
+/// The files being written.
+#[derive(Default)]
+struct Files {
+    now: Writing,
+    /// The pieces no event has carried yet.
+    news: Writing,
+    /// The turns that ended since the last event: no reader knows yet.
+    gone: Vec<usize>,
 }
 
 /// How much of a step's result a task turn keeps for the screen: the full text stays with the subagent.
@@ -93,6 +112,21 @@ pub fn waiting(turns: &[Value], live: bool) -> bool {
         .any(|t| held(t) || t["steps"].as_array().is_some_and(|s| s.iter().any(|s| held(&s["res"]))))
 }
 
+/// Whether nothing may start in the chat now: a reply runs, or a question of the model waits for its answer.
+pub fn busy(turns: &[Value], live: bool) -> bool {
+    live || !crate::ask::open(turns).is_empty()
+}
+
+/// How a reply ended.
+pub struct End {
+    /// It answered: what was sent for it meanwhile is next.
+    pub goes_on: bool,
+    /// It was stopped or broke off: the queue pauses.
+    pub failed: bool,
+    /// The user stopped it.
+    pub stopped: bool,
+}
+
 impl Turns {
     pub fn new(initial: Vec<Value>, emit: Option<(broadcast::Sender<Value>, String)>) -> Arc<Self> {
         Arc::new(Turns {
@@ -103,7 +137,10 @@ impl Turns {
             follow: None,
             seq: AtomicU64::new(0),
             live: AtomicBool::new(false),
+            queue: Default::default(),
+            requeued: Default::default(),
             changes: AtomicU64::new(0),
+            writing: Default::default(),
         })
     }
 
@@ -117,7 +154,10 @@ impl Turns {
             follow: Some((parent.clone(), at)),
             seq: AtomicU64::new(0),
             live: AtomicBool::new(false),
+            queue: Default::default(),
+            requeued: Default::default(),
             changes: AtomicU64::new(0),
+            writing: Default::default(),
         })
     }
 
@@ -173,7 +213,23 @@ impl Turns {
         event["seq"] = json!(self.seq.fetch_add(1, Ordering::SeqCst) + 1);
         event["streaming"] = json!(live);
         event["waiting"] = json!(waiting(v, live));
+        let mut w = self.writing.lock().unwrap();
+        w.gone.clear();
+        if !w.now.is_empty() {
+            event["writing"] = w.now.named();
+        }
         let _ = tx.send(event);
+    }
+
+    /// Whether these are a chat's own turns, not a subagent's.
+    pub fn is_chat(&self) -> bool {
+        self.follow.is_none()
+    }
+
+    /// Send an event about something of the chat that is not in its turns.
+    pub fn event(&self, event: Value) {
+        let v = self.v.lock().unwrap();
+        self.send(&v, event);
     }
 
     /// Change what a status event reports (`change`, under the same lock a snapshot takes) and send the event.
@@ -182,6 +238,51 @@ impl Turns {
         change();
         self.live.store(streaming, Ordering::SeqCst);
         self.send(&v, json!({"type": "status", "stopped": stopped}));
+    }
+
+    /// Change what waits to join the turns, and tell the app how the queue stands.
+    pub fn queue<T>(&self, change: impl FnOnce(&mut Queue) -> T) -> T {
+        let v = self.v.lock().unwrap();
+        let mut queue = self.queue.lock().unwrap();
+        let done = change(&mut queue);
+        self.send(&v, queue.view(busy(&v, self.live.load(Ordering::SeqCst))));
+        self.requeued.notify_waiters();
+        done
+    }
+
+    /// Run `f` on what waits, changing nothing.
+    pub fn queued<T>(&self, f: impl FnOnce(&Queue) -> T) -> T {
+        f(&self.queue.lock().unwrap())
+    }
+
+    /// Ends when a message of the user waits to join: what holds up a reply without need gives way to it.
+    pub async fn message_waits(&self) {
+        loop {
+            let mut changed = std::pin::pin!(self.requeued.notified());
+            changed.as_mut().enable();
+            if self.queued(Queue::has_message) {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    /// End the reply. When it goes on and `more` says that something in the queue is still for it, nothing ends and
+    /// this answers false: a message is either seen here or finds no reply running.
+    pub fn finish(&self, end: End, more: impl FnOnce(&Queue) -> bool, change: impl FnOnce()) -> bool {
+        let v = self.v.lock().unwrap();
+        let mut queue = self.queue.lock().unwrap();
+        if end.goes_on && more(&queue) {
+            return false;
+        }
+        queue.paused |= end.failed && !queue.is_empty();
+        change();
+        self.live.store(false, Ordering::SeqCst);
+        self.send(&v, json!({"type": "status", "stopped": end.stopped}));
+        if !queue.is_empty() {
+            self.send(&v, queue.view(busy(&v, false)));
+        }
+        true
     }
 
     /// Add a turn; answers its index.
@@ -204,6 +305,47 @@ impl Turns {
             }
         }
         self.touch(i);
+    }
+
+    /// Add pieces to the files turn `i` writes. They go out by themselves: with the turns, a long file would be sent
+    /// again for every few words of it. What a subagent writes shows on its task.
+    pub fn write(self: &Arc<Self>, i: usize, pieces: Vec<Value>) {
+        if let Some((parent, at)) = &self.follow {
+            return parent.write(*at, pieces);
+        }
+        if pieces.is_empty() {
+            return;
+        }
+        // the turn starts over: its earlier files go first
+        if self.writing.lock().unwrap().gone.contains(&i) {
+            self.touch(i);
+            self.flush();
+        }
+        {
+            let _turns = self.v.lock().unwrap();
+            let mut w = self.writing.lock().unwrap();
+            w.now.grow(i, &pieces);
+            w.news.join(i, pieces);
+        }
+        self.schedule();
+    }
+
+    /// Turn `i` writes no more. To be called in the edit that puts its calls or its end on the turn: the same event
+    /// then takes the file away and shows what comes after it.
+    pub fn written(&self, i: usize) {
+        if let Some((parent, at)) = &self.follow {
+            return parent.written(*at);
+        }
+        let mut w = self.writing.lock().unwrap();
+        if w.now.end(i) {
+            w.news.end(i);
+            w.gone.push(i);
+        }
+    }
+
+    /// The files being written, as a reader of the chat gets them; to be read inside `observe`.
+    pub fn writing(&self) -> Value {
+        self.writing.lock().unwrap().now.read()
     }
 
     /// Put a turn at `at`, before the one now there (the summary that stands for the turns before it).
@@ -262,6 +404,13 @@ impl Turns {
             let mut d = self.dirty.lock().unwrap();
             *d = Some(d.map_or(i, |x| x.min(i)));
         }
+        self.schedule();
+    }
+
+    fn schedule(self: &Arc<Self>) {
+        if self.emit.is_none() {
+            return;
+        }
         if !self.scheduled.swap(true, Ordering::SeqCst) {
             let me = self.clone();
             tokio::spawn(async move {
@@ -274,10 +423,15 @@ impl Turns {
     /// Send the pending patch now.
     pub fn flush(&self) {
         self.scheduled.store(false, Ordering::SeqCst);
-        let Some(from) = self.dirty.lock().unwrap().take() else { return };
         let v = self.v.lock().unwrap();
-        let from = from.min(v.len());
-        self.send(&v, json!({"type": "turns", "from": from, "len": v.len(), "turns": &v[from..]}));
+        if let Some(from) = self.dirty.lock().unwrap().take() {
+            let from = from.min(v.len());
+            self.send(&v, json!({"type": "turns", "from": from, "len": v.len(), "turns": &v[from..]}));
+        }
+        let news = std::mem::take(&mut self.writing.lock().unwrap().news);
+        for (turn, calls) in news.turns() {
+            self.send(&v, json!({"type": "writing", "turn": turn, "calls": calls}));
+        }
     }
 }
 
