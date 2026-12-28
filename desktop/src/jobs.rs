@@ -81,7 +81,7 @@ impl State {
                 self.refresh_panel();
             }
         }
-        if self.modal.as_deref() == Some(QUIT) && self.jobs.chats.is_empty() {
+        if self.modal.as_deref() == Some(QUIT) && self.jobs.chats.is_empty() && !self.local_downloads_running() {
             // the last one ended by itself: nothing is left to ask
             self.quit_with_jobs();
         }
@@ -171,9 +171,9 @@ impl State {
         }
     }
 
-    /// Whether the app may end now. With commands in the background it asks first, once.
+    /// Ask before closing stops background commands or interrupts a local download.
     pub fn may_quit(&mut self) -> bool {
-        if self.jobs.chats.is_empty() {
+        if self.quit || self.jobs.chats.is_empty() && !self.local_downloads_running() {
             return true;
         }
         if !self.page.shell() {
@@ -274,6 +274,24 @@ mod tests {
         assert_eq!(s.data("viewer")["text"], "one");
     }
 
+    #[test]
+    fn only_local_downloads_hold_quit_even_after_the_last_command_ends() {
+        let mut s = open();
+        s.transfers.active.insert("a.basalt".into(), json!({"state":"running"}));
+        s.machine = json!({"kind":"ssh"});
+        assert!(s.may_quit());
+        s.machine = json!({"kind":"local"});
+        assert!(!s.may_quit());
+        assert_eq!(s.modal.as_deref(), Some(QUIT));
+        s.set_jobs("b", &json!([job("run", 0)]));
+        s.set_jobs("b", &json!([]));
+        assert!(!s.quit && !s.may_quit());
+        s.modal = None;
+        assert!(!s.quit && s.local_downloads_running());
+        s.may_quit();
+        s.quit_with_jobs();
+        assert!(s.quit && s.may_quit());
+    }
     #[test]
     fn quitting_asks_once_when_something_runs_in_any_chat() {
         let mut s = open();
