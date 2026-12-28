@@ -30,7 +30,7 @@ fn copy_png(png: &Image) -> anyhow::Result<()> {
         owner.as_mut().unwrap().set_image(arboard::ImageData {
             width: pixels.width() as usize,
             height: pixels.height() as usize,
-            bytes: Cow::Owned(pixels.take()),
+            bytes: std::borrow::Cow::Owned(pixels.take()),
         })?;
         Ok(())
     })

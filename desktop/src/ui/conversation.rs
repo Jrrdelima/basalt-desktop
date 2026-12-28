@@ -364,7 +364,7 @@ impl Desktop {
 
 #[cfg(test)]
 mod greeting_tests {
-    use super::super::{Page, Panel, default_window_size, json, window_tests::window};
+    use super::super::{Page, Panel, json, launch::default_window_size, window_tests::window};
     use gpui::{TestAppContext, px, size};
 
     #[gpui::test]
