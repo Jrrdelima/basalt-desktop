@@ -108,6 +108,7 @@ pub(crate) struct Desktop {
     notifications: overlays::Notifications,
     /// Salty on the text fields, and where they are.
     buddy: Option<Entity<buddy::Buddy>>,
+    pet: buddy::pet::Slot,
     stage: Rc<buddy::Stage>,
     art: Arc<RenderImage>,
     logo: Arc<RenderImage>,
@@ -211,6 +212,7 @@ impl Desktop {
         ui
     }
     pub(crate) fn build(window: &mut Window, cx: &mut Cx) -> Self {
+        cx.observe_window_bounds(window, |ui, w, cx| ui.sync_pet(w, cx)).detach();
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let mut inputs = HashMap::new();
@@ -503,6 +505,7 @@ impl Desktop {
             sidebar_keys: sidebar::Keys::new(cx),
             notifications: Default::default(),
             buddy: None,
+            pet: Default::default(),
             stage: Default::default(),
             art: artwork(ImageFormat::Png, include_bytes!("../../assets/contours.png")),
             logo: artwork(ImageFormat::Png, include_bytes!("../../assets/brand/mark-128.png")),
@@ -517,6 +520,7 @@ impl Desktop {
     }
     fn apply(&mut self, w: &mut Window, cx: &mut Cx) {
         self.frame_pending = false;
+        self.sync_pet(w, cx);
         self.changes += 1;
         self.observe_streams(cx);
         for (index, clock) in self.thought_clocks.iter_mut().enumerate() {
@@ -566,7 +570,7 @@ impl Desktop {
         if let Some(k) = self.s.focus.take()
             && let Some(e) = self.inputs.get(k)
         {
-            e.focus_handle(cx).focus(w, cx);
+            self.pet.focus(k, e.focus_handle(cx), w, cx);
             if matches!(k, "rename" | "agent-rounds") {
                 e.update(cx, |i, cx| i.select_all(cx));
             }
@@ -903,7 +907,7 @@ pub(crate) fn launch(
             .expect("Embedded Geist fonts");
 
         cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
+            if !cx.windows().iter().any(|w| w.downcast::<buddy::Root>().is_some()) {
                 cx.quit()
             }
         })
