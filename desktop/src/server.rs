@@ -3,6 +3,8 @@ use serde_json::json;
 
 #[path = "settings_config.rs"]
 pub(crate) mod settings_config;
+/// What the engine's refusal to unload a model or put it to sleep is called on screen: it answers a request.
+pub(crate) const ANSWERING: &str = "The model is answering a request. Try again when the reply ends.";
 /// What a model that did not load is called on screen: plain words, and where the reason is.
 pub(crate) fn load_failed(id: &str) -> String {
     format!("{id} did not load. The Log on the Engine page says why.")
@@ -129,6 +131,7 @@ impl State {
         }
         self.cache.insert("engine-busy".into(), json!(true));
         let loading = if op == "load" { model.map(str::to_owned) } else { None };
+        let rest = matches!(op, "unload" | "sleep");
         self.request("manager:request", args, move |s, r| {
             s.cache.remove("engine-busy");
             let power = s.cache.remove("engine-power");
@@ -150,6 +153,7 @@ impl State {
                 Err(e) => {
                     s.error = match &loading {
                         Some(id) if e.contains(" did not load: ") => load_failed(id),
+                        _ if rest && e.to_lowercase().contains("request is running or queued") => ANSWERING.into(),
                         _ => e,
                     }
                 }
@@ -370,6 +374,21 @@ mod tests {
         s.receive(json!({"id":s.outbox[0]["id"],"reply":{"ok":false,"error":reason}}));
         assert_eq!(s.error, "gemma did not load. The Log on the Engine page says why.");
         assert!(!s.error.contains("--"));
+    }
+    /// The engine words its refusal for an API client. Unload answers with a message and sleep with a reason, which
+    /// arrives with a capital.
+    #[test]
+    fn a_refusal_to_unload_or_sleep_while_answering_is_said_in_words() {
+        for (op, reason) in [("unload", "a request is running or queued"), ("sleep", "A request is running or queued.")]
+        {
+            let mut s = State::default();
+            s.server = json!({"state":"running"});
+            s.frame = json!({"models":[{"id":"gemma","status":{"value":"loaded"}}]});
+            s.ask_engine_for(op, Some("gemma"));
+            s.confirm_engine();
+            s.receive(json!({"id":s.outbox[0]["id"],"reply":{"ok":false,"error":reason}}));
+            assert_eq!(s.error, "The model is answering a request. Try again when the reply ends.");
+        }
     }
     #[test]
     fn a_load_that_never_reached_the_engine_keeps_its_own_reason() {
