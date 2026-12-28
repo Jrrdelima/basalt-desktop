@@ -380,30 +380,28 @@ async fn a_message_takes_the_mode_of_the_reply_it_joins() {
     assert_eq!(modes, ["ask", "auto"]);
 }
 
-/// Keeps a chat's file from being replaced until it is dropped: on Windows as a program that has it open, elsewhere by
-/// a folder that takes no new file.
-struct Held(#[cfg(windows)] std::fs::File, #[cfg(unix)] std::path::PathBuf);
+/// Keeps a chat's file from being replaced until the result is dropped, as a program that has it open does.
+#[cfg(windows)]
+fn hold(chat: &std::path::Path) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(chat).unwrap()
+}
 
-impl Held {
-    fn new(chat: &std::path::Path) -> Held {
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            const FILE_SHARE_READ: u32 = 1;
-            Held(std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(chat).unwrap())
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let dir = chat.parent().unwrap().to_path_buf();
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
-            Held(dir)
-        }
-    }
+/// Keeps a chat's file from being replaced until the result is dropped: its folder takes no new file.
+#[cfg(unix)]
+fn hold(chat: &std::path::Path) -> ReadOnlyFolder {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = chat.parent().unwrap().to_path_buf();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    ReadOnlyFolder(dir)
 }
 
 #[cfg(unix)]
-impl Drop for Held {
+struct ReadOnlyFolder(std::path::PathBuf);
+
+#[cfg(unix)]
+impl Drop for ReadOnlyFolder {
     fn drop(&mut self) {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -428,7 +426,7 @@ async fn a_reply_whose_chat_cannot_be_saved_says_so_and_is_written_with_the_next
     r.say("two").await;
     r.replying(2).await;
     let before = std::fs::read(&file).unwrap();
-    let held = Held::new(&file);
+    let held = hold(&file);
     r.model.send(text_reply("second")).unwrap();
     let mut slowest = Duration::ZERO;
     let v = loop {
