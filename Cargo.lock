@@ -811,6 +811,7 @@ dependencies = [
  "ignore",
  "image",
  "libc",
+ "regex",
  "reqwest",
  "resvg 0.51.0",
  "rustls",
