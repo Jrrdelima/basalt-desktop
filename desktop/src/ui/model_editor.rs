@@ -253,10 +253,9 @@ impl Desktop {
         let body = div().flex().flex_row().w_full().gap(px(22.)).flex_none().child(form).child(plan);
         let body = col().id("ms-scroll").min_h_0().overflow_y_scroll().px(px(24.)).py(gap).child(body);
         let invalid = !e.valid;
-        let same = s.edits_loaded_model();
         let save = if !e.running {
             "Save".into()
-        } else if same {
+        } else if s.edits_loaded_model() {
             "Save and restart".into()
         } else {
             restart_with(s, text(&e.original["alias"]), text(&e.original["model"]))
@@ -270,10 +269,6 @@ impl Desktop {
             .when(ready && e.running, |d| {
                 let only = dialog_cancel_style("Save only").measure("ms-save-only", cx);
                 d.child(action(cx, "ms-save-only", only, |s| s.save_model_then(Then::Nothing)))
-            })
-            .when(ready && e.running && !same && !s.model().is_empty(), |d| {
-                let back = dialog_cancel_style(restart_with(s, s.model(), "")).measure("ms-save-back", cx);
-                d.child(action(cx, "ms-save-back", back, |s| s.save_model_then(Then::StartLoaded)))
             })
             .when(!ready, |d| d.child(dialog_disabled(if e.saving { "Saving…".into() } else { save.clone() })))
             .when(ready, |d| d.child(self.dialog_action(cx, "ms-save", dialog_accept(save), true, State::save_model)));
@@ -303,11 +298,11 @@ mod tests {
         let (view, win) = window(cx, Page::Models);
         win.simulate_resize(size(px(960.), px(640.)));
         let name = "A model with a name as long as they come";
-        for (state, loaded, only, back, says) in [
-            ("stopped", "", false, false, "Stopped"),
-            ("running", "edited", true, false, "Running"),
-            ("running", "other", true, true, "other is running"),
-            ("running", "", true, false, "No model loaded"),
+        for (state, loaded, only, says) in [
+            ("stopped", "", false, "Stopped"),
+            ("running", "edited", true, "Running"),
+            ("running", "other", true, "other is running"),
+            ("running", "", true, "No model loaded"),
         ] {
             win.update(|w, app| {
                 view.update(app, |ui, cx| {
@@ -330,7 +325,6 @@ mod tests {
             win.run_until_parked();
             let at = format!("{state}, {loaded:?} loaded");
             assert_eq!(win.debug_bounds("ms-save-only").is_some(), only, "{at}");
-            assert_eq!(win.debug_bounds("ms-save-back").is_some(), back, "{at}");
             let (dialog, save) = (win.debug_bounds("ms-dialog").unwrap(), win.debug_bounds("ms-save").unwrap());
             let cancel = win.debug_bounds("ms-cancel").unwrap();
             assert!(cancel.left() > dialog.left() && save.right() < dialog.right(), "{at}");

@@ -10,8 +10,6 @@ use serde_json::{Value as V, json};
 pub enum Then {
     /// It goes on as it is, and reads the settings when it next starts.
     Nothing,
-    /// It starts again with the model that is loaded now.
-    StartLoaded,
     /// It starts again with the model whose settings were saved.
     StartEdited,
 }
@@ -514,7 +512,6 @@ impl State {
                     Then::Nothing => {
                         s.notice = "Saved. The engine uses these settings after its next restart.".into();
                     }
-                    Then::StartLoaded => s.restart_engine(""),
                     Then::StartEdited => {
                         if !same {
                             // the open chat goes along: asking the model before it would load that one again
@@ -724,12 +721,8 @@ mod tests {
         assert_eq!(s.outbox.last().unwrap()["args"][1], "/m/v1/server/start");
     }
     #[test]
-    fn a_running_engine_goes_on_or_starts_again_with_either_model() {
-        for (then, wanted, picked) in [
-            (Then::Nothing, None, "other"),
-            (Then::StartLoaded, Some("other"), "other"),
-            (Then::StartEdited, Some("custom"), ""),
-        ] {
+    fn a_running_engine_goes_on_or_starts_again_with_the_edited_model() {
+        for (then, wanted, picked) in [(Then::Nothing, None, "other"), (Then::StartEdited, Some("custom"), "")] {
             let mut s = editor();
             s.close_model();
             let mut cfg = config(text(&s.config["text"])).unwrap();
