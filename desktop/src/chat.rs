@@ -34,6 +34,8 @@ pub struct Conversation {
     pub seq: u64,
     pub answering: bool,
     pub opened_files: std::collections::HashSet<String>,
+    /// The user chose what the panel shows: until the next message, a file the reply edits does not take its place.
+    pub panel_chosen: bool,
 }
 /// A chat being read from the Agent. Its events wait here until the read says which of them it already holds.
 pub struct Opening {
@@ -414,12 +416,15 @@ impl State {
                 last = Some(path.to_owned());
             }
         }
-        if let Some(path) = last
-            && self.page == Page::Chat
-            && matches!(self.panel, Panel::Closed | Panel::Files)
-        {
+        let Some(path) = last else { return };
+        if self.page != Page::Chat || !matches!(self.panel, Panel::Closed | Panel::Files) {
+            return;
+        }
+        if self.panel == Panel::Files && !self.data("viewer").is_null() && self.field("view-path") == path {
+            self.read_file();
+        } else if !self.chat.panel_chosen {
             self.panel = Panel::Files;
-            self.open_file(path);
+            self.show_file(path);
         }
     }
     pub fn agent_event(&mut self, v: &V) {
