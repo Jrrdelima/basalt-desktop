@@ -1,16 +1,10 @@
 use super::*;
+use basalt_desktop::web_preview::Preview;
 use std::{cell::RefCell, rc::Rc};
 use wry::{
-    Rect, WebView,
+    Rect,
     dpi::{LogicalPosition, LogicalSize},
 };
-#[derive(Default)]
-pub struct Preview {
-    view: Option<WebView>,
-    key: Option<u64>,
-    /// The zoom the page is shown at.
-    zoom: f32,
-}
 pub type Slot = Rc<RefCell<Preview>>;
 fn active(s: &State) -> bool {
     s.page == Page::Chat
@@ -50,31 +44,8 @@ impl Desktop {
                 |_, _, _| (),
                 move |bounds, _, window, app| {
                     let mut state = slot.borrow_mut();
-                    let result = if let (Some(body), Some(view)) = (&body, &state.view) {
-                        // the page before it stays in view until the new one draws
-                        view.load_html(&basalt_desktop::web_preview::document(body))
-                            .and_then(|()| view.set_bounds(rect(bounds)))
-                            .map(|()| state.key = Some(key))
-                    } else if let Some(body) = body {
-                        basalt_desktop::web_preview::builder(&body)
-                            .with_bounds(rect(bounds))
-                            .build_as_child(window)
-                            .map(|view| {
-                                state.key = Some(key);
-                                state.view = Some(view);
-                            })
-                    } else if let Some(view) = &state.view {
-                        view.set_bounds(rect(bounds))
-                    } else {
-                        return;
-                    };
-                    // the page is a system view and does not follow the app's own lengths
-                    let zoom = zoom::factor();
-                    let result = result.and_then(|()| match &state.view {
-                        Some(view) if state.zoom != zoom => view.zoom(f64::from(zoom)),
-                        _ => Ok(()),
-                    });
-                    state.zoom = zoom;
+                    let page = body.as_deref().map(|body| (key, body));
+                    let result = state.show(window, page, rect(bounds), zoom::factor());
                     if let Err(e) = result {
                         window.defer(app, move |w, app| {
                             let _ = weak.update(app, |ui, cx| {
