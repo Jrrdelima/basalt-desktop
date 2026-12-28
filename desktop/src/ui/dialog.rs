@@ -62,7 +62,7 @@ pub(super) fn dialog_footer() -> Div {
     row().w_full().flex_none().justify_end().gap(px(8.))
 }
 
-pub(super) fn dialog_accept(title: &'static str) -> Div {
+pub(super) fn dialog_accept(title: impl Into<SharedString>) -> Div {
     page_button(title, 0x111111)
         .bg(rgb(ACCENT))
         .border_color(rgb(ACCENT))
@@ -72,7 +72,7 @@ pub(super) fn dialog_accept(title: &'static str) -> Div {
 pub(super) fn dialog_cancel() -> Div {
     dialog_cancel_style("Cancel")
 }
-pub(super) fn dialog_cancel_style(word: &'static str) -> Div {
+pub(super) fn dialog_cancel_style(word: impl Into<SharedString>) -> Div {
     page_button(word, 0xe9eaec).hover(|d| d.border_color(rgb(0x404146)))
 }
 
@@ -83,7 +83,7 @@ pub(super) fn dialog_danger(title: &'static str) -> Div {
         .hover(|d| d.bg(rgb(0xf28275)).border_color(rgb(0xf28275)))
 }
 
-pub(super) fn dialog_disabled(title: &'static str) -> Div {
+pub(super) fn dialog_disabled(title: impl Into<SharedString>) -> Div {
     page_button(title, 0x84878e).bg(rgb(0x26272c)).border_color(rgb(0x26272c))
 }
 
