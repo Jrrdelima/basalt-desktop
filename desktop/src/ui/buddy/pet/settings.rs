@@ -33,8 +33,8 @@ impl Desktop {
                     label(name, 13., if p.size == i { FG } else { SECOND })
                         .px(px(10.))
                         .py(px(6.))
-                        .rounded(px(6.))
-                        .when(i == p.size, |d| d.bg(rgb(0x34363a))),
+                        .when(i == p.size, |d| d.font_family("BasaltSemibold"))
+                        .measure(name, cx),
                     move |s| s.change_pet(|p| p.size = i),
                 ));
             }

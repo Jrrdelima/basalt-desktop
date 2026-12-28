@@ -222,6 +222,15 @@ mod tests {
         let enable = main.debug_bounds("desktop-salty").unwrap().center();
         main.simulate_click(enable, Modifiers::none());
         main.run_until_parked();
+        for (name, size) in [("Large", 3), ("Small", 1), ("Medium", 2)] {
+            let at = main.debug_bounds(name).unwrap().center();
+            main.simulate_click(at, Modifiers::none());
+            main.run_until_parked();
+            main.update(|_, app| {
+                assert_eq!(desktop.read(app).s.buddy.pet.size, size);
+                assert_eq!(app.windows().len(), 2);
+            });
+        }
         let handle = main.update(|_, app| {
             assert_eq!(app.windows().len(), 2);
             desktop.read(app).pet.sprite.unwrap()
