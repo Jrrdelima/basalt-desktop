@@ -156,8 +156,8 @@ impl State {
             && self.data("want-model").is_null()
             && let Some(alias) = self.chosen_model().map(str::to_owned)
         {
-            self.start_model(&alias, "");
-            return;
+            // Starting the engine restores the chosen model without opening a new chat.
+            self.keep_model(&alias);
         }
         if matches!(op, "stop" | "sleep" | "unload") {
             self.cache.insert(

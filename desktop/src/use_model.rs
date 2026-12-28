@@ -6,7 +6,7 @@ use serde_json::{Value as V, json};
 const WANT: &str = "want-model";
 const CHOSEN: &str = "chosen-model";
 const LOADING: &str = "loading-model";
-/// The wanted model only comes back after a restart: the person stays on the page they are on.
+/// Restoring the chosen model on engine start leaves the current page and chat alone.
 const STAY: &str = "want-stay";
 /// The engine was started without loading its first entry, as its command line says.
 pub(crate) const STARTED_EMPTY: &str = "started-empty";
@@ -128,7 +128,7 @@ impl State {
         self.cache.insert("want-started".into(), json!(false));
         self.server_op_for("stop", None);
     }
-    /// The engine is about to start again: load `alias` once it runs.
+    /// The engine is about to start: load `alias` once it runs.
     pub(crate) fn keep_model(&mut self, alias: &str) {
         // what the engine reported before it stopped says nothing about the next start
         self.frame = V::Null;
@@ -241,6 +241,8 @@ mod tests {
         let mut s = state(json!([
             {"id":"qwen4","status":{"value":"loaded"}},
             {"id":"qwen3","status":{"value":"unloaded"}}]));
+        s.page = Page::Models;
+        s.chat.id = "previous".into();
         s.use_pack(&json!({"path":"/m/Qwen3.basalt","name":"Qwen3.8 27B"}));
         assert_eq!(posts(&s), [json!(["POST", "/v1/load", {"model":"qwen3"}])]);
         assert_eq!(s.loading_model(), "qwen3");
@@ -257,9 +259,33 @@ mod tests {
             {"id":"qwen3","status":{"value":"loaded"}}]});
         s.drive_model();
         assert_eq!(s.loading_model(), "");
+        assert!(s.page == Page::Chat);
+        assert!(s.chat.id.is_empty());
         assert_eq!(s.chat.picked, "qwen3");
         assert_eq!(s.chosen_model(), Some("qwen3"));
         assert!(s.data("want-model").is_null());
+    }
+    #[test]
+    fn starting_the_engine_keeps_the_chat_opened_while_the_model_loads() {
+        let mut s = state(json!([]));
+        s.page = Page::Engine;
+        s.server = json!({"state":"stopped"});
+        s.choose_model("qwen3");
+        s.ask_engine("start");
+        let id = s.outbox[0]["id"].clone();
+        s.receive(
+            json!({"id":id,"reply":{"ok":true,"value":{"state":"starting","command":["basalt","serve","--lazy"]}}}),
+        );
+        s.chat.id = "waiting".into();
+        s.open_chat("waiting".into());
+        s.fields.insert("message", "continue here".into());
+        s.server = json!({"state":"running"});
+        s.frame = json!({"models":[{"id":"qwen3","status":{"value":"loaded"}}]});
+        s.drive_model();
+        assert!(s.data(WANT).is_null());
+        assert!(s.page == Page::Chat);
+        assert_eq!(s.chat.id, "waiting");
+        assert_eq!(s.field("message"), "continue here");
     }
     #[test]
     fn a_stopped_engine_starts_and_then_loads_the_chosen_model_not_the_first_entry() {
