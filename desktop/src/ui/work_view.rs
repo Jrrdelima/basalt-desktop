@@ -49,10 +49,10 @@ fn summary(items: &[Item]) -> Summary {
     let (mut files, mut added, mut removed) = (vec![], 0, 0);
     let (mut commands, mut read, mut others) = (vec![], vec![], Vec::<(String, String, usize)>::new());
     let (mut failed, mut denied, mut symbol) = (0, 0, "");
-    let file = |path: &str| path.rsplit(['/', '\\']).next().unwrap_or_default().to_owned();
-    let once = |list: &mut Vec<String>, name: String| {
-        if !list.contains(&name) {
-            list.push(name)
+    let once = |list: &mut Vec<String>, path: &str| {
+        let path = path.trim_start_matches("./");
+        if !list.iter().any(|p| p == path) {
+            list.push(path.to_owned())
         }
     };
     for item in items {
@@ -68,12 +68,12 @@ fn summary(items: &[Item]) -> Summary {
         }
         match text(&call["function"]["name"]) {
             "edit" | "write" => {
-                once(&mut files, file(&step.target));
+                once(&mut files, &step.target);
                 added += r["edit"]["added"].as_u64().unwrap_or_default();
                 removed += r["edit"]["removed"].as_u64().unwrap_or_default();
             }
             "run" => commands.push(short_command(&step.target)),
-            "read" => once(&mut read, file(&step.target)),
+            "read" => once(&mut read, &step.target),
             _ => match others.iter_mut().find(|(verb, ..)| *verb == step.verb) {
                 Some((_, _, n)) => *n += 1,
                 None => others.push((step.verb, step.target, 1)),
@@ -83,7 +83,7 @@ fn summary(items: &[Item]) -> Summary {
     let mut parts = vec![];
     if !files.is_empty() {
         symbol = "edit";
-        let names = if files.len() < 3 { files.join(", ") } else { format!("{} files", files.len()) };
+        let names = if files.len() < 3 { file_names(&files).join(", ") } else { format!("{} files", files.len()) };
         let change = [(added, '+'), (removed, '−')].into_iter().filter(|(n, _)| *n > 0);
         parts.push(change.fold(format!("edited {names}"), |said, (n, sign)| format!("{said} {sign}{n}")));
     }
@@ -94,7 +94,7 @@ fn summary(items: &[Item]) -> Summary {
     }
     match &read[..] {
         [] => {}
-        [one] => parts.push(format!("read {one}")),
+        [_] => parts.push(format!("read {}", file_names(&read)[0])),
         more => parts.push(format!("read {} files", more.len())),
     }
     for (verb, target, n) in others {
@@ -112,6 +112,13 @@ fn summary(items: &[Item]) -> Summary {
         said.replace_range(..1, &first);
     }
     Summary { symbol, said, failed }
+}
+/// Files as a line names them: without their folders, unless two would read the same.
+fn file_names(paths: &[String]) -> Vec<&str> {
+    let start = |path: &str| path.rfind(['/', '\\']).map_or(0, |i| i + 1);
+    let short: Vec<&str> = paths.iter().map(|p| &p[start(p)..]).collect();
+    let same = |n: &str| short.iter().filter(|s| **s == n).count() > 1;
+    short.iter().zip(paths).map(|(&n, path)| if same(n) { path } else { n }).collect()
 }
 /// A command as a line names it: without the folder it first goes to.
 fn short_command(command: &str) -> String {
@@ -355,6 +362,24 @@ mod tests {
         assert_eq!(said(&[Item::Step(&search, &ok), Item::Step(&search, &ok)]), "Searched 2 times");
         assert_eq!(said(&[Item::Step(&a, &json!({"content":"no","decided":"denied"}))]), "1 denied");
         assert_eq!(short_command("ls  -la\n| head"), "ls -la | head");
+    }
+    #[test]
+    fn files_of_one_name_in_two_folders_are_two_files() {
+        let edit = |path: &str| call("edit", json!({"path":path,"old":"a","new":"b"}));
+        let read = |path: &str| call("read", json!({"path":path}));
+        let (agent, desktop) = (edit("agent/src/lib.rs"), edit("desktop/src/lib.rs"));
+        let (again, other) = (edit("./agent/src/lib.rs"), edit("web/a.js"));
+        let (one, two) = (read("agent/src/lib.rs"), read("desktop/src/lib.rs"));
+        let changed = json!({"content":"ok","edit":{"added":5,"removed":2}});
+        let ok = json!({"content":"ok"});
+        let said = |items: &[Item]| summary(items).said;
+        let both = [Item::Step(&agent, &changed), Item::Step(&desktop, &changed), Item::Step(&again, &changed)];
+        assert_eq!(said(&both), "Edited agent/src/lib.rs, desktop/src/lib.rs +15 −6");
+        assert_eq!(said(&[Item::Step(&agent, &changed), Item::Step(&again, &changed)]), "Edited lib.rs +10 −4");
+        assert_eq!(said(&[Item::Step(&agent, &changed), Item::Step(&other, &changed)]), "Edited lib.rs, a.js +10 −4");
+        let three = [Item::Step(&agent, &changed), Item::Step(&desktop, &changed), Item::Step(&other, &changed)];
+        assert_eq!(said(&three), "Edited 3 files +15 −6");
+        assert_eq!(said(&[Item::Step(&one, &ok), Item::Step(&two, &ok)]), "Read 2 files");
     }
     #[test]
     fn a_message_or_a_notice_stands_between_the_steps() {
