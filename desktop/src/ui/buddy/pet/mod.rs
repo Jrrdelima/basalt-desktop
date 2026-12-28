@@ -71,26 +71,32 @@ fn screen_at(at: Point<Pixels>, cx: &App) -> Option<Bounds<Pixels>> {
     cx.displays()
         .into_iter()
         .find(|d| d.bounds().contains(&at))
+        .or_else(|| cx.active_display())
         .or_else(|| cx.primary_display())
+        .or_else(|| cx.displays().into_iter().next())
         .map(|d| d.visible_bounds())
 }
 
-fn home(p: PetSettings, cx: &App) -> Option<Bounds<Pixels>> {
+// Wayland has no primary display. At startup the compositor may not yet have
+// associated the main window with an output, even when outputs are available.
+fn home(
+    p: PetSettings,
+    preferred: Option<DisplayId>,
+    displays: &[(DisplayId, Bounds<Pixels>)],
+) -> Option<(DisplayId, Bounds<Pixels>)> {
     let k = f32::from(p.size);
     let dimensions = size(px((88. * k).max(156.)), px(80. * k + 32.));
     let saved = p.origin.map(|[x, y]| point(px(x as f32), px(y as f32)));
     let screen = saved.and_then(|o| {
-        cx.displays()
-            .into_iter()
-            .find(|d| d.bounds().contains(&(o + point(dimensions.width / 2., dimensions.height / 2.))))
+        displays.iter().find(|(_, area)| area.contains(&(o + point(dimensions.width / 2., dimensions.height / 2.))))
     });
-    let (area, origin) = if let (Some(d), Some(o)) = (screen, saved) {
-        (d.visible_bounds(), o)
+    let (id, area, origin) = if let (Some(&(id, area)), Some(o)) = (screen, saved) {
+        (id, area, o)
     } else {
-        let area = cx.primary_display()?.visible_bounds();
-        (area, point(area.right() - dimensions.width - px(24.), area.bottom() - dimensions.height - px(60.)))
+        let &(id, area) = displays.iter().find(|(id, _)| Some(*id) == preferred).or_else(|| displays.first())?;
+        (id, area, point(area.right() - dimensions.width - px(24.), area.bottom() - dimensions.height - px(60.)))
     };
-    Some(fit(origin, dimensions, area))
+    Some((id, fit(origin, dimensions, area)))
 }
 
 fn options(bounds: Bounds<Pixels>, pet: bool, top: bool) -> WindowOptions {
@@ -137,20 +143,23 @@ impl Desktop {
         if !enabled || slot.sprite.is_some() || slot.launching {
             return;
         }
-        let Some(bounds) = home(p, cx) else { return };
+        let displays: Vec<_> = cx.displays().into_iter().map(|d| (d.id(), d.visible_bounds())).collect();
+        let preferred = w.display(cx).or_else(|| cx.primary_display()).map(|d| d.id());
+        let Some((display, bounds)) = home(p, preferred, &displays) else { return };
         slot.config = Some(key);
         slot.launching = true;
         let desktop = cx.entity();
         let pinned = slot.wayland && p.on_top && !slot.layer_unavailable;
-        let opts = options(bounds, true, p.on_top && !slot.wayland);
+        let opts = WindowOptions { display_id: Some(display), ..options(bounds, true, p.on_top && !slot.wayland) };
         #[cfg(target_os = "linux")]
         let opts = if pinned {
             use gpui::layer_shell::{Anchor, KeyboardInteractivity, LayerShellOptions};
+            let offset = bounds.origin - cx.find_display(display).map(|d| d.bounds().origin).unwrap_or_default();
             WindowOptions {
                 kind: WindowKind::LayerShell(LayerShellOptions {
                     namespace: "desktop-salty".into(),
                     anchor: Anchor::TOP | Anchor::LEFT,
-                    margin: Some((bounds.top(), px(0.), px(0.), bounds.left())),
+                    margin: Some((offset.y, px(0.), px(0.), offset.x)),
                     keyboard_interactivity: KeyboardInteractivity::None,
                     ..Default::default()
                 }),
@@ -303,6 +312,22 @@ mod tests {
         });
         main.run_until_parked();
         main.update(|_, app| assert_eq!(app.windows().len(), 1));
+    }
+
+    #[test]
+    fn wayland_without_a_primary_display_uses_the_window_output_or_first_available() {
+        let left = Bounds::new(point(px(-1920.), px(0.)), size(px(1920.), px(1080.)));
+        let right = Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(800.)));
+        let outputs = [(1u64.into(), left), (2u64.into(), right)];
+        let mut p = super::PetSettings::default();
+        let (id, b) = super::home(p, None, &outputs).unwrap();
+        assert_eq!(id, outputs[0].0);
+        assert!(left.contains(&b.center()));
+        let preferred = Some(outputs[1].0);
+        assert_eq!(super::home(p, preferred, &outputs).unwrap().0, outputs[1].0);
+        p.origin = Some([-500, 300]);
+        assert_eq!(super::home(p, preferred, &outputs).unwrap().0, outputs[0].0);
+        assert_eq!(super::home(p, None, &outputs[1..]).unwrap().0, outputs[1].0);
     }
 
     #[test]
