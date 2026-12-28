@@ -358,9 +358,11 @@ impl State {
             self.enqueue(salty, text(&c.turns[u]["content"]).into(), Some(u));
         }
     }
-    /// Open a copy of the chat up to turn `end`, named after it, so the two can be told apart in the sidebar.
+    /// Open a copy of the chat up to turn `end`, named after it. The mark goes first: the sidebar cuts a long title
+    /// at its end, and the two must be told apart there.
     pub fn branch_chat(&mut self, end: usize) {
-        let title = format!("{} (branch)", self.chat.title.trim_end_matches(" (branch)"));
+        let of = self.chat.title.trim_start_matches("Branch: ");
+        let title = format!("Branch: {of}");
         let body =
             json!({"title":title,"folder":self.chat.folder,"mode":self.chat.mode.id(),"turns":&self.chat.turns[..end]});
         self.post("/a/v1/chats", body, |s, v| s.open_chat(text(&v["id"]).to_owned()));

@@ -127,12 +127,12 @@ fn opening_another_chat_or_a_new_one_never_stops_a_reply() {
 #[test]
 fn a_branch_is_named_after_its_chat_and_holds_the_turns_up_to_the_reply() {
     let mut s = State::default();
-    for title in ["Fix the parser", "Fix the parser (branch)"] {
+    for title in ["Fix the parser", "Branch: Fix the parser"] {
         s.chat.title = title.into();
         s.chat.turns = vec![json!({"role":"user"}), json!({"role":"assistant"}), json!({"role":"user"})];
         s.branch_chat(2);
         let asked = &s.outbox.last().unwrap()["args"];
-        assert_eq!(asked[2]["title"], "Fix the parser (branch)");
+        assert_eq!(asked[2]["title"], "Branch: Fix the parser");
         assert_eq!(list(&asked[2]["turns"]).len(), 2);
     }
 }
