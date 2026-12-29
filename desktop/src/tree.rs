@@ -1,12 +1,22 @@
 use crate::state::*;
 use serde_json::{Value as V, json};
-use std::collections::{BTreeSet, HashMap};
+use std::{
+    cell::RefCell,
+    collections::{BTreeSet, HashMap},
+    rc::Rc,
+};
 
 #[derive(Default)]
 pub struct Project {
     open: BTreeSet<String>,
     pub changes: crate::changes::Changes,
     pub viewer_generation: u64,
+    /// Counts the pages made for the preview.
+    pub preview_generation: u64,
+    /// The files that replies name.
+    pub named: Rc<RefCell<crate::file_links::Named>>,
+    /// The line to show of the file that is opened.
+    pub line: Option<usize>,
     requests: HashMap<String, u64>,
     serial: u64,
 }
@@ -19,6 +29,7 @@ impl State {
         self.project.open.clear();
         self.project.changes = Default::default();
         self.project.requests.clear();
+        self.project.named.take();
         self.cache.retain(|key, _| {
             !key.starts_with("tree/")
                 && !key.starts_with("diff/")
@@ -126,15 +137,34 @@ impl State {
         }
         rows
     }
+    /// Opens a file for the user, who keeps it while a reply edits others.
     pub fn open_file(&mut self, path: String) {
+        self.chat.panel_chosen = true;
+        self.show_file(path);
+    }
+    pub(crate) fn show_file(&mut self, path: String) {
+        self.project.viewer_generation += 1;
+        self.project.line = None;
+        self.clear_project_item("viewer");
+        self.cache.remove("view-source");
+        self.fields.insert("view-path", path);
+        self.read_file();
+    }
+    /// Back from the open file to the list.
+    pub fn close_file(&mut self) {
+        self.chat.panel_chosen = true;
+        self.clear_project_item("viewer");
+        self.fields.remove("view-path");
+        self.cache.remove("view-source");
+    }
+    /// Reads the file the panel shows. What it shows stays until the answer is here.
+    pub(crate) fn read_file(&mut self) {
+        let path = self.field("view-path").to_owned();
         let image = matches!(
             path.rsplit('.').next().unwrap_or_default().to_ascii_lowercase().as_str(),
             "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "svg" | "avif" | "ico"
         );
         let suffix = if image { "&bytes=true" } else { "" };
-        self.project.viewer_generation += 1;
-        self.clear_project_item("viewer");
-        self.cache.remove("view-source");
         self.project_read(&format!("file?path={}{suffix}", encode(&path)), "viewer", |s, r| match r {
             Ok(mut v) => {
                 if s.field("view-path").to_ascii_lowercase().ends_with(".svg")
@@ -145,6 +175,10 @@ impl State {
                         v["text"] = json!(String::from_utf8_lossy(&bytes));
                     }
                 }
+                if *s.data("viewer") == v {
+                    return;
+                }
+                s.project.viewer_generation += 1;
                 s.cache.insert("viewer".into(), v);
                 if cfg!(target_os = "macos") {
                     s.prepare_html();
@@ -154,7 +188,6 @@ impl State {
                 s.cache.insert("viewer".into(), json!({"error":e}));
             }
         });
-        self.fields.insert("view-path", path);
     }
 }
 

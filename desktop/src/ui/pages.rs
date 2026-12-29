@@ -113,8 +113,9 @@ fn tabs(s: &State, width: f32, cx: &Cx) -> Div {
                     .hover(|d| d.text_color(rgb(0xffffff))),
             )
             .when(t == ServerTab::Versions && s.switching(), |d| d.child(steps::pulsing_hexagon(0xd9a35a, 10., 11.)))
-            .when(t == ServerTab::Downloads && !s.transfers.active.is_empty(), |d| {
-                d.child(label(s.transfers.active.len().to_string(), 12., ACCENT))
+            .when(t == ServerTab::Downloads && s.unfinished().0 > 0, |d| {
+                let (count, running) = s.unfinished();
+                d.child(label(count.to_string(), 12., if running { ACCENT } else { SOFT }))
             });
         strip = strip.child(action(cx, id.clone(), face.measure(id, cx), move |s| s.open_tab(t)));
     }

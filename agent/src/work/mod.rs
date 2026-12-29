@@ -1,9 +1,12 @@
 //! The agent workspace on this machine: folders the user opened, the tools the model calls in them, and the writes
 //! and commands that wait for the user's approval before they happen.
+pub mod files;
 pub mod fs;
 pub mod git;
 pub mod image;
-pub mod run;
+pub mod named;
+pub mod output;
+pub mod process;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -11,9 +14,9 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio_util::sync::CancellationToken;
 
 use crate::paths::Paths;
+use crate::runloop::Mode;
 use basalt_common::util::write_atomic;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -105,19 +108,16 @@ pub struct Work {
     file: PathBuf,
     folders: Mutex<Vec<Folder>>,
     pending: Mutex<HashMap<String, (String, Action)>>,
+    pub files: files::Index,
 }
 
-/// How a tool call may run: edits and commands without asking (Auto mode), and what a command may use.
-#[derive(Clone, Copy, Debug)]
-pub struct Rules {
-    pub auto: bool,
-    pub limits: run::Limits,
-}
-
-/// What a tool call answers: its result now, or an action waiting for approval.
+/// What a tool call answers: its result now, an action waiting for approval, or a command that may run (the caller
+/// runs it: how long that takes and where its output goes is not this module's business).
+#[derive(Debug)]
 pub enum Answer {
     Done(Value),
     Pending(Value),
+    Run(String),
 }
 
 impl Work {
@@ -128,7 +128,12 @@ impl Work {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(format!("{}: {e}", file.display())),
         };
-        Ok(Work { file, folders: Mutex::new(normalized(folders)), pending: Mutex::new(HashMap::new()) })
+        Ok(Work {
+            file,
+            folders: Mutex::new(normalized(folders)),
+            pending: Mutex::new(HashMap::new()),
+            files: files::Index::default(),
+        })
     }
 
     fn save(&self, list: &[Folder]) -> Result<(), String> {
@@ -195,27 +200,20 @@ impl Work {
         self.folders.lock().unwrap().iter().find(|f| f.id == id).cloned().ok_or_else(|| format!("no folder {id}"))
     }
 
-    /// One tool call in a folder. read, search and list answer now. write, edit and run wait for approval, unless `auto`
-    /// (the chat's Auto mode) lets them through. A command's output goes to `out` while it runs, and `cancel` ends it; `limits`
-    /// are its time and the output the result keeps.
-    pub async fn tool(
-        &self,
-        folder: &str,
-        name: &str,
-        args: &Value,
-        rules: &Rules,
-        cancel: &CancellationToken,
-        out: &(dyn Fn(&str) + Sync),
-    ) -> Result<Answer, String> {
-        let (auto, limits) = (rules.auto, &rules.limits);
+    /// One tool call in a folder. read, search and list answer now. write, edit and run wait for approval, unless
+    /// Auto mode or, for a command in Ask mode, a prefix allowed always lets them through. What a mode forbids has been
+    /// refused before (`tools::refused`).
+    pub fn tool(&self, folder: &str, name: &str, args: &Value, mode: Mode, max: usize) -> Result<Answer, String> {
         let f = self.folder(folder)?;
         let s = |k: &str| args.get(k).and_then(Value::as_str);
         let n = |k: &str| args.get(k).and_then(Value::as_u64).map(|v| v as usize);
         let need = |k: &str| s(k).ok_or_else(|| format!("{name} needs \"{k}\""));
         let done = |v: Result<Value, String>| v.map(Answer::Done);
         match name {
-            "read" => done(fs::read(&f.path, need("path")?, n("from").unwrap_or(1), n("limit")).map(|r| json!(r))),
-            "search" => done(fs::search(&f.path, s("path").unwrap_or(""), need("query")?).map(|h| json!({"hits": h}))),
+            "read" => done(fs::read(&f.path, need("path")?, n("from").unwrap_or(1), n("limit"), max).map(|r| json!(r))),
+            "search" => done(
+                fs::search(&f.path, s("path").unwrap_or(""), need("query")?, args["literal"] == true).map(|h| json!(h)),
+            ),
             "list" => {
                 done(fs::tree(&f.path, s("path").unwrap_or(""), n("depth").unwrap_or(2)).map(|t| json!({"entries": t})))
             }
@@ -226,7 +224,7 @@ impl Work {
                 } else {
                     fs::plan_edit(&f.path, need("path")?, Some(need("old")?), need("new")?)?
                 };
-                if auto {
+                if mode == Mode::Auto {
                     fs::apply_edit(&e)?;
                     return Ok(Answer::Done(edited(&e)));
                 }
@@ -234,13 +232,18 @@ impl Work {
             }
             "run" => {
                 let command = need("command")?.trim().to_string();
-                if let Some(why) = run::refused(&command) {
+                if let Some(why) = process::refused(&command) {
                     return Err(why.into());
                 }
-                if auto || allowed(&f.allow, &command) {
-                    return Ok(Answer::Done(json!(run::run(&f.path, &command, limits, cancel, out).await?)));
+                if mode == Mode::Auto || mode == Mode::Ask && allowed(&f.allow, &command) {
+                    return Ok(Answer::Run(command));
                 }
-                Ok(Answer::Pending(self.hold(folder, Action::Run(command))))
+                let mut held = self.hold(folder, Action::Run(command));
+                if mode == Mode::Plan {
+                    // every command asks there, so "always" is not offered
+                    held.as_object_mut().map(|h| h.remove("prefix"));
+                }
+                Ok(Answer::Pending(held))
             }
             _ => Err(format!("no tool {name}: the tools are read, search, list, view_image, write, edit and run")),
         }
@@ -294,17 +297,9 @@ impl Work {
         v
     }
 
-    /// Approve (do it and answer the result) or deny a held action. Each action is decided once. A command's output
-    /// goes to `out` while it runs, and `cancel` ends it.
-    pub async fn decide(
-        &self,
-        folder: &str,
-        id: &str,
-        approve: bool,
-        limits: &run::Limits,
-        cancel: &CancellationToken,
-        out: &(dyn Fn(&str) + Sync),
-    ) -> Result<Value, String> {
+    /// Approve or deny a held action. Each action is decided once: an approved edit is applied, an approved command is
+    /// handed back to be run.
+    pub fn decide(&self, folder: &str, id: &str, approve: bool) -> Result<Answer, String> {
         let action = {
             let mut pending = self.pending.lock().unwrap();
             match pending.get(id) {
@@ -314,14 +309,14 @@ impl Work {
             }
         };
         if !approve {
-            return Ok(json!({"denied": true}));
+            return Ok(Answer::Done(json!({"denied": true})));
         }
         match action {
             Action::Edit(e) => {
                 fs::apply_edit(&e)?;
-                Ok(edited(&e))
+                Ok(Answer::Done(edited(&e)))
             }
-            Action::Run(c) => Ok(json!(run::run(&self.folder(folder)?.path, &c, limits, cancel, out).await?)),
+            Action::Run(c) => Ok(Answer::Run(c)),
         }
     }
 }
@@ -354,12 +349,6 @@ fn edited(e: &fs::Edit) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn rules(auto: bool) -> Rules {
-        Rules { auto, limits: LIM }
-    }
-
-    const LIM: run::Limits = run::Limits { timeout: Some(std::time::Duration::from_secs(600)), output_max: 16 << 10 };
 
     #[test]
     fn new_folders_go_on_top_and_opening_one_again_does_not_move_it() {
@@ -482,8 +471,8 @@ mod tests {
         assert_eq!(again.folder(&f.id).unwrap().allow, ["cargo test"]);
     }
 
-    #[tokio::test]
-    async fn writes_wait_for_approval_and_are_decided_once() {
+    #[test]
+    fn writes_wait_for_approval_and_are_decided_once() {
         let data = tempfile::tempdir().unwrap();
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.txt"), "old\n").unwrap();
@@ -493,135 +482,74 @@ mod tests {
         assert!(w.add("relative/path").is_err());
 
         let Answer::Pending(p) = w
-            .tool(
-                &f.id,
-                "edit",
-                &json!({"path": "a.txt", "old": "old", "new": "new"}),
-                &rules(false),
-                &CancellationToken::new(),
-                &|_| {},
-            )
-            .await
+            .tool(&f.id, "edit", &json!({"path": "a.txt", "old": "old", "new": "new"}), Mode::Ask, usize::MAX)
             .unwrap()
         else {
             panic!("an edit must wait")
         };
         assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "old\n");
         let id = p["id"].as_str().unwrap();
-        assert!(w.decide("f_other", id, true, &LIM, &CancellationToken::new(), &|_| {}).await.is_err());
-        let r = w.decide(&f.id, id, true, &LIM, &CancellationToken::new(), &|_| {}).await.unwrap();
+        assert!(w.decide("f_other", id, true).is_err());
+        let Answer::Done(r) = w.decide(&f.id, id, true).unwrap() else { panic!("an edit is applied") };
         assert!(r["diff"].as_str().unwrap().contains("+new"));
         assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "new\n");
-        assert!(w.decide(&f.id, id, true, &LIM, &CancellationToken::new(), &|_| {}).await.is_err());
+        assert!(w.decide(&f.id, id, true).is_err());
 
-        let Answer::Pending(r) = w
-            .tool(
-                &f.id,
-                "run",
-                &json!({"command": "echo hi > ran.txt"}),
-                &rules(false),
-                &CancellationToken::new(),
-                &|_| {},
-            )
-            .await
-            .unwrap()
+        let Answer::Pending(r) =
+            w.tool(&f.id, "run", &json!({"command": "echo hi > ran.txt"}), Mode::Ask, usize::MAX).unwrap()
         else {
             panic!("a command must wait")
         };
-        assert_eq!(
-            w.decide(&f.id, r["id"].as_str().unwrap(), false, &LIM, &CancellationToken::new(), &|_| {}).await.unwrap()
-                ["denied"],
-            true
-        );
+        let denied = w.decide(&f.id, r["id"].as_str().unwrap(), false).unwrap();
+        assert!(matches!(denied, Answer::Done(v) if v["denied"] == true));
         assert!(!dir.path().join("ran.txt").exists());
 
-        let Answer::Done(v) = w
-            .tool(&f.id, "read", &json!({"path": "a.txt"}), &rules(false), &CancellationToken::new(), &|_| {})
-            .await
-            .unwrap()
-        else {
+        let Answer::Done(v) = w.tool(&f.id, "read", &json!({"path": "a.txt"}), Mode::Ask, usize::MAX).unwrap() else {
             panic!()
         };
         assert_eq!(v["text"], "1\tnew");
-        assert!(w.tool(&f.id, "delete", &json!({}), &rules(false), &CancellationToken::new(), &|_| {}).await.is_err());
+        assert!(w.tool(&f.id, "delete", &json!({}), Mode::Ask, usize::MAX).is_err());
         let kept = Work::load(&Paths::new(data.path().to_path_buf(), None)).unwrap().folders();
         assert_eq!(kept.iter().map(|k| k.id.clone()).collect::<Vec<_>>(), vec![f.id]);
     }
 
-    #[tokio::test]
-    async fn a_write_waits_like_an_edit_and_auto_applies_it() {
+    #[test]
+    fn a_write_waits_like_an_edit_and_auto_applies_it() {
         let data = tempfile::tempdir().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let w = Work::load(&Paths::new(data.path().to_path_buf(), None)).unwrap();
         let f = w.add(dir.path().to_str().unwrap()).unwrap();
         let args = json!({"path": "sub/new.txt", "content": "hi\n"});
-        let Answer::Pending(p) =
-            w.tool(&f.id, "write", &args, &rules(false), &CancellationToken::new(), &|_| {}).await.unwrap()
-        else {
+        let Answer::Pending(p) = w.tool(&f.id, "write", &args, Mode::Ask, usize::MAX).unwrap() else {
             panic!("a write must wait")
         };
         assert_eq!(p["create"], true);
         assert!(!dir.path().join("sub/new.txt").exists());
-        w.decide(&f.id, p["id"].as_str().unwrap(), true, &LIM, &CancellationToken::new(), &|_| {}).await.unwrap();
+        w.decide(&f.id, p["id"].as_str().unwrap(), true).unwrap();
         assert_eq!(std::fs::read_to_string(dir.path().join("sub/new.txt")).unwrap(), "hi\n");
         let again = json!({"path": "sub/new.txt", "content": "yo\n"});
-        let Answer::Done(v) =
-            w.tool(&f.id, "write", &again, &rules(true), &CancellationToken::new(), &|_| {}).await.unwrap()
-        else {
+        let Answer::Done(v) = w.tool(&f.id, "write", &again, Mode::Auto, usize::MAX).unwrap() else {
             panic!("Auto applies writes without asking")
         };
         assert_eq!((v["added"].as_u64(), v["removed"].as_u64()), (Some(1), Some(1)));
         assert_eq!(std::fs::read_to_string(dir.path().join("sub/new.txt")).unwrap(), "yo\n");
         // edit needs old, and never creates
-        assert!(w
-            .tool(
-                &f.id,
-                "edit",
-                &json!({"path": "sub/new.txt", "new": "x"}),
-                &rules(true),
-                &CancellationToken::new(),
-                &|_| {}
-            )
-            .await
-            .is_err());
+        assert!(w.tool(&f.id, "edit", &json!({"path": "sub/new.txt", "new": "x"}), Mode::Auto, usize::MAX).is_err());
         let gone = json!({"path": "nope.txt", "old": "a", "new": "b"});
-        assert!(w
-            .tool(&f.id, "edit", &gone, &rules(true), &CancellationToken::new(), &|_| {})
-            .await
-            .err()
-            .unwrap()
-            .contains("use write"));
+        assert!(w.tool(&f.id, "edit", &gone, Mode::Auto, usize::MAX).err().unwrap().contains("use write"));
     }
 
-    #[tokio::test]
-    async fn an_allowed_prefix_runs_its_commands_without_asking_and_is_kept() {
+    #[test]
+    fn an_allowed_prefix_runs_its_commands_without_asking_and_is_kept() {
         let data = tempfile::tempdir().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let w = Work::load(&Paths::new(data.path().to_path_buf(), None)).unwrap();
         let f = w.add(dir.path().to_str().unwrap()).unwrap();
         let held = |c: &'static str| {
-            let w = &w;
-            let id = f.id.clone();
-            async move {
-                matches!(
-                    w.tool(&id, "run", &json!({"command": c}), &rules(false), &CancellationToken::new(), &|_| {})
-                        .await
-                        .unwrap(),
-                    Answer::Pending(_)
-                )
-            }
+            matches!(w.tool(&f.id, "run", &json!({"command": c}), Mode::Ask, usize::MAX).unwrap(), Answer::Pending(_))
         };
-        let Answer::Pending(p) = w
-            .tool(
-                &f.id,
-                "run",
-                &json!({"command": "echo  hi there"}),
-                &rules(false),
-                &CancellationToken::new(),
-                &|_| {},
-            )
-            .await
-            .unwrap()
+        let Answer::Pending(p) =
+            w.tool(&f.id, "run", &json!({"command": "echo  hi there"}), Mode::Ask, usize::MAX).unwrap()
         else {
             panic!("a command must wait")
         };
@@ -631,17 +559,15 @@ mod tests {
         assert!(w.check_prefix(id, "ech").is_err());
         assert_eq!(w.check_prefix(id, " echo   hi ").unwrap(), "echo hi");
         w.allow(&f.id, "echo hi").unwrap();
-        assert!(!held("echo hi again").await);
-        assert!(!held("echo hi").await);
-        assert!(held("echo hiya").await);
-        assert!(held("echo hi; rm x").await);
-        assert!(held("echo hi > out.txt").await);
+        assert!(!held("echo hi again"));
+        assert!(!held("echo hi"));
+        assert!(held("echo hiya"));
+        assert!(held("echo hi; rm x"));
+        assert!(held("echo hi > out.txt"));
         let again = Work::load(&Paths::new(data.path().to_path_buf(), None)).unwrap();
         assert_eq!(again.folders()[0].allow, vec!["echo hi".to_string()]);
-        let Answer::Pending(p) = w
-            .tool(&f.id, "run", &json!({"command": "echo a | cat"}), &rules(false), &CancellationToken::new(), &|_| {})
-            .await
-            .unwrap()
+        let Answer::Pending(p) =
+            w.tool(&f.id, "run", &json!({"command": "echo a | cat"}), Mode::Ask, usize::MAX).unwrap()
         else {
             panic!("a chained command must wait")
         };
@@ -649,40 +575,30 @@ mod tests {
         assert!(w.check_prefix(p["id"].as_str().unwrap(), "echo a").is_err());
     }
 
-    #[tokio::test]
-    async fn auto_mode_applies_edits_and_runs_commands_without_asking() {
+    #[test]
+    fn auto_mode_applies_edits_and_lets_commands_run_without_asking() {
         let data = tempfile::tempdir().unwrap();
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.txt"), "old\n").unwrap();
         let w = Work::load(&Paths::new(data.path().to_path_buf(), None)).unwrap();
         let f = w.add(dir.path().to_str().unwrap()).unwrap();
         let Answer::Done(v) = w
-            .tool(
-                &f.id,
-                "edit",
-                &json!({"path": "a.txt", "old": "old", "new": "new"}),
-                &rules(true),
-                &CancellationToken::new(),
-                &|_| {},
-            )
-            .await
+            .tool(&f.id, "edit", &json!({"path": "a.txt", "old": "old", "new": "new"}), Mode::Auto, usize::MAX)
             .unwrap()
         else {
             panic!("Auto applies edits without asking")
         };
         assert_eq!((v["added"].as_u64(), v["removed"].as_u64()), (Some(1), Some(1)));
         assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "new\n");
-        let seen = std::sync::Mutex::new(String::new());
-        let Answer::Done(v) = w
-            .tool(&f.id, "run", &json!({"command": "echo hi"}), &rules(true), &CancellationToken::new(), &|p| {
-                seen.lock().unwrap().push_str(p)
-            })
-            .await
-            .unwrap()
-        else {
-            panic!("Auto runs commands without asking")
+        let command = json!({"command": " echo hi "});
+        assert!(
+            matches!(w.tool(&f.id, "run", &command, Mode::Auto, usize::MAX).unwrap(), Answer::Run(c) if c == "echo hi")
+        );
+        let Answer::Pending(p) = w.tool(&f.id, "run", &command, Mode::Ask, usize::MAX).unwrap() else {
+            panic!("a command must wait")
         };
-        assert_eq!(v["exit"], 0);
-        assert!(seen.lock().unwrap().contains("hi"));
+        let id = p["id"].as_str().unwrap();
+        assert!(matches!(w.decide(&f.id, id, true).unwrap(), Answer::Run(c) if c == "echo hi"));
+        assert!(w.decide(&f.id, id, true).is_err());
     }
 }

@@ -228,7 +228,7 @@ pub fn load(s: &mut State, f: &Value, scene: &str) {
                 s.fields.insert("message", "one\ntwo\nthree\nfour".into());
             }
             if scene == "automatic" {
-                s.fields.insert("mode", "auto".into());
+                s.chat.mode = basalt_desktop::asking::Mode::Auto;
             }
             if matches!(scene, "permissions" | "automatic") {
                 s.modal = Some("mode".into());

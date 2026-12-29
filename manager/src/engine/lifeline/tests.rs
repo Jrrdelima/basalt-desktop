@@ -1,4 +1,6 @@
 use super::*;
+use std::ffi::OsString;
+use std::path::PathBuf;
 
 fn p(pid: u32, parent: u32, start: u64, user: &str, cmd: &[&str]) -> Proc {
     Proc {
@@ -162,14 +164,15 @@ mod processes {
     fn role() {
         let args: Vec<String> = std::env::args().collect();
         if let Some(i) = args.iter().position(|a| a == "engine-watch") {
-            watch(args[i + 1].parse().unwrap());
+            watch(args[i + 1].parse().unwrap(), args[i + 2].parse().unwrap());
             return;
         }
         let Ok(role) = std::env::var("BASALT_LIFELINE_ROLE") else { return };
         let dir = PathBuf::from(std::env::var("BASALT_LIFELINE_DIR").unwrap());
         match role.as_str() {
-            // a Manager: starts the engine the lifeline's way, or plainly with a watcher beside it as on macOS
-            "manager" | "manager-watch" => {
+            // a Manager: starts the engine the lifeline's way, or plainly with a watcher beside it as on macOS, and then
+            // lives on or is gone at once
+            "manager" | "manager-watch" | "manager-gone" => {
                 let rt = tokio::runtime::Runtime::new().unwrap();
                 let server = tokio::process::Command::from(role_cmd(
                     if role == "manager" { "server" } else { "server-plain" },
@@ -188,8 +191,14 @@ mod processes {
                     server.process_group(0);
                     let child = server.spawn().unwrap();
                     let pid = child.id().unwrap();
-                    let pipe = watcher(&std::env::current_exe().unwrap(), &ROLE_ARGS, pid).unwrap();
+                    let root = root_of(&child).unwrap();
                     std::fs::write(dir.join("root"), pid.to_string()).unwrap();
+                    read_pid(&dir, "worker");
+                    let pipe = watcher(&std::env::current_exe().unwrap(), &ROLE_ARGS, root).unwrap();
+                    if role == "manager-gone" {
+                        std::process::exit(0);
+                    }
+                    std::fs::write(dir.join("watched"), "1").unwrap();
                     Box::new((child, pipe))
                 };
                 sleep_forever();
@@ -266,6 +275,9 @@ mod processes {
         let dir = tempfile::tempdir().unwrap();
         let mut manager = role_cmd(role, dir.path()).spawn().unwrap();
         let (root, worker) = (read_pid(dir.path(), "root"), read_pid(dir.path(), "worker"));
+        if role == "manager-watch" {
+            read_pid(dir.path(), "watched");
+        }
         // the thread that started the engine is long gone, the engine is not
         std::thread::sleep(Duration::from_millis(500));
         let alive = !gone(root) && !gone(worker);
@@ -288,7 +300,19 @@ mod processes {
     /// The macOS path, run here: the watcher stops a tree whose processes have no death signal at all.
     #[test]
     fn the_watcher_takes_the_engine_tree_down_when_its_manager_dies() {
-        manager_dies("manager-watch", Duration::from_secs(5));
+        manager_dies("manager-watch", Duration::from_secs(60));
+    }
+
+    /// The watcher cannot ask who started it: that process has ended before it could look.
+    #[test]
+    fn the_watcher_takes_the_engine_tree_down_when_its_manager_is_gone_before_it_looks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = role_cmd("manager-gone", dir.path()).spawn().unwrap();
+        let (root, worker) = (read_pid(dir.path(), "root"), read_pid(dir.path(), "worker"));
+        manager.wait().unwrap();
+        let down = all_gone_within(&[root, worker], Duration::from_secs(60));
+        kill_all(&[root, worker]);
+        assert!(down, "the engine tree outlived its Manager");
     }
 
     #[test]

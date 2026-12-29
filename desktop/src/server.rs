@@ -3,6 +3,8 @@ use serde_json::json;
 
 #[path = "settings_config.rs"]
 pub(crate) mod settings_config;
+/// What the engine's refusal to unload a model or put it to sleep is called on screen: it answers a request.
+pub(crate) const ANSWERING: &str = "The model is answering a request. Try again when the reply ends.";
 /// What a model that did not load is called on screen: plain words, and where the reason is.
 pub(crate) fn load_failed(id: &str) -> String {
     format!("{id} did not load. The Log on the Engine page says why.")
@@ -68,7 +70,13 @@ impl State {
                 }
                 other if s.page == Page::Engine => {
                     let reason = other.err().unwrap_or_else(|| "The Manager returned an invalid list.".into());
-                    s.error = format!("Could not refresh versions. {reason}");
+                    // nobody asked for the check that comes with the page: it says once that it failed, and nothing
+                    // when GitHub only wants a pause
+                    let limit = reason.starts_with(basalt_common::util::GITHUB_LIMIT);
+                    if refresh || !limit && !s.versions_warned {
+                        s.error = format!("Could not refresh versions. {reason}");
+                    }
+                    s.versions_warned |= !limit;
                 }
                 _ => {}
             }
@@ -102,7 +110,11 @@ impl State {
         let args = match (op, model) {
             ("stop" | "start", None) => {
                 self.cache.insert("engine-power".into(), json!(op));
-                json!(["POST", route])
+                if op == "start" && self.starts_empty() {
+                    json!(["POST", route, {"lazy": true}])
+                } else {
+                    json!(["POST", route])
+                }
             }
             // The unversioned engine load routes operate on the last used model.
             ("load" | "unload", Some(id)) => json!(["POST",format!("/v1/{op}"),{"model":id}]),
@@ -119,6 +131,7 @@ impl State {
         }
         self.cache.insert("engine-busy".into(), json!(true));
         let loading = if op == "load" { model.map(str::to_owned) } else { None };
+        let rest = matches!(op, "unload" | "sleep");
         self.request("manager:request", args, move |s, r| {
             s.cache.remove("engine-busy");
             let power = s.cache.remove("engine-power");
@@ -128,14 +141,22 @@ impl State {
             }
             match r {
                 Ok(v) if power.is_some() && v["state"].is_string() => {
+                    let empty = list(&v["command"]).iter().any(|a| a == "--lazy");
+                    s.cache.insert(crate::use_model::STARTED_EMPTY.into(), json!(empty));
                     // A stream event can already have advanced beyond the start reply.
                     if !(v["state"] == "starting" && s.server["state"] == "running") {
                         s.server = v;
                     }
                 }
-                // The engine's reason is a list of its flags; the person is told in words where to read it.
-                Err(_) if loading.is_some() => s.error = load_failed(loading.as_deref().unwrap_or_default()),
-                Err(e) => s.error = e,
+                // The engine's reason is a list of its flags; the person is told in words where to read it. Any other
+                // error (no connection, a refusal by the Manager) is not in the log and is shown as it is.
+                Err(e) => {
+                    s.error = match &loading {
+                        Some(id) if e.contains(" did not load: ") => load_failed(id),
+                        _ if rest && e.to_lowercase().contains("request is running or queued") => ANSWERING.into(),
+                        _ => e,
+                    }
+                }
                 _ => {}
             }
             s.drive_model();
@@ -220,10 +241,9 @@ impl State {
         let args = json!(["PUT", "/m/v1/config", body]);
         self.write_config(args, self.server["state"] == "running");
     }
-    /// Stop the engine and start it again with the model that is loaded now, or with `edited` when none is.
-    pub(crate) fn restart_engine(&mut self, edited: &str) {
-        let loaded = self.model();
-        let back = if loaded.is_empty() { edited } else { loaded }.to_owned();
+    /// Stop the engine and start it again with the model `with`, or with the one that is loaded now when it is empty.
+    pub(crate) fn restart_engine(&mut self, with: &str) {
+        let back = if with.is_empty() { self.model() } else { with }.to_owned();
         self.cache.insert("engine-busy".into(), json!(true));
         self.request("manager:request", json!(["POST", "/m/v1/server/stop"]), move |s, r| {
             s.cache.remove("engine-busy");
@@ -353,6 +373,32 @@ mod tests {
         s.receive(json!({"id":s.outbox[0]["id"],"reply":{"ok":false,"error":reason}}));
         assert_eq!(s.error, "gemma did not load. The Log on the Engine page says why.");
         assert!(!s.error.contains("--"));
+    }
+    /// The engine words its refusal for an API client. Unload answers with a message and sleep with a reason, which
+    /// arrives with a capital.
+    #[test]
+    fn a_refusal_to_unload_or_sleep_while_answering_is_said_in_words() {
+        for (op, reason) in [("unload", "a request is running or queued"), ("sleep", "A request is running or queued.")]
+        {
+            let mut s = State::default();
+            s.server = json!({"state":"running"});
+            s.frame = json!({"models":[{"id":"gemma","status":{"value":"loaded"}}]});
+            s.ask_engine_for(op, Some("gemma"));
+            s.confirm_engine();
+            s.receive(json!({"id":s.outbox[0]["id"],"reply":{"ok":false,"error":reason}}));
+            assert_eq!(s.error, "The model is answering a request. Try again when the reply ends.");
+        }
+    }
+    #[test]
+    fn a_load_that_never_reached_the_engine_keeps_its_own_reason() {
+        for reason in ["the engine is not running: start it from the Engine page", "The Manager disconnected."] {
+            let mut s = State::default();
+            s.server = json!({"state":"running"});
+            s.frame = json!({"models":[{"id":"gemma","status":{"value":"unloaded"}}]});
+            s.ask_engine_for("load", Some("gemma"));
+            s.receive(json!({"id":s.outbox[0]["id"],"reply":{"ok":false,"error":reason}}));
+            assert_eq!(s.error, reason);
+        }
     }
     #[test]
     fn config_validation_is_tied_to_exact_draft() {

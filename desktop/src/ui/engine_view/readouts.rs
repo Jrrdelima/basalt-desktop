@@ -1,5 +1,5 @@
 use super::*;
-use basalt_desktop::engine::{experts_held, rates, tiers};
+use basalt_desktop::engine::{experts_held, rates, slot_busy as busy, tiers};
 use chrono::{Local, TimeZone};
 
 fn short(n: f64) -> String {
@@ -100,30 +100,13 @@ fn writing_detail(f: &V, writing: f64) -> String {
     dec
 }
 
-pub(super) fn summary(s: &State, width: f32, cx: &Cx) -> Div {
+/// Where the loaded model's experts are, or its weights when it has none.
+fn placement(s: &State) -> Stat {
     let f = &s.frame;
-    let (writing, reading) = rates(f);
-    let dec = writing_detail(f, writing);
-    let reqs = list(&f["requests"]);
-    let prompt = reqs
-        .iter()
-        .find(|r| number(&r["prompt_ms"]) > 0. && number(&r["prompt_tokens"]) - number(&r["reused"]) >= 512.);
-    let pre = if reading <= 0. {
-        "No prompt yet".into()
-    } else if let Some(r) = prompt {
-        format!("Last long prompt, {} tokens", grouped(number(&r["prompt_tokens"])))
-    } else if let Some(r) = reqs.first().filter(|r| number(&r["prompt_tokens"]) > 0.) {
-        format!("Last prompt, {} tokens", grouped(number(&r["prompt_tokens"])))
-    } else {
-        String::new()
-    };
-    let speed = |title, rate, detail| Stat {
-        title,
-        value: if rate > 0. { short(rate) } else { String::new() },
-        unit: "tok/s",
-        detail,
-    };
-    let third = if let Some([gpu, peer, cpu, disk]) = tiers(f) {
+    if s.nothing_loaded() {
+        return Stat { title: "Weights in VRAM", value: String::new(), unit: "GiB", detail: "No model loaded".into() };
+    }
+    if let Some([gpu, peer, cpu, disk]) = tiers(f) {
         let rest = [(peer, "on the second card"), (cpu, "in RAM"), (disk, "on disk")]
             .into_iter()
             .filter(|(n, _)| *n > 0.)
@@ -158,7 +141,33 @@ pub(super) fn summary(s: &State, width: f32, cx: &Cx) -> Div {
                 "Not reported yet".into()
             },
         }
+    }
+}
+
+pub(super) fn summary(s: &State, width: f32, cx: &Cx) -> Div {
+    let f = &s.frame;
+    let (writing, reading) = rates(f);
+    let dec = writing_detail(f, writing);
+    let reqs = list(&f["requests"]);
+    let prompt = reqs
+        .iter()
+        .find(|r| number(&r["prompt_ms"]) > 0. && number(&r["prompt_tokens"]) - number(&r["reused"]) >= 512.);
+    let pre = if reading <= 0. {
+        "No prompt yet".into()
+    } else if let Some(r) = prompt {
+        format!("Last long prompt, {} tokens", grouped(number(&r["prompt_tokens"])))
+    } else if let Some(r) = reqs.first().filter(|r| number(&r["prompt_tokens"]) > 0.) {
+        format!("Last prompt, {} tokens", grouped(number(&r["prompt_tokens"])))
+    } else {
+        String::new()
     };
+    let speed = |title, rate, detail| Stat {
+        title,
+        value: if rate > 0. { short(rate) } else { String::new() },
+        unit: "tok/s",
+        detail,
+    };
+    let third = placement(s);
     let index = s.data("metric").as_u64().unwrap_or(0).min(2) as usize;
     let gap = if width > 680. { 22. } else { 10. };
     let w = if width > 730. { (width - 184.) / 3. - gap } else { (width - 2. * gap) / 3. };
@@ -264,10 +273,6 @@ fn cells(r: &V) -> [String; 7] {
         share("reused", "prompt_tokens", "cached"),
         share("drafts_accepted", "drafts_offered", "drafts kept"),
     ]
-}
-
-fn busy(slot: &V) -> bool {
-    slot["is_processing"] == true || !matches!(text(&slot["state"]), "" | "idle")
 }
 
 pub(super) fn activity(s: &State, width: f32, compact: bool, cx: &Cx) -> Div {
@@ -437,8 +442,18 @@ pub(crate) fn slot_info(s: &State) -> (String, Div) {
 }
 #[cfg(test)]
 mod tests {
-    use super::{cells, grouped, short, writing_detail};
+    use super::{State, cells, grouped, placement, short, writing_detail};
     use serde_json::json;
+    #[test]
+    fn no_model_loaded_shows_no_placement_of_the_one_before() {
+        let mut s = State::default();
+        s.server = json!({"state":"running"});
+        let frame = |status: &str| json!({"engine":{"gpu_weight_bytes":21474836480u64},"models":[{"id":"a","status":{"value":status}}]});
+        s.frame = frame("loaded");
+        assert_eq!((placement(&s).value.as_str(), placement(&s).detail.as_str()), ("20.0", "None in RAM"));
+        s.frame = frame("failed");
+        assert_eq!((placement(&s).value.as_str(), placement(&s).detail.as_str()), ("", "No model loaded"));
+    }
     #[test]
     fn best_is_named_only_beside_a_writing_rate_it_has_not_been_passed_by() {
         let frame = |live: f64| json!({"live":{"state":"generating","tok_s":live},"best":{"decode":{"tok_s":44.0}}});

@@ -78,7 +78,7 @@ fn conversation() -> Vec<V> {
     turns
 }
 
-fn chat(ui: &mut Desktop) {
+pub(super) fn chat(ui: &mut Desktop) {
     let s = &mut ui.s;
     s.machine = json!({"id":"one","name":"Studio","kind":"local"});
     s.server = json!({"state":"running","pid":7});
@@ -99,7 +99,7 @@ fn chat(ui: &mut Desktop) {
     );
 }
 
-fn models(ui: &mut Desktop) {
+pub(super) fn models(ui: &mut Desktop) {
     let s = &mut ui.s;
     let catalog: Vec<V> = (0..80)
         .map(|n| {
@@ -241,7 +241,9 @@ impl Samples {
             );
             return;
         }
-        assert!(at(0, 0.5) < limits.median_ms, "{name}: a frame takes {:.1} ms", at(0, 0.5));
+        // where the system tells it, the time on a processor: a busy computer makes no frame slower than it is
+        let took = if at(5, 0.5) > 0. { at(5, 0.5) } else { at(0, 0.5) };
+        assert!(took < limits.median_ms, "{name}: a frame takes {took:.1} ms");
         for (what, limit) in limits.counts {
             let seen = self.most.get(what).copied().unwrap_or_default();
             assert!(seen <= *limit, "{name}: {seen} {what} in one frame, over {limit}");
@@ -286,6 +288,34 @@ fn conversation_inside_a_huge_code_block(cx: &mut TestAppContext) {
         counts: &[("rows", 60), ("blocks", 40), ("markdown parses", 4), ("image decodes", 1), ("outlines", 0)],
     };
     bench(cx, "conversation, huge block", Page::Chat, (800., 300.), chat).run(30000., limits, |_, _| false);
+}
+
+/// Everything is selected: what is on screen is painted with it, and no more is laid out for that.
+#[gpui::test]
+fn conversation_all_selected(cx: &mut TestAppContext) {
+    let limits = Limits {
+        median_ms: 400.,
+        counts: &[("rows", 60), ("blocks", 40), ("markdown parses", 4), ("image decodes", 1), ("outlines", 0)],
+    };
+    let mut bench = bench(cx, "conversation, all selected", Page::Chat, (800., 300.), chat);
+    bench.win.update(|_, app| bench.view.read(app).selecting[0].select_all());
+    bench.run(4000., limits, |_, _| false);
+    let started = Instant::now();
+    let text = bench.win.update(|_, app| bench.view.update(app, |ui, cx| ui.selected_text(true, cx))).unwrap();
+    if frames_wanted().is_some() {
+        println!("copying all of it: {:.1} ms, {} KB", started.elapsed().as_secs_f64() * 1e3, text.len() / 1000);
+    }
+    assert!(text.starts_with("Question 0") && text.matches("## Step").count() == TURNS - 1);
+}
+
+/// A chat is measured whole when it opens. Its code is read for its colours only where it shows.
+#[gpui::test]
+fn a_long_chat_opens_without_reading_all_its_code(cx: &mut TestAppContext) {
+    frames::take();
+    bench(cx, "opening", Page::Chat, (800., 300.), chat);
+    let (_, _, counts) = frames::take();
+    let count = |what| counts.get(what).copied().unwrap_or_default();
+    assert!(count("rows") > TURNS && count("code reads") < 20, "{counts:?}");
 }
 
 fn stream(n: usize, ui: &mut Desktop, text: &mut String) {
@@ -509,4 +539,53 @@ fn turns_that_change_off_screen_are_measured_again(cx: &mut TestAppContext) {
     assert!(longer - before > px(100. * 20.8) && longer - before < px(100. * 20.8 + 120.), "{before} to {longer}");
     change(win, answer(19));
     assert_eq!(range(win), before);
+}
+
+/// A message of several lines makes the text field grow and moves the end of the chat. Whoever was at the end still
+/// is, so what is sent and its reply come into view. Whoever scrolled up stays where he reads.
+#[gpui::test]
+fn a_chat_follows_its_end_after_the_text_field_grew(cx: &mut TestAppContext) {
+    let turns: Vec<_> = (0..20)
+        .flat_map(|n| [json!({"role":"user","content":"Next"}), json!({"role":"assistant","content":answer(n)})])
+        .collect();
+    let (view, win) = chat_with(cx, turns);
+    let type_text = |win: &mut VisualTestContext, text: &str| {
+        win.update(|w, app| {
+            view.update(app, |ui, cx| {
+                ui.s.fields.insert("message", text.into());
+                ui.sync(w, cx);
+            })
+        });
+        win.run_until_parked();
+    };
+    let send = |win: &mut VisualTestContext| {
+        win.update(|w, app| {
+            view.update(app, |ui, cx| {
+                ui.s.fields.insert("message", String::new());
+                ui.s.chat.turns.push(json!({"role":"user","content":"One\nTwo\nThree"}));
+                ui.s.chat.streaming = true;
+                ui.sync(w, cx);
+            })
+        });
+        win.run_until_parked();
+    };
+    let left = |win: &mut VisualTestContext| {
+        win.update(|_, app| {
+            let handle = &view.read(app).transcripts[0];
+            handle.max_offset().y + handle.offset().y
+        })
+    };
+    assert!(left(win) <= px(1.), "a chat opens at its end");
+    type_text(win, "One\nTwo\nThree\nFour");
+    assert!(left(win) > px(20.), "the field grew: {}", left(win));
+    send(win);
+    assert!(left(win) <= px(1.), "{} below the end of the view", left(win));
+
+    let composer = win.debug_bounds("chat-composer").unwrap();
+    turn_wheel(win, point(composer.center().x, composer.top() - px(30.)), 600.);
+    let up = left(win);
+    assert!(up > px(500.));
+    type_text(win, "One\nTwo\nThree\nFour");
+    send(win);
+    assert!(left(win) > px(500.), "the reader was moved from {up} to {}", left(win));
 }

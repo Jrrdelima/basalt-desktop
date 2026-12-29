@@ -120,7 +120,7 @@ fn short_tool_preamble_never_appears_as_an_answer_and_final_status_flushes(cx: &
         let ui = view.read(app);
         assert_eq!(ui.s.chat.turns[3]["content"], "Done.");
         assert!(!ui.streams[0].waiting(3));
-        assert!(!ui.streams[0].replies.borrow().contains_key(&1));
+        assert!(ui.streams[0].replies.borrow().contains_key(&1), "what it said on the way stays");
     });
 }
 
@@ -213,4 +213,56 @@ fn stop_errors_and_chat_changes_cannot_leave_a_hidden_answer(cx: &mut TestAppCon
     advance(win, 100);
     win.update(|_, app| assert!(view.read(app).streams[0].replies.borrow().contains_key(&1)));
     assert!(win.debug_bounds("chat-last").is_some());
+}
+
+/// A reply that was cut off says "Retry": the button stands beside the message, without the pointer over the reply.
+#[gpui::test]
+fn a_reply_that_failed_has_its_retry_in_plain_sight(cx: &mut TestAppContext) {
+    let (view, win) = window(cx, Page::Chat);
+    let show = |win: &mut VisualTestContext, turns: Vec<V>| {
+        win.update(|w, app| {
+            view.update(app, |ui, cx| {
+                ui.s.server = json!({"state":"running"});
+                ui.s.frame = json!({"models":[{"id":"m","status":{"value":"loaded"}}]});
+                ui.s.chat.id = "c".into();
+                ui.s.chat.folder = json!({"id":"f"});
+                ui.s.chat.turns = turns;
+                ui.sync(w, cx);
+            })
+        });
+        win.run_until_parked();
+    };
+    let question = json!({"role":"user","content":"Tell me a story"});
+    let cut = json!({"role":"assistant","content":"Once","error":"The reply was cut off."});
+    show(win, vec![question.clone(), cut.clone()]);
+    let retry = win.debug_bounds("retry").expect("no Retry beside the error");
+    win.simulate_click(retry.center(), Default::default());
+    win.update(|_, app| {
+        let asked = &view.read(app).s.outbox.last().unwrap()["args"];
+        assert_eq!(asked[1], "/a/v1/chats/c/send");
+        assert_eq!(asked[2]["text"], "Tell me a story");
+    });
+    // only the last reply can be asked for again from its message
+    show(win, vec![question.clone(), cut, question, json!({"role":"assistant","content":"Done"})]);
+    assert!(win.debug_bounds("retry").is_none());
+}
+#[gpui::test]
+fn a_reply_that_waits_for_the_engine_says_so_under_its_half_and_the_new_one_over_it(cx: &mut TestAppContext) {
+    let (view, win) = window(cx, Page::Chat);
+    start(&view, win);
+    // nothing of the reply is here yet: the line stands in the place of "Working"
+    let waits = json!({"why":"The engine stopped. Trying again.","n":1,"waiting":true});
+    frame(&view, win, patch(1, vec![json!({"role":"assistant","content":"","stats":"","retry":waits})]));
+    let alone = win.debug_bounds("reply-retry").unwrap();
+    assert!(win.debug_bounds("chat-last").is_none());
+    let half = json!({"role":"assistant","content":"Half a reply","stats":"","retry":waits});
+    frame(&view, win, patch(1, vec![half]));
+    let (line, text) = (win.debug_bounds("reply-retry").unwrap(), win.debug_bounds("chat-last").unwrap());
+    assert!(line.top() >= text.bottom() && line.top() > alone.top(), "line {line:?} text {text:?}");
+    let again = json!({"why":"The engine stopped during this reply, so it was written again.","n":1,"waiting":false});
+    frame(&view, win, patch(1, vec![json!({"role":"assistant","content":"The whole reply","retry":again})]));
+    advance(win, 200);
+    frame(&view, win, status());
+    let (line, text) = (win.debug_bounds("reply-retry").unwrap(), win.debug_bounds("chat-last").unwrap());
+    assert!(line.bottom() <= text.top(), "line {line:?} text {text:?}");
 }

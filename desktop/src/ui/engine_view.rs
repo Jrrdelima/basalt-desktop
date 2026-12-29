@@ -15,7 +15,7 @@ pub(super) use models::{display_name, model_status, status_color};
 pub(super) use readouts::{request_info, slot_info};
 mod versions;
 const INK: u32 = 0xe9eaec;
-const DIM: u32 = 0x74777e;
+const DIM: u32 = 0x84878e;
 const SELECTED: u32 = 0x1e1f23;
 const WARN: u32 = 0xd9a35a;
 
@@ -70,7 +70,7 @@ pub(super) fn checks(s: &State, window: &Window, cx: &Cx) -> Div {
     let updating = s.manager_updating() == Some("updating");
     let empty =
         if updating { "The Manager is updating. The checks run again after it." } else { "No check results yet" };
-    let limit = (f32::from(window.viewport_size().height) * 0.85 - 136.).max(80.);
+    let limit = (length(window.viewport_size().height) * 0.85 - 136.).max(80.);
     let results = scroll("checks-list")
         .flex_initial()
         .max_h(px(limit))
@@ -139,7 +139,11 @@ fn page_action(cx: &Cx, id: impl Into<SharedString>, face: Div, f: impl Fn(&mut 
 
 pub(super) fn header(s: &State, _width: f32, cx: &Cx) -> (String, Div, Div) {
     let power = Power::read(s);
-    let (status, color) = power.status();
+    let (status, color) = match power {
+        Power::Running if models::loading(s) => ("Loading", WARN),
+        Power::Running if s.nothing_loaded() => ("No model loaded", SOFT),
+        _ => power.status(),
+    };
     let version = text(&s.engine["active"]);
     let meta = row().flex_wrap().gap(px(8.)).child(steps::status_hexagon(color)).child(label(status, 13., color)).when(
         !version.is_empty(),
@@ -165,27 +169,18 @@ pub(super) fn header(s: &State, _width: f32, cx: &Cx) -> (String, Div, Div) {
 
 impl Desktop {
     pub(super) fn engine_confirmation(&self, cx: &Cx) -> Div {
-        let request = self.s.data("engine-confirm");
-        let model = request["target"].as_str().unwrap_or("the model");
-        let (title, description, verb) = match text(&request["op"]) {
-            "sleep" => (
-                format!("Put {model} to sleep?"),
-                "This frees VRAM. The model wakes on the next request, which may take a little longer.",
-                "Sleep",
-            ),
-            "unload" => (
-                format!("Unload {model}?"),
-                "The engine stays running. This model will need to load again before it can respond.",
-                "Unload",
-            ),
-            _ => ("Stop the engine?".into(), "This interrupts active requests and unloads all models.", "Stop engine"),
-        };
+        let (title, description, verb) = models::question(&self.s);
         action_dialog(
             prompt_card().measure("engine-confirmation", cx),
             dialog_body().child(dialog_heading(title)).child(dialog_summary(description)),
             dialog_actions()
                 .child(self.dialog_action(cx, "operation-cancel", dialog_cancel(), false, |s| s.modal = None))
-                .child(self.dialog_action(cx, "operation-accept", dialog_accept(verb), true, State::confirm_engine)),
+                .child(if self.s.confirm_held() {
+                    dialog_disabled(verb).debug_selector(|| "operation-held".into()).into_any_element()
+                } else {
+                    self.dialog_action(cx, "operation-accept", dialog_accept(verb), true, State::confirm_engine)
+                        .into_any_element()
+                }),
             cx,
         )
     }

@@ -191,6 +191,38 @@ pub fn ram_need(plan: &Value) -> u64 {
     }
 }
 
+/// What other programs have to hold on a card before a plan is said to miss because of them: a desktop alone takes less.
+const IN_USE: u64 = 2 << 30;
+/// More experts than a token of any model reads: with room for these a card can start.
+const SOME_EXPERTS: u64 = 1024;
+
+/// The bytes other programs hold on the cards of a plan that has no room for the model, when the model would start on
+/// those cards empty. None when it is too large for them anyway, or when RAM is what is missing.
+pub fn in_use(plan: &Value) -> Option<u64> {
+    let memory = &plan["memory"];
+    let n = |v: &Value| v.as_u64().unwrap_or(0);
+    let ram_missing = memory["host"]["available"].as_u64().is_some_and(|free| n(&memory["host"]["total"]) > free);
+    if memory["verdict"] != "no" || ram_missing {
+        return None;
+    }
+    // `used` leaves out the experts a token needs in VRAM when the card has no room for them
+    let (count, bytes) = (n(&memory["experts"]["total"]), n(&memory["experts"]["bytes"]));
+    let some = bytes.checked_div(count).unwrap_or(0) * SOME_EXPERTS;
+    let mut held = 0;
+    for card in memory["cards"].as_array()? {
+        let bare = some > 0 && card["role"] != "peer" && n(&card["experts"]["count"]) == 0;
+        let need = n(&card["used"]) + n(&card["reserve"]) + if bare { some } else { 0 };
+        let (free, total) = (n(&card["free"]), n(&card["total"]));
+        if need > total {
+            return None;
+        }
+        if bare || need > free {
+            held += total.saturating_sub(free);
+        }
+    }
+    (held >= IN_USE).then_some(held)
+}
+
 /// A plan that fits needs more than one card: another card runs layers, or holds experts the main one does not. A peer
 /// that only holds copies of what the main card has is not needed.
 fn across(plan: &Value) -> bool {
@@ -278,6 +310,35 @@ pub fn smallest(versions: &[Version]) -> Option<usize> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_model_that_misses_because_of_other_programs_is_not_too_large() {
+        const GIB: u64 = 1 << 30;
+        let plan = |used: u64, free: u64| {
+            json!({"memory":{"verdict":"no","host":{"total":0,"available":8 * GIB},
+                "cards":[{"used":used * GIB,"reserve":GIB / 2,"free":free * GIB,"total":32 * GIB}]}})
+        };
+        assert_eq!(in_use(&plan(6, 4)), Some(28 * GIB));
+        assert_eq!(in_use(&plan(40, 4)), None, "too large for the empty card");
+        assert_eq!(in_use(&plan(31, 31)), None, "a desktop's own share is not a program to close");
+        let mut ram = plan(6, 4);
+        ram["memory"]["host"]["total"] = json!(9 * GIB);
+        assert_eq!(in_use(&ram), None, "RAM is missing too");
+        let mut fits = plan(6, 30);
+        fits["memory"]["verdict"] = json!("fits");
+        assert_eq!(in_use(&fits), None);
+        // a mixture of experts: the engine counts no room for the experts it could not place
+        let mut moe = plan(3, 4);
+        moe["memory"]["experts"] = json!({"total":10240,"bytes":30 * GIB});
+        assert_eq!(in_use(&moe), Some(28 * GIB));
+        moe["memory"]["experts"]["bytes"] = json!(300 * GIB);
+        assert_eq!(in_use(&moe), None, "the experts of one token are too large for the empty card");
+        // the second card is the one in use
+        let mut two = plan(6, 31);
+        let busy = json!({"used":10 * GIB,"reserve":0,"free":2 * GIB,"total":16 * GIB});
+        two["memory"]["cards"].as_array_mut().unwrap().push(busy);
+        assert_eq!(in_use(&two), Some(14 * GIB));
+    }
 
     #[test]
     fn directory_names_never_affect_pack_selection() {

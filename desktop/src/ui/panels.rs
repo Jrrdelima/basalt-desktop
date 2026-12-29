@@ -2,7 +2,7 @@ use super::{shell::*, *};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use gpui::CursorStyle;
 
-const DIM: u32 = 0x74777e;
+const DIM: u32 = 0x84878e;
 
 /// Width before the first drag sets an absolute one. Only a seed: the
 /// resolver clamps it against the derived minimum and room, like a drag.
@@ -20,7 +20,7 @@ pub fn panel_min_width(s: &State) -> f32 {
     }
 }
 pub fn panel_width_for(s: &State, window: &Window, cx: &Cx, requested: Option<f32>) -> f32 {
-    let viewport = f32::from(window.viewport_size().width);
+    let viewport = length(window.viewport_size().width);
     let other = if s.side_off { 0. } else { sidebar::sidebar_width_for(s, window, cx, s.sidebar_width) };
     let maximum = viewport - other - composer_reserve(s, cx);
     resolve_width(requested.unwrap_or(PANEL_DEFAULT), panel_min_width(s), maximum)
@@ -30,7 +30,7 @@ pub fn panel_width(s: &State, window: &Window, cx: &Cx) -> f32 {
 }
 
 pub(super) fn preview_width(panel: f32) -> f32 {
-    panel - 44.
+    (panel - 44.).max(1.)
 }
 
 pub fn svg_file(s: &State) -> bool {
@@ -48,9 +48,7 @@ pub(super) fn file_size(bytes: f64) -> String {
 }
 
 fn back(s: &mut State) {
-    s.clear_project_item("viewer");
-    s.fields.remove("view-path");
-    s.cache.remove("view-source");
+    s.close_file();
     s.focus = Some("message");
 }
 
@@ -58,9 +56,14 @@ fn save_file(s: &State, cx: &mut Cx) {
     let viewer = s.data("viewer");
     let name = s.field("view-path").rsplit('/').next().unwrap_or_default();
     let dir = dirs::download_dir().or_else(dirs::home_dir).unwrap_or_default();
-    let path = cx.prompt_for_new_path(&dir, Some(name));
-    let data = if let Some(raw) = viewer["base64"].as_str() {
-        STANDARD.decode(raw)
+    // an output shows its end only: what is saved is all of it, from the Agent's file
+    let whole = s.open_output_name().and(viewer["path"].as_str());
+    let name = whole.map_or(name.to_owned(), |_| format!("{}.txt", name.trim_start_matches("output:")));
+    let path = cx.prompt_for_new_path(&dir, Some(&name));
+    let data = if let Some(file) = whole {
+        std::fs::read(file).map_err(|e| e.to_string())
+    } else if let Some(raw) = viewer["base64"].as_str() {
+        STANDARD.decode(raw).map_err(|e| e.to_string())
     } else {
         Ok(text(&viewer["text"]).as_bytes().to_vec())
     };
@@ -68,10 +71,7 @@ fn save_file(s: &State, cx: &mut Cx) {
         let result = match path.await {
             Ok(Ok(Some(path))) => {
                 cx.background_executor()
-                    .spawn(async move {
-                        let bytes = data.map_err(|e| e.to_string())?;
-                        std::fs::write(path, bytes).map_err(|e| e.to_string())
-                    })
+                    .spawn(async move { std::fs::write(path, data?).map_err(|e| e.to_string()) })
                     .await
             }
             Ok(Err(e)) => Err(e.to_string()),
@@ -90,7 +90,7 @@ fn save_file(s: &State, cx: &mut Cx) {
 
 impl Desktop {
     pub fn panel(&self, window: &Window, cx: &Cx) -> Div {
-        let height = window.viewport_size().height.into();
+        let height = length(window.viewport_size().height);
         let s = &self.s;
         let width = panel_width(s, window, cx);
         let header = row()
@@ -180,6 +180,10 @@ impl Desktop {
         let name = parts.pop().unwrap_or_default();
         parts.insert(0, text(&s.chat.folder["name"]));
         let dir = parts.join(" / ");
+        let (dir, name) = match s.open_output_name() {
+            Some(run) => ("Output".to_owned(), run),
+            None => (dir, name),
+        };
         let full = format!("{dir} / {name}");
         let crumb = row()
             .flex_1()

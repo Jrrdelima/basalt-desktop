@@ -1,9 +1,19 @@
 // Text from the model is always painted as text. Inline images keep their alt text.
 mod addresses;
-use super::{shell::*, *};
-use basalt_desktop::entry::{Suggestion, suggestion};
+mod inline;
+mod source;
+use super::{
+    select::{Form, Place, Words},
+    shell::*,
+    *,
+};
+use basalt_desktop::{
+    entry::{Suggestion, suggestion},
+    file_links::{FileRef, file, files},
+};
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::{
+    cell::{OnceCell, RefCell, RefMut},
     hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
     rc::Rc,
@@ -29,19 +39,33 @@ struct Format {
     strike: usize,
     quote: usize,
     lists: Vec<Option<u64>>,
-    link: Option<String>,
+    link: Option<Target>,
     image: usize,
 }
+/// Where a part of a paragraph leads.
+#[derive(Clone, Debug, PartialEq)]
+enum Target {
+    Web(String),
+    /// A name of a file, which leads there if the project has it, and the address where it was written as a link.
+    File(FileRef, Option<String>),
+}
+
 #[derive(Clone, Default)]
-struct Paragraph {
+pub(super) struct Paragraph {
     body: String,
     runs: Vec<TextRun>,
-    links: Vec<(Range<usize>, String)>,
+    links: Vec<(Range<usize>, Target)>,
     inline_code: Vec<usize>,
-    depth: usize,
+    /// How many lists it stands in.
+    pub(super) level: usize,
+    heading: usize,
+    /// It is in the head of a table.
+    head: bool,
     quote: bool,
     /// The marker in front of the item's text, if this paragraph opens a list item.
-    indent: Option<String>,
+    pub(super) indent: Option<String>,
+    /// The parts of the body that the source writes another way.
+    written: Vec<(Range<usize>, String)>,
 }
 impl Paragraph {
     fn add(&mut self, s: &str, fmt: &Format, code: bool) {
@@ -52,16 +76,20 @@ impl Paragraph {
         self.body.push_str(s);
         let mut face = font(if code { "Geist Mono" } else { "Geist" });
         if fmt.bold > 0 {
-            face.weight = FontWeight::SEMIBOLD
+            face.weight = FontWeight::SEMIBOLD;
+            if !code {
+                // not every system draws Geist in its other weights
+                face.family = "BasaltSemibold".into()
+            }
         }
         if fmt.italic > 0 {
             face.style = FontStyle::Italic
         }
         self.quote = fmt.quote > 0;
-        self.depth = fmt.lists.len().saturating_sub(1);
+        self.level = fmt.lists.len();
         let color = if let Some(link) = &fmt.link {
             self.links.push((start..self.body.len(), link.clone()));
-            ACCENT
+            if matches!(link, Target::Web(_)) { ACCENT } else { FG }
         } else if self.quote {
             SOFT
         } else {
@@ -76,30 +104,54 @@ impl Paragraph {
             strikethrough: (fmt.strike > 0).then(StrikethroughStyle::default),
         })
     }
-    /// The element that paints this paragraph's runs: the custom wrapper for
-    /// inline code in a compact panel, the styled text otherwise, optionally
-    /// behind the link handling.
-    fn content(self, id: String, compact: bool) -> AnyElement {
-        if compact && !self.inline_code.is_empty() {
-            return InlineParagraph { text: self, id }.into_any_element();
-        }
-        let styled = StyledText::new(self.body).with_runs(self.runs);
-        if self.links.is_empty() {
-            return div().child(styled).into_any_element();
-        }
-        let (ranges, links): (Vec<_>, Vec<_>) = self.links.into_iter().unzip();
-        InteractiveText::new(SharedString::from(id), styled)
-            .on_click(ranges, move |i, _, cx| cx.open_url(&links[i]))
-            .into_any_element()
+    fn depth(&self) -> usize {
+        self.level.saturating_sub(1)
     }
-    fn view(self, id: String, compact: bool) -> Div {
+    /// The links within the bytes `range`, counted from its start.
+    fn links_in(&self, range: Range<usize>, place: &Place) -> Vec<(Range<usize>, select::Link)> {
+        let inside = self.links.iter().filter(|(l, _)| l.start < range.end && range.start < l.end);
+        inside
+            .filter_map(|(l, target)| {
+                let part = l.start.max(range.start) - range.start..l.end.min(range.end) - range.start;
+                let link: select::Link = match target.clone() {
+                    Target::Web(href) => Rc::new(move |_, cx| cx.open_url(&href)),
+                    Target::File(to, _) => place.file(&to)?,
+                };
+                Some((part, link))
+            })
+            .collect()
+    }
+    /// Names of files that lead somewhere look like links.
+    fn show_files(&mut self, place: &Place) {
+        for (range, target) in &self.links {
+            let mut start = 0;
+            for run in &mut self.runs {
+                if range.contains(&start) && matches!(target, Target::File(to, _) if place.file(to).is_some()) {
+                    run.color = rgb(ACCENT).into();
+                }
+                start += run.len;
+            }
+        }
+    }
+    /// The element that paints this paragraph's runs: the custom wrapper for
+    /// inline code in a compact panel, the styled text otherwise.
+    fn content(self, place: Place, compact: bool) -> AnyElement {
+        if compact && !self.inline_code.is_empty() {
+            return inline::InlineParagraph { text: self, place }.into_any_element();
+        }
+        let links = self.links_in(0..self.body.len(), &place);
+        div().child(Words::new(&place, 0, self.body).runs(self.runs).links(links)).into_any_element()
+    }
+    fn view(self, place: Place, compact: bool, form: fn(Self) -> Form) -> Div {
         let d = div()
             .text_size(px(if compact { 14. } else { 15. }))
             .line_height(px(if compact { 21.7 } else { 24. }))
             .min_w_0()
-            .ml(px(18. * self.depth as f32))
+            .ml(px(18. * self.depth() as f32))
             .when(self.quote, |d| d.pl(px(12.)).border_l_2().border_color(rgb(HOVER)));
-        let (marker, marker_run, body) = self.split_marker();
+        let (marker, marker_run, mut body) = self.split_marker();
+        body.show_files(&place);
+        place.holds(|| (body.body.clone().into(), form(body.clone())));
         match marker {
             // The marker leaves the wrapped body and is painted beside it: the
             // continuation rows of a wrapped item then hang under the text of
@@ -108,22 +160,23 @@ impl Paragraph {
                 row()
                     .items_start()
                     .child(StyledText::new(SharedString::from(marker)).with_runs(vec![marker_run]))
-                    .child(div().min_w_0().flex_1().child(body.content(format!("{id}-text"), compact))),
+                    .child(div().min_w_0().flex_1().child(body.content(place, compact))),
             ),
-            None => d.child(body.content(id, compact)),
+            None => d.child(body.content(place, compact)),
         }
     }
     /// The first run of a list item, painted beside the body instead of in it,
-    /// and this paragraph without it. Link ranges and inline-code marks move
-    /// with the shortened body.
+    /// and this paragraph without it. Everything counted in the body or its runs
+    /// moves with the shortened body.
     fn split_marker(mut self) -> (Option<String>, TextRun, Paragraph) {
-        let Some(marker) = self.indent.take() else { return (None, TextRun::default(), self) };
+        let Some(marker) = self.indent.clone() else { return (None, TextRun::default(), self) };
         if !self.body.starts_with(&marker) || self.runs.first().is_some_and(|run| run.len != marker.len()) {
             return (None, TextRun::default(), self);
         }
         let marker_run = self.runs.remove(0);
         self.body.drain(..marker.len());
-        self.links.iter_mut().for_each(|(range, _)| {
+        let links = self.links.iter_mut().map(|(range, _)| range);
+        links.chain(self.written.iter_mut().map(|(range, _)| range)).for_each(|range| {
             range.start -= marker.len();
             range.end -= marker.len();
         });
@@ -131,304 +184,43 @@ impl Paragraph {
         (Some(marker), marker_run, self)
     }
 }
-// A GPUI text run shares its paragraph's font size. Inline code needs a smaller
-// face and horizontal padding that participate in the same wrapping decisions.
-struct InlineParagraph {
-    text: Paragraph,
-    id: String,
-}
-
-const LEADING: Pixels = px(21.7);
-const PAD: Pixels = px(6.);
-
-struct InlineGlyph {
-    bytes: Range<usize>,
-    run: usize,
-    width: Pixels,
-    break_after: bool,
-    space: bool,
-    newline: bool,
-    /// Closing punctuation never starts a row: it goes with the text before it.
-    closing: bool,
-}
-
-/// Punctuation that closes what came before it: line breaking forbids a row to begin with it.
-fn closing(cluster: &str) -> bool {
-    use unicode_linebreak::{BreakClass, break_property};
-    cluster.chars().next().is_some_and(|c| {
-        matches!(
-            break_property(c as u32),
-            BreakClass::ClosePunctuation
-                | BreakClass::CloseParenthesis
-                | BreakClass::Exclamation
-                | BreakClass::InfixSeparator
-        )
-    })
-}
-
-fn rows(glyphs: &[InlineGlyph], width: Pixels) -> Vec<Range<usize>> {
-    let mut rows = Vec::new();
-    let (mut start, mut next) = (0, 0);
-    let mut x = px(0.);
-    let mut boundary = None;
-    while next < glyphs.len() {
-        let glyph = &glyphs[next];
-        if glyph.newline {
-            rows.push(start..next);
-            next += 1;
-            start = next;
-            x = px(0.);
-            boundary = None;
-            continue;
-        }
-        if !glyph.space && next > start && x + glyph.width > width {
-            let mut end = boundary.take().unwrap_or(next);
-            while end > start + 1 && glyphs.get(end).is_some_and(|g| g.closing) {
-                end -= 1;
-            }
-            rows.push(start..end);
-            start = end;
-            next = end;
-            x = px(0.);
-            continue;
-        }
-        x += glyph.width;
-        next += 1;
-        if glyph.break_after {
-            boundary = Some(next);
-        }
-    }
-    rows.push(start..next);
-    rows
-}
-
-impl InlineParagraph {
-    fn code(&self, index: usize) -> bool {
-        self.text.inline_code.binary_search(&index).is_ok()
-    }
-
-    fn glyphs(&self, window: &Window) -> Vec<InlineGlyph> {
-        use unicode_segmentation::UnicodeSegmentation;
-        let mut glyphs = vec![];
-        let mut breaks = unicode_linebreak::linebreaks(&self.text.body).map(|(i, _)| i).peekable();
-        let mut offset = 0;
-        for (run, style) in self.text.runs.iter().enumerate() {
-            let code = self.code(run);
-            let end = offset + style.len;
-            let content = &self.text.body[offset..end];
-            if content == "\n" {
-                glyphs.push(InlineGlyph {
-                    bytes: offset..end,
-                    run,
-                    width: px(0.),
-                    break_after: true,
-                    space: false,
-                    newline: true,
-                    closing: false,
-                });
-                offset = end;
-                continue;
-            }
-            let mut style = style.clone();
-            if code {
-                style.font.weight = FontWeight::NORMAL
-            }
-            let shape = window.text_system().shape_line(
-                content.replace('\n', " ").into(),
-                px(if code { 13. } else { 14. }),
-                &[style],
-                None,
-            );
-            let mut positions = shape.runs.iter().flat_map(|r| r.glyphs.iter()).peekable();
-            let mut left = px(0.);
-            for (i, cluster) in content.grapheme_indices(true) {
-                let stop = i + cluster.len();
-                while positions.next_if(|g| g.index < stop).is_some() {}
-                let right = positions.peek().map_or(shape.width, |g| g.position.x);
-                let mut width = right - left;
-                left = right;
-                if code && i == 0 {
-                    width += PAD;
-                }
-                if code && stop == content.len() {
-                    width += PAD;
-                }
-                let bytes = offset + i..offset + stop;
-                while breaks.next_if(|b| *b < bytes.end).is_some() {}
-                let break_after = breaks.next_if_eq(&bytes.end).is_some();
-                glyphs.push(InlineGlyph {
-                    bytes,
-                    run,
-                    width,
-                    break_after,
-                    space: cluster == " ",
-                    newline: cluster == "\n",
-                    closing: closing(cluster),
-                });
-            }
-            offset = end;
-        }
-        glyphs
-    }
-}
-
-impl Element for InlineParagraph {
-    type RequestLayoutState = Arc<Vec<InlineGlyph>>;
-    type PrepaintState = Vec<AnyElement>;
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-        None
-    }
-    fn request_layout(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        window: &mut Window,
-        _: &mut App,
-    ) -> (LayoutId, Self::RequestLayoutState) {
-        let glyphs = Arc::new(self.glyphs(window));
-        let measure = glyphs.clone();
-        let mut style = Style::default();
-        style.size.width = relative(1.).into();
-        let layout = window.request_measured_layout(style, move |known, available, _, _| {
-            let width = known.width.unwrap_or_else(|| match available.width {
-                AvailableSpace::Definite(width) => width,
-                _ => measure.iter().fold(px(0.), |sum, g| sum + g.width),
-            });
-            size(width, LEADING * rows(&measure, width).len())
-        });
-        (layout, glyphs)
-    }
-    fn prepaint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        glyphs: &mut Self::RequestLayoutState,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Self::PrepaintState {
-        let mut elements = vec![];
-        for (i, row) in rows(glyphs, bounds.size.width).into_iter().enumerate() {
-            let mut origin = bounds.origin + point(px(0.), LEADING * i);
-            let mut at = row.start;
-            while at < row.end {
-                let run = glyphs[at].run;
-                let start = glyphs[at].bytes.start;
-                let first = at == 0 || glyphs[at - 1].run != run;
-                let mut width = px(0.);
-                while at < row.end && glyphs[at].run == run {
-                    width += glyphs[at].width;
-                    at += 1;
-                }
-                let end = glyphs[at - 1].bytes.end;
-                let mut style = self.text.runs[run].clone();
-                let code = self.code(run);
-                style.len = end - start;
-                style.background_color = None;
-                if code {
-                    style.font.weight = FontWeight::NORMAL;
-                }
-                if style.color == rgb(FG).into() {
-                    style.color = rgb(0xe9eaec).into();
-                }
-                let text = StyledText::new(self.text.body[start..end].to_owned()).with_runs(vec![style]);
-                let mut part = div()
-                    .w(width)
-                    .whitespace_nowrap()
-                    .text_size(px(if code { 13. } else { 14. }))
-                    .line_height(LEADING)
-                    .when(code, |d| {
-                        d.rounded(px(5.)).bg(rgb(CARD)).h(px(19.)).line_height(px(19.)).when(first, |d| d.pl(PAD))
-                    })
-                    .child(text)
-                    .into_any_element();
-                if let Some((_, href)) = self.text.links.iter().find(|(range, _)| range.contains(&start)) {
-                    let href = href.clone();
-                    part = div()
-                        .id(SharedString::from(format!("{}-{start}", self.id)))
-                        .cursor_pointer()
-                        .child(part)
-                        .on_click(move |_, _, cx| cx.open_url(&href))
-                        .into_any_element();
-                }
-                let pos = if code { origin + point(px(0.), px(1.5)) } else { origin };
-                part.prepaint_as_root(
-                    pos,
-                    size(AvailableSpace::Definite(width), AvailableSpace::Definite(LEADING)),
-                    window,
-                    cx,
-                );
-                elements.push(part);
-                origin.x += width;
-            }
-        }
-        elements
-    }
-    fn paint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
-        _: &mut Self::RequestLayoutState,
-        elements: &mut Self::PrepaintState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        for element in elements {
-            element.paint(window, cx);
-        }
-    }
-}
-
 #[derive(Clone)]
 enum Block {
     Text(Paragraph),
-    Code(Rc<Code>),
+    Code(Rc<CodeBlock>),
     Rule,
     Row(Vec<Paragraph>, bool),
 }
 /// A code block, with what its text means worked out once.
-struct Code {
+struct CodeBlock {
     lang: String,
     raw: String,
     config: Option<Suggestion>,
-    lines: Lines,
+    /// Its colours and lines, once it is drawn.
+    drawn: RefCell<Option<code::Code>>,
+    diff: OnceCell<code::Diff>,
 }
-impl Code {
+impl CodeBlock {
     fn new(lang: String, raw: String, config: Option<Suggestion>) -> Self {
-        Self { lines: Lines::new(&raw), lang, raw, config }
+        Self { lang, raw, config, drawn: Default::default(), diff: OnceCell::new() }
     }
-}
-
-/// Long text of one style in pieces of whole lines, so that only the pieces on screen are laid out.
-#[derive(Clone)]
-struct Lines(Rc<[SharedString]>);
-
-const PIECE: usize = 40;
-
-impl Lines {
-    fn new(source: &str) -> Self {
-        let mut pieces = vec![];
-        let mut rest = source;
-        while let Some((end, _)) = rest.match_indices('\n').nth(PIECE - 1) {
-            pieces.push(rest[..end].to_owned().into());
-            rest = &rest[end + 1..];
+    fn drawn(&self) -> RefMut<'_, code::Code> {
+        RefMut::map(self.drawn.borrow_mut(), |code| code.get_or_insert_with(|| code::Code::new(&self.lang, &self.raw)))
+    }
+    /// Goes on from what an earlier part of the same block has read.
+    fn follow(&self, earlier: &Self) {
+        if self.lang == earlier.lang
+            && let Some(mut code) = earlier.drawn.take()
+            // a block that names no language may have become clear
+            && (!self.lang.is_empty() || code.known())
+        {
+            code.grow(&self.raw);
+            self.drawn.replace(Some(code));
         }
-        pieces.push(rest.to_owned().into());
-        Self(pieces.into())
-    }
-    fn view(&self, heights: &rows::Heights, width: f32, line: impl Fn(SharedString) -> Div + 'static) -> rows::Rows {
-        let pieces = self.0.clone();
-        rows::measured(heights, width, self.0.iter().map(hash).collect::<Vec<_>>().into_iter(), move |i, _, _| {
-            line(pieces[i].clone()).into_any_element()
-        })
     }
 }
 
-fn hash(value: impl Hash) -> u64 {
+pub(super) fn hash(value: impl Hash) -> u64 {
     let mut state = DefaultHasher::new();
     value.hash(&mut state);
     state.finish()
@@ -436,7 +228,7 @@ fn hash(value: impl Hash) -> u64 {
 
 impl Paragraph {
     fn hash(&self, state: &mut DefaultHasher) {
-        (&self.body, &self.inline_code, self.depth, self.quote).hash(state);
+        (&self.body, &self.inline_code, self.level, self.quote).hash(state);
         for run in &self.runs {
             (run.len, run.font.weight == FontWeight::SEMIBOLD, run.font.style == FontStyle::Italic).hash(state);
         }
@@ -461,7 +253,7 @@ impl Block {
 }
 fn flush(out: &mut Vec<Block>, line: &mut Paragraph) {
     if !line.body.is_empty() {
-        line.link_addresses();
+        line.link_names();
         out.push(Block::Text(std::mem::take(line)))
     }
 }
@@ -481,6 +273,7 @@ fn parse_into(source: &str, out: &mut Vec<Block>) -> (usize, usize) {
     let mut line = Paragraph::default();
     let mut code: Option<(String, String)> = None;
     let mut cells = Vec::new();
+    let mut picture = 0;
     let opt = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     for (event, range) in Parser::new_ext(source, opt).into_offset_iter() {
         match &event {
@@ -491,7 +284,11 @@ fn parse_into(source: &str, out: &mut Vec<Block>) -> (usize, usize) {
         let boundary = depth == 0 && matches!(event, Event::End(_) | Event::Rule);
         match event {
             Event::Start(tag) => match tag {
-                Tag::Strong | Tag::Heading { .. } => fmt.bold += 1,
+                Tag::Heading { level, .. } => {
+                    fmt.bold += 1;
+                    line.heading = level as usize
+                }
+                Tag::Strong => fmt.bold += 1,
                 Tag::Emphasis => fmt.italic += 1,
                 Tag::Strikethrough => fmt.strike += 1,
                 Tag::BlockQuote(_) => {
@@ -501,10 +298,15 @@ fn parse_into(source: &str, out: &mut Vec<Block>) -> (usize, usize) {
                 Tag::Link { dest_url, .. } => {
                     let lower = dest_url.to_ascii_lowercase();
                     if fmt.image == 0 && (lower.starts_with("http://") || lower.starts_with("https://")) {
-                        fmt.link = Some(dest_url.to_string())
+                        fmt.link = Some(Target::Web(dest_url.to_string()))
+                    } else if fmt.image == 0 {
+                        fmt.link = file(&dest_url).map(|to| Target::File(to, Some(dest_url.to_string())))
                     }
                 }
-                Tag::Image { .. } => fmt.image += 1,
+                Tag::Image { .. } => {
+                    fmt.image += 1;
+                    picture = line.body.len()
+                }
                 Tag::CodeBlock(kind) => {
                     flush(out, &mut line);
                     let lang = match kind {
@@ -548,16 +350,21 @@ fn parse_into(source: &str, out: &mut Vec<Block>) -> (usize, usize) {
                     fmt.lists.pop();
                 }
                 TagEnd::Link => fmt.link = None,
-                TagEnd::Image => fmt.image -= 1,
+                TagEnd::Image => {
+                    fmt.image -= 1;
+                    line.written.retain(|(part, _)| part.end <= picture);
+                    line.written(picture, &source[range.clone()])
+                }
                 TagEnd::Paragraph | TagEnd::Item | TagEnd::HtmlBlock => flush(out, &mut line),
                 TagEnd::TableCell => {
-                    line.link_addresses();
+                    line.link_names();
                     cells.push(std::mem::take(&mut line))
                 }
                 TagEnd::TableHead | TagEnd::TableRow => {
                     let header = tag == TagEnd::TableHead;
                     if header {
-                        fmt.bold -= 1
+                        fmt.bold -= 1;
+                        cells.iter_mut().for_each(|p: &mut Paragraph| p.head = true)
                     }
                     out.push(Block::Row(std::mem::take(&mut cells), header));
                 }
@@ -567,7 +374,7 @@ fn parse_into(source: &str, out: &mut Vec<Block>) -> (usize, usize) {
                             raw.pop();
                         }
                         let config = suggestion(&raw);
-                        out.push(Block::Code(Rc::new(Code::new(lang, raw, config))));
+                        out.push(Block::Code(Rc::new(CodeBlock::new(lang, raw, config))));
                     }
                 }
                 _ => {}
@@ -576,7 +383,12 @@ fn parse_into(source: &str, out: &mut Vec<Block>) -> (usize, usize) {
                 if let Some((_, raw)) = &mut code {
                     raw.push_str(&s)
                 } else {
-                    line.add(&s, &fmt, false)
+                    let (at, before) = (line.body.len(), &source[..range.start]);
+                    line.add(&s, &fmt, false);
+                    // the backslash of an escape is in no event
+                    let slashes = before.len() - before.trim_end_matches('\\').len();
+                    let escaped = slashes % 2 == 1 && s.starts_with(|c: char| c.is_ascii_punctuation());
+                    line.written(at, &source[range.start - usize::from(escaped)..range.end])
                 }
             }
             Event::Html(s) | Event::InlineHtml(s) => line.add(&s, &fmt, false),
@@ -584,7 +396,12 @@ fn parse_into(source: &str, out: &mut Vec<Block>) -> (usize, usize) {
                 line.inline_code.push(line.runs.len());
                 line.add(&s, &fmt, true);
             }
-            Event::SoftBreak | Event::HardBreak => line.add("\n", &fmt, false),
+            Event::SoftBreak => line.add("\n", &fmt, false),
+            Event::HardBreak => {
+                let at = line.body.len();
+                line.add("\n", &fmt, false);
+                line.written(at, &source[range.clone()])
+            }
             Event::Rule => {
                 flush(out, &mut line);
                 out.push(Block::Rule)
@@ -634,8 +451,13 @@ impl Parsed {
         // A complete parse at the end resolves references defined later in the
         // document. A replacement patch must never keep stale blocks.
         let (start, count) = if live && self.live && source.starts_with(&self.source) { self.settled } else { (0, 0) };
-        self.content.truncate(count);
+        let earlier = self.content.split_off(count);
         let (bytes, blocks) = parse_into(&source[start..], &mut self.content);
+        for blocks in self.content[count..].iter().zip(&earlier) {
+            if let (Block::Code(now), Block::Code(earlier)) = blocks {
+                now.follow(earlier);
+            }
+        }
         self.settled = (start + bytes, blocks);
         self.keys.truncate(count);
         self.keys.extend(self.content[count..].iter().map(Block::key));
@@ -643,24 +465,30 @@ impl Parsed {
         self.source.clear();
         self.source.push_str(source);
     }
-    fn block(&mut self, i: usize, id: String, look: Look, cx: &Cx) -> Div {
-        block(self.content[i].clone(), i, id, look, self.inside.entry(i).or_default(), cx)
+    fn block(&mut self, i: usize, id: String, place: Place, look: Look, cx: &Cx) -> Div {
+        block(self.content[i].clone(), i, id, place, look, self.inside.entry(i).or_default(), cx)
     }
 }
 impl Desktop {
     /// The answer in turn `turn`. Its text is parsed when it changes, and only the blocks on screen are laid out.
-    pub(super) fn reply_body(&self, salty: bool, turn: usize, source: &str, live: bool, width: f32, cx: &Cx) -> Div {
+    pub(super) fn reply_body(&self, salty: bool, turn: usize, place: Place, source: &str, width: f32, cx: &Cx) -> Div {
         let pane = usize::from(salty);
+        let c = self.s.conv(salty);
+        let live = c.streaming && turn + 1 == c.turns.len();
         let mut replies = self.streams[pane].replies.borrow_mut();
         let parsed = replies.entry(turn).or_default();
         parsed.update(source, live);
         let look = Look::of(&parsed.content, salty, width);
         let id = format!("reply-{}-{turn}", self.s.conv(salty).id);
+        if place.copying() {
+            let count = parsed.content.len();
+            return div().children((0..count).map(|i| parsed.block(i, format!("{id}-{i}"), place.at(i), look, cx)));
+        }
         let keys = parsed.keys.iter().map(|key| hash((key, look.mixed)));
         let build = cx.processor(move |ui: &mut Desktop, i: usize, _, cx| {
             let mut replies = ui.streams[pane].replies.borrow_mut();
             match replies.get_mut(&turn).filter(|p| i < p.content.len()) {
-                Some(parsed) => parsed.block(i, format!("{id}-{i}"), look, cx).into_any_element(),
+                Some(parsed) => parsed.block(i, format!("{id}-{i}"), place.at(i), look, cx).into_any_element(),
                 None => Empty.into_any_element(),
             }
         });
@@ -678,18 +506,36 @@ impl Global for CodeCopied {}
 /// A code block card: the code, then a bar with its label, Copy and, for a config suggestion, the button that opens it
 /// in the config editor. Salty's suggest_config calls draw the same card for the block they would write, labelled
 /// with that block.
-pub(super) fn code_card(id: String, lang: String, raw: String, config: Option<Suggestion>, cx: &Cx) -> Div {
-    card(id, Rc::new(Code::new(lang, raw, config)), None, cx)
+pub(super) fn code_card(
+    id: String,
+    place: Place,
+    lang: String,
+    raw: String,
+    config: Option<Suggestion>,
+    cx: &Cx,
+) -> Div {
+    card(id, place, Rc::new(CodeBlock::new(lang, raw, config)), None, cx)
 }
-fn card(id: String, code: Rc<Code>, inside: Option<(&rows::Heights, f32)>, cx: &Cx) -> Div {
+fn card(id: String, place: Place, code: Rc<CodeBlock>, inside: Option<(&rows::Heights, f32)>, cx: &Cx) -> Div {
     const INSET: f32 = 14.;
-    let line = |s: SharedString| label(s, 13., 0xd7d9dc).font_family("Geist Mono").line_height(px(20.8));
     let body = if matches!(code.lang.as_str(), "diff" | "patch") {
-        code_block(&code.raw)
-    } else if let Some((heights, width)) = inside {
-        div().px(px(INSET)).py(px(10.)).child(code.lines.view(heights, width - 2. * INSET, line))
+        // it says itself what it holds, which is the lines it shows
+        code.diff.get_or_init(|| code::Diff::new(&code.raw, "")).block(Some(&place))
     } else {
-        line(code.raw.clone().into()).px(px(INSET)).py(px(10.))
+        place.holds(|| (code.raw.clone().into(), Form::Code(code.lang.clone())));
+        let ground = div()
+            .px(px(INSET))
+            .py(px(10.))
+            .text_size(px(13.))
+            .text_color(rgb(0xd7d9dc))
+            .font_family("Geist Mono")
+            .line_height(px(20.8));
+        let fill = |lines: &code::Code| match inside {
+            Some((heights, width)) => ground.child(lines.rows(Some(&place), heights, width - 2. * INSET)),
+            None => ground.child(lines.whole(Some(&place))),
+        };
+        // a long chat is measured whole when it opens: its code is read when it is shown
+        if rows::measuring() { fill(&code::Code::with(None, &code.raw)) } else { fill(&code.drawn()) }
     };
     let title = code.config.as_ref().map(|config| match config {
         Suggestion::Config(_) => "Use in the editor",
@@ -725,7 +571,7 @@ fn card(id: String, code: Rc<Code>, inside: Option<(&rows::Heights, f32)>, cx: &
         .py(px(8.))
         .bg(rgb(0x1c1d20))
         .when(code.config.is_some(), |d| d.measure("config-actions", cx))
-        .child(label(code.lang.clone(), 12.5, 0x74777e).font_family("Geist Mono").min_w_0().flex_1().truncate())
+        .child(label(code.lang.clone(), 12.5, 0x84878e).font_family("Geist Mono").min_w_0().flex_1().truncate())
         .child(div().flex_none().child(copy).when(code.config.is_some(), |d| d.measure("config-copy", cx)))
         .when_some(title, |d, title| {
             d.child(action(
@@ -757,27 +603,34 @@ impl Look {
         if self.mixed { 12. } else { 8. }
     }
 }
-pub fn message(source: &str, turn: &str, compact: bool, cx: &Cx) -> Div {
+pub(super) fn message(source: &str, turn: &str, place: Place, compact: bool, cx: &Cx) -> Div {
     let content = blocks(source);
     let look = Look::of(&content, compact, None);
     col().w_full().min_w_0().gap(px(look.gap())).children(
-        content.into_iter().enumerate().map(|(i, b)| block(b, i, format!("{turn}-{i}"), look, &Default::default(), cx)),
+        content
+            .into_iter()
+            .enumerate()
+            .map(|(i, b)| block(b, i, format!("{turn}-{i}"), place.at(i), look, &Default::default(), cx)),
     )
 }
-fn block(content: Block, i: usize, id: String, look: Look, inside: &rows::Heights, cx: &Cx) -> Div {
+fn block(content: Block, i: usize, id: String, place: Place, look: Look, inside: &rows::Heights, cx: &Cx) -> Div {
     tally("blocks", 1);
     let compact = look.compact;
     match content {
-        Block::Text(p) => p.view(id, compact),
-        Block::Code(code) => card(id, code, look.width.map(|width| (inside, width)), cx)
+        Block::Text(p) => p.view(place, compact, Form::Prose),
+        Block::Code(code) => card(id, place, code, look.width.map(|width| (inside, width)), cx)
             .when(compact && !look.mixed, |d| d.mt(px(if i == 0 { 10. } else { 2. }))),
-        Block::Rule => div().h(px(1.)).bg(rgb(HOVER)),
+        Block::Rule => {
+            place.holds(|| ("".into(), Form::Rule));
+            div().h(px(1.)).bg(rgb(HOVER))
+        }
         Block::Row(cells, header) => {
+            let form: fn(Paragraph) -> Form = if header { |p| Form::Cell(p, true) } else { |p| Form::Cell(p, false) };
             row().items_start().border_b_1().border_color(rgb(HOVER)).when(header, |d| d.bg(rgb(CARD))).children(
                 cells
                     .into_iter()
                     .enumerate()
-                    .map(|(j, p)| div().min_w_0().flex_1().px(px(6.)).child(p.view(format!("{id}-{j}"), compact))),
+                    .map(|(j, p)| div().min_w_0().flex_1().px(px(6.)).child(p.view(place.at(j), compact, form))),
             )
         }
     }
@@ -785,57 +638,7 @@ fn block(content: Block, i: usize, id: String, look: Look, inside: &rows::Height
 
 #[cfg(test)]
 mod tests {
-    use super::{Block, InlineGlyph, blocks, px, rows, split};
-    #[gpui::test]
-    fn compact_code_draws_at_measured_width_with_both_insets(cx: &mut gpui::TestAppContext) {
-        use gpui::{AvailableSpace, point, size};
-        let cx = cx.add_empty_window();
-        let source = "Use `peer` or `split`.\nNext line.";
-        let Block::Text(text) = blocks(source).remove(0) else { panic!() };
-        let style = text.runs[1].clone();
-        let expected = cx
-            .update(|window, _| window.text_system().shape_line("peer".into(), px(13.), &[style], None).width)
-            + px(12.);
-        for width in [360., 320., 50.] {
-            let Block::Text(text) = blocks(source).remove(0) else { panic!() };
-            let (glyphs, parts) = cx.draw(
-                point(px(0.), px(0.)),
-                size(AvailableSpace::Definite(px(width)), AvailableSpace::MaxContent),
-                |_, _| super::InlineParagraph { text, id: "test".into() },
-            );
-            let measured = glyphs.iter().filter(|g| g.run == 1).fold(px(0.), |sum, g| sum + g.width);
-            assert!((measured - expected).abs() < px(0.01));
-            assert!(parts.len() >= 5);
-            assert!(rows(&glyphs, px(width)).len() >= 2);
-        }
-    }
-
-    #[test]
-    fn closing_punctuation_stays_with_the_code_before_it_when_a_row_breaks_there() {
-        let glyph = |bytes: std::ops::Range<usize>, width: f32, closing: bool| InlineGlyph {
-            bytes,
-            run: 0,
-            width: px(width),
-            break_after: false,
-            space: false,
-            newline: false,
-            closing,
-        };
-        // "abc" fills a 30 px row; ")" and "." would start the next one alone
-        let glyphs = vec![
-            glyph(0..1, 10., false),
-            glyph(1..2, 10., false),
-            glyph(2..3, 10., false),
-            glyph(3..4, 5., true),
-            glyph(4..5, 5., true),
-        ];
-        assert_eq!(rows(&glyphs, px(30.)), [0..2, 2..5]);
-        // text without closing punctuation breaks where it did
-        let glyphs =
-            vec![glyph(0..1, 10., false), glyph(1..2, 10., false), glyph(2..3, 10., false), glyph(3..4, 10., false)];
-        assert_eq!(rows(&glyphs, px(30.)), [0..3, 3..4]);
-    }
-
+    use super::{Block, blocks, split};
     #[test]
     fn mixed_paragraph_ranges_keep_code_and_links_separate() {
         let data = blocks("Use `peer` and [`split`](https://example.org).");
@@ -845,25 +648,6 @@ mod tests {
         assert_eq!(&p.body[p.links[0].0.clone()], "split");
     }
 
-    #[test]
-    fn inline_wrapping_prefers_spaces_then_breaks_long_words() {
-        let chars = "ab cdef\nx";
-        let glyphs = chars
-            .char_indices()
-            .map(|(i, c)| InlineGlyph {
-                bytes: i..i + 1,
-                run: 0,
-                width: px(5.),
-                break_after: c == ' ',
-                space: c == ' ',
-                newline: c == '\n',
-                closing: false,
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(rows(&glyphs, px(15.)), [0..3, 3..6, 6..7, 8..9]);
-        assert_eq!(rows(&glyphs, px(35.)), [0..7, 8..9]);
-        assert_eq!(rows(&glyphs, px(0.)).last(), Some(&(8..9)));
-    }
     #[test]
     fn only_http_links_are_active_and_html_remains_literal() {
         let data = blocks(

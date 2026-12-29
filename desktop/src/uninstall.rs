@@ -83,6 +83,16 @@ pub fn models_bytes(plan: &V) -> f64 {
     list(&plan["machines"]).iter().map(|m| number(&m["parts"]["models"])).sum()
 }
 
+/// The line under "Also remove models": what the models take, and how many of them are the person's own files.
+pub fn models_note(plan: &V) -> String {
+    let size = bytes(models_bytes(plan));
+    match list(&plan["machines"]).iter().filter_map(|m| m["foreign"].as_u64()).sum::<u64>() {
+        0 => size,
+        1 => format!("{size}, including 1 model Basalt did not download"),
+        n => format!("{size}, including {n} models Basalt did not download"),
+    }
+}
+
 pub fn chats_bytes(plan: &V) -> f64 {
     number(&plan["app"]["chats"])
 }
@@ -421,6 +431,16 @@ mod tests {
         assert!((frees(&p, false, true) - base - 84e6).abs() < 1.);
         assert_eq!(bytes(models_bytes(&p)), "87.3 GB");
         assert_eq!(bytes(chats_bytes(&p)), "84 MB");
+    }
+
+    #[test]
+    fn models_basalt_did_not_download_are_named_before_they_are_removed() {
+        let mut p = plan();
+        assert_eq!(models_note(&p), "87.3 GB");
+        p["machines"][0]["foreign"] = json!(1);
+        assert_eq!(models_note(&p), "87.3 GB, including 1 model Basalt did not download");
+        p["machines"][1]["foreign"] = json!(2);
+        assert_eq!(models_note(&p), "87.3 GB, including 3 models Basalt did not download");
     }
 
     #[test]

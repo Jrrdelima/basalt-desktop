@@ -37,17 +37,13 @@ impl Stage {
     }
     /// The space below the last message.
     pub fn below(&self, window: &Window) -> Pixels {
-        let scale = window.scale_factor();
+        let scale = zoom::density(window);
         px(if self.room.get() { (ROOM * small(scale)) as f32 / scale } else { 12. })
     }
     /// The picture's place in the panel's empty chat.
     pub fn slot(self: &Rc<Self>) -> impl IntoElement + use<> {
         let stage = self.clone();
         canvas(move |bounds, _, _| stage.slot.set(Some(bounds)), |_, _, _, _| {}).size(px(SLOT)).flex_none()
-    }
-    /// A bare line of text above a field: it ends where he starts.
-    pub fn beside_him(&self, salty: bool, line: Stateful<Div>) -> Stateful<Div> {
-        line.when(self.room.get(), |d| d.max_w(relative(if salty { 0.7 } else { 0.42 })))
     }
     /// Wraps the text field in a chat `width` wide. He stands on the `card` docked on it, if there is one.
     pub fn field(self: &Rc<Self>, salty: bool, width: f32, card: bool, field: Div) -> impl IntoElement + use<> {
@@ -63,7 +59,7 @@ impl Stage {
         Pushed { child: field.into_any_element(), down }
     }
     pub(super) fn ledge(&self, place: Place, scale: f32) -> Option<Ledge> {
-        let snap = |p: Pixels| (f32::from(p) * scale).round() as i32;
+        let snap = |p: Pixels| (length(p) * scale).round() as i32;
         if place == Place::Panel {
             let slot = self.slot.get()?;
             let k = (SLOT * scale / 46.).round().max(1.) as i32;
@@ -75,7 +71,7 @@ impl Stage {
         let k = small(scale);
         let (left, right) = (snap(field.body.left()), snap(field.body.right()));
         let corner = (14. * scale).round() as i32;
-        let margin = ((field.chat - f32::from(field.body.size.width)) / 2. * scale) as i32;
+        let margin = ((field.chat - length(field.body.size.width)) / 2. * scale) as i32;
         Some(Ledge {
             k,
             top: snap(field.top),

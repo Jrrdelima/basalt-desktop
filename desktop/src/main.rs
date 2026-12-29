@@ -14,6 +14,7 @@ fn main() {
         Some(basalt_desktop::host::Claim::Taken) => return,
         Some(basalt_desktop::host::Claim::Stuck) => {
             eprintln!("Basalt is already open and did not answer.");
+            ui::launch::still_open();
             std::process::exit(1);
         }
         Some(basalt_desktop::host::Claim::Unchecked(e)) => {
@@ -22,5 +23,5 @@ fn main() {
         }
         None => None,
     };
-    ui::run(raises);
+    ui::launch::run(raises);
 }

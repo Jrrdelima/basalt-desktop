@@ -40,17 +40,18 @@ pub(super) fn client(window: &Window) -> Option<Tiling> {
     }
 }
 
-fn perform(op: Op, window: &mut Window, position: Point<Pixels>) {
+fn perform(op: Op, window: &mut Window, cx: &mut App, position: Point<Pixels>) {
     #[cfg(test)]
     {
-        let _ = (window, position);
+        let _ = (window, cx, position);
         tests::OPS.with_borrow_mut(|ops| ops.push(op));
     }
     #[cfg(not(test))]
     match op {
         Op::Minimize => window.minimize_window(),
         Op::Zoom => window.zoom_window(),
-        Op::Close => window.remove_window(),
+        Op::Close if super::may_close(window, cx) => window.remove_window(),
+        Op::Close => {}
         Op::Move => window.start_window_move(),
         Op::Resize(edge) => window.start_window_resize(edge),
         Op::Menu => window.show_window_menu(position),
@@ -59,21 +60,21 @@ fn perform(op: Op, window: &mut Window, position: Point<Pixels>) {
 
 /// Caption area behaviour: drag moves, double-click maximizes or restores, right-click opens the window menu.
 pub(super) fn drag(d: Div) -> Div {
-    d.on_mouse_down(MouseButton::Left, |e, w, _| {
+    d.on_mouse_down(MouseButton::Left, |e, w, cx| {
         DRAG_ARMED.set(e.click_count < 2);
         if e.click_count == 2 {
-            perform(Op::Zoom, w, e.position)
+            perform(Op::Zoom, w, cx, e.position)
         }
     })
-    .on_mouse_move(|e, w, _| {
+    .on_mouse_move(|e, w, cx| {
         if DRAG_ARMED.get() && e.pressed_button == Some(MouseButton::Left) {
             DRAG_ARMED.set(false);
-            perform(Op::Move, w, e.position)
+            perform(Op::Move, w, cx, e.position)
         }
     })
     .on_mouse_up(MouseButton::Left, |_, _, _| DRAG_ARMED.set(false))
     .on_mouse_up_out(MouseButton::Left, |_, _, _| DRAG_ARMED.set(false))
-    .on_mouse_down(MouseButton::Right, |e, w, _| perform(Op::Menu, w, e.position))
+    .on_mouse_down(MouseButton::Right, |e, w, cx| perform(Op::Menu, w, cx, e.position))
 }
 
 /// Caption button behaviour: press and release over the same button.
@@ -84,9 +85,9 @@ pub(super) fn press(d: Div, area: WindowControlArea) -> Div {
         _ => Op::Close,
     };
     d.on_mouse_down(MouseButton::Left, move |_, _, _| PRESSED.set(Some(area)))
-        .on_mouse_up(MouseButton::Left, move |e, w, _| {
+        .on_mouse_up(MouseButton::Left, move |e, w, cx| {
             if PRESSED.take() == Some(area) {
-                perform(op, w, e.position)
+                perform(op, w, cx, e.position)
             }
         })
         .on_mouse_up_out(MouseButton::Left, move |_, _, _| {
@@ -146,7 +147,8 @@ pub(super) fn edges(window: &Window) -> Option<Div> {
     if edges.is_empty() {
         return None;
     }
-    let (edge, corner) = (px(EDGE), px(CORNER));
+    // the same at every zoom: a larger corner would cover the close button
+    let (edge, corner) = (gpui::px(EDGE), gpui::px(CORNER));
     Some(div().absolute().inset_0().children(edges.into_iter().map(move |e| {
         let d = div().absolute().debug_selector(move || name(e).into());
         let d = match e {
@@ -161,7 +163,7 @@ pub(super) fn edges(window: &Window) -> Option<Div> {
         };
         d.occlude()
             .cursor(cursor(e))
-            .on_mouse_down(MouseButton::Left, move |ev, w, _| perform(Op::Resize(e), w, ev.position))
+            .on_mouse_down(MouseButton::Left, move |ev, w, cx| perform(Op::Resize(e), w, cx, ev.position))
     })))
 }
 

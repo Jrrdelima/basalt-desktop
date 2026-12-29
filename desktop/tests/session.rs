@@ -1,8 +1,18 @@
 mod support;
-use basalt_desktop::{chat::held, host::Session, state::*};
+use basalt_desktop::{
+    asking::{Mode, questions},
+    chat::held,
+    host::Session,
+    state::*,
+};
 use serde_json::Value as V;
 use std::{cell::RefCell, time::Duration};
 use support::Memory;
+
+/// The file of the project that a path in a reply names.
+fn named(s: &State, path: &str) -> Option<String> {
+    s.project.named.borrow_mut().find(path)
+}
 
 #[test]
 #[ignore = "run with cargo xtask integration"]
@@ -28,6 +38,10 @@ fn local_machine_to_approval() {
         let link = link.borrow();
         let (host, rx) = link.as_ref().unwrap();
         loop {
+            // the session has no internet, so the list of engine versions never comes
+            if s.error.starts_with("Could not refresh versions.") {
+                s.error.clear();
+            }
             let mut fake_gpu = None;
             for request in s.outbox.drain(..) {
                 if request["channel"] == "pair:gpu" {
@@ -41,7 +55,7 @@ fn local_machine_to_approval() {
                 s.receive(serde_json::json!({"id":id,"reply":{"ok":true,"value":false}}));
                 continue;
             }
-            assert!(s.error.is_empty(), "{tag}: {}", s.error);
+            assert!(s.error.is_empty() || tag == "failed load", "{tag}: {}", s.error);
             if done(s) {
                 eprintln!("Passed {tag}");
                 break;
@@ -314,6 +328,70 @@ fn local_machine_to_approval() {
         !s.chat.streaming && s.chat.approval.id.is_empty() && s.chat.turns.iter().any(|v| v["decided"] == "denied")
     });
     assert!(!created.exists());
+    // plan mode: the write is refused, the plan has a card, and "Go ahead" carries it out in the mode before
+    let planned = std::path::Path::new(&env("E2E_WORK_DIR")).join("planned.txt");
+    s.next_mode();
+    s.fields.insert("message", "[plan] a file".into());
+    s.send(false);
+    wait(&mut s, "plan", |s| s.plan_ready());
+    assert!(s.chat.turns.iter().any(|t| text(&t["content"]).contains("not available in plan mode")));
+    assert!(!planned.exists());
+    s.go_ahead();
+    wait(&mut s, "planned file asks", |s| !held(&s.chat.turns).is_empty());
+    assert!(!planned.exists() && s.chat.mode == Mode::Ask);
+    let id = text(&held(&s.chat.turns)[0]["id"]).to_owned();
+    s.decide(false, id, true, None);
+    wait(&mut s, "planned file", |s| !s.chat.streaming && held(&s.chat.turns).is_empty());
+    assert_eq!(std::fs::read_to_string(&planned).unwrap(), "planned\n");
+    std::fs::remove_file(&planned).unwrap();
+    // a question of the model ends the reply, and the picked answer goes on with it
+    s.fields.insert("message", "[ask] me".into());
+    s.send(false);
+    wait(&mut s, "question", |s| !questions(&s.chat).is_empty());
+    // a card takes no answer in its first moment
+    std::thread::sleep(Duration::from_millis(500));
+    s.pick_answer(1);
+    wait(&mut s, "reply after the answer", |s| {
+        !s.chat.streaming && s.chat.turns.last().is_some_and(|t| t["content"] == "The user chose: SQLite")
+    });
+    s.show_panel(Panel::Closed);
+    // a file shows while the model writes it, and nothing of it is on the disk before the yes
+    s.fields.insert("message", "[type] columns".into());
+    s.send(false);
+    wait(&mut s, "file growing in the chat", |s| {
+        s.chat
+            .writing
+            .turns()
+            .any(|(_, calls)| calls[0]["path"] == "src/columns.ts" && text(&calls[0]["text"]).lines().count() > 20)
+    });
+    let columns = std::path::Path::new(&env("E2E_WORK_DIR")).join("src");
+    assert!(!columns.exists());
+    wait(&mut s, "approval of the written file", |s| !held(&s.chat.turns).is_empty());
+    assert!(s.chat.writing.is_empty() && !columns.exists());
+    let id = text(&held(&s.chat.turns)[0]["id"]).to_owned();
+    s.decide(false, id, false, None);
+    let denied = |s: &State| s.chat.turns.iter().filter(|t| t["decided"] == "denied").count();
+    wait(&mut s, "approval of the edit after it", |s| {
+        s.chat.turns.iter().filter(|t| t["decided"] == "denied").count() == 2 && !held(&s.chat.turns).is_empty()
+    });
+    let id = text(&held(&s.chat.turns)[0]["id"]).to_owned();
+    s.decide(false, id, false, None);
+    wait(&mut s, "reply after two denials", |s| !s.chat.streaming);
+    assert!(denied(&s) == 3 && !columns.exists());
+    // a command goes on in the background after the reply, and its end starts the next reply by itself
+    s.fields.insert("message", "[bg short] serve".into());
+    s.send(false);
+    wait(&mut s, "approval of the server", |s| !held(&s.chat.turns).is_empty());
+    let id = text(&held(&s.chat.turns)[0]["id"]).to_owned();
+    s.decide(false, id, true, None);
+    wait(&mut s, "server in the background", |s| {
+        s.jobs_of(&s.chat.id).iter().any(|j| j["url"] == "http://localhost:8123/")
+    });
+    wait(&mut s, "reply to its end", |s| {
+        let last = s.chat.turns.last().map_or("", |t| text(&t["content"]));
+        !s.chat.streaming && last.starts_with("I see. The command run-") && last.contains("exit 3 after")
+    });
+    assert!(s.jobs_of(&s.chat.id).is_empty() && s.may_quit());
     s.fields.insert("message", "[edit] greet".into());
     s.send(false);
     wait(&mut s, "edit approval", |s| !held(&s.chat.turns).is_empty());
@@ -365,6 +443,15 @@ fn local_machine_to_approval() {
     assert_eq!(s.modal.as_deref(), Some("discard"));
     s.modal = None;
     assert_eq!(read(), "Hi world\n");
+    // a reply names files: the Agent says which of them the project has, and one opens at its line
+    assert_eq!((named(&s, "./greet.txt"), named(&s, "gone.txt")), (None, None));
+    s.ask_named();
+    wait(&mut s, "files that a reply names", |s| named(s, "./greet.txt").as_deref() == Some("greet.txt"));
+    assert_eq!(named(&s, "gone.txt"), None);
+    s.open_file_at("greet.txt".into(), Some(1));
+    wait(&mut s, "the named file", |s| text(&s.data("viewer")["text"]).starts_with("Hi"));
+    assert_eq!((s.panel, s.project.line), (Panel::Files, Some(1)));
+    s.show_panel(Panel::Files);
     let id = s.chat.id.clone();
     s.open_chat(String::new());
     s.open_chat(id);
@@ -372,13 +459,39 @@ fn local_machine_to_approval() {
     s.fields.insert("message", "[slow]".into());
     s.send(false);
     wait(&mut s, "stream in progress", |s| s.chat.turns.iter().any(|t| t["content"] == "[slow]"));
+    // What is sent now waits. "Send now" cuts the reply being written, and the other message follows at its end.
+    for message in ["then this", "now this"] {
+        s.fields.insert("message", message.into());
+        s.send(false);
+    }
+    wait(&mut s, "two messages wait in order", |s| {
+        s.chat.queue.items.iter().map(|q| text(&q["text"])).eq(["then this", "now this"]) && s.chat.streaming
+    });
+    let id = text(&s.chat.queue.items[1]["id"]).to_owned();
+    s.send_queued_now(false, &id);
+    wait(&mut s, "both answered, the urgent one first", |s| {
+        let asked = s.chat.turns.iter().filter(|t| t["role"] == "user").map(|t| text(&t["content"]));
+        !s.chat.streaming
+            && !s.waits(false)
+            && asked.collect::<Vec<_>>().ends_with(&["[slow]", "now this", "then this"])
+    });
+    // Stop pauses what waits, and a waiting message can be changed and taken back.
+    s.fields.insert("message", "[slow]".into());
+    s.send(false);
     s.fields.insert("message", "do not send".into());
     s.send(false);
-    assert!(s.chat.queued.is_some());
+    wait(&mut s, "a message waits", |s| s.chat.streaming && s.chat.queue.items.len() == 1);
     s.stop(false);
-    wait(&mut s, "stop reply", |s| !s.chat.streaming);
-    assert_eq!(s.field("message"), "do not send");
-    assert!(s.chat.queued.is_none());
+    wait(&mut s, "stop reply", |s| !s.chat.streaming && s.chat.queue.paused);
+    let id = text(&s.chat.queue.items[0]["id"]).to_owned();
+    s.edit_queued(false, &id);
+    s.fields.insert("edit-message", "still not".into());
+    s.submit_edit(false);
+    wait(&mut s, "changed while it waits", |s| {
+        s.chat.queue.items[0]["text"] == "still not" && s.chat.queue.items[0]["held"] == false
+    });
+    s.delete_queued(false, &id);
+    wait(&mut s, "nothing waits", |s| !s.waits(false) && !s.chat.streaming);
     // New chat and opening another chat leave a running reply alone. Both chats run at the same time in the Agent, each
     // goes on when it is opened again, and both accept a new question afterwards.
     s.cache.insert("first".into(), serde_json::json!(s.chat.id));
@@ -522,6 +635,43 @@ fn local_machine_to_approval() {
         assert_eq!(doc.matches("data:image/svg+xml;base64,").count(), 2);
         assert!(text(&s.data("viewer")["text"]).contains("click.js"));
     }
+    // Pick a pack the config does not have: it is added, loaded and ready in a new chat.
+    let pack = |s: &State, file: &str| {
+        list(&s.models["local"]).iter().find(|p| p["file"] == file).unwrap_or_else(|| panic!("no {file}")).clone()
+    };
+    s.go(Page::Models);
+    wait(&mut s, "packs outside the config", |s| {
+        ["Second.basalt", "TooBig.basalt"].iter().all(|f| list(&s.models["local"]).iter().any(|p| p["file"] == *f))
+    });
+    let second = pack(&s, "Second.basalt");
+    s.use_pack(&second);
+    wait(&mut s, "restart for the new entry", |s| s.modal.as_deref() == Some("engine-confirm"));
+    let config: V = serde_json::from_str(text(&s.config["text"])).unwrap();
+    let entry = list(&config["models"]).iter().find(|m| m["alias"] == "second").unwrap();
+    assert!(entry["max-context"].as_u64().is_some_and(|n| n >= 32768), "{entry}");
+    s.confirm_engine();
+    wait(&mut s, "chat with the chosen model", |s| s.model() == "second" && s.chat.picked == "second");
+    assert!(s.page == Page::Chat);
+    s.modal = Some("folder".into());
+    s.browse(env("E2E_WORK_DIR"));
+    wait(&mut s, "folder for the new chat", |s| s.data("listing")["writable"] == true);
+    s.confirm_picker();
+    wait(&mut s, "workspace for the new chat", |s| s.chat.folder.is_object());
+    s.fields.insert("message", "[model]".into());
+    s.send(false);
+    wait(&mut s, "reply from the chosen model", |s| !s.chat.streaming && s.chat.turns.len() == 2);
+    assert_eq!(s.chat.turns[1]["content"], "This is second.");
+    // A model that does not load says so, and the one before it can be used again.
+    let big = pack(&s, "TooBig.basalt");
+    s.use_pack(&big);
+    wait(&mut s, "restart for the large model", |s| s.modal.as_deref() == Some("engine-confirm"));
+    s.confirm_engine();
+    wait(&mut s, "failed load", |s| !s.error.is_empty());
+    assert_eq!(s.error, "toobig did not load. The Log on the Engine page says why.");
+    s.error.clear();
+    s.use_pack(&second);
+    wait(&mut s, "chat after a failed load", |s| s.model() == "second" && s.data("want-model").is_null());
+    assert!(s.page == Page::Chat && s.chat.picked == "second");
     s.ask_engine("stop");
     assert_eq!(s.modal.as_deref(), Some("engine-confirm"));
     assert!(s.outbox.is_empty());
@@ -534,6 +684,8 @@ fn local_machine_to_approval() {
     let machine = &s.uninstall.plan["machines"][0];
     assert_eq!(machine["reachable"], true, "{machine}");
     assert!(machine["parts"]["engine"].as_f64().unwrap() > 0.);
+    // the fixture's packs were put in the models folder, not downloaded
+    assert!(machine["foreign"].as_u64().unwrap() >= 3, "{machine}");
     s.start_uninstall();
     assert!(s.uninstall.locked());
     wait(&mut s, "removal done", |s| s.uninstall.phase == basalt_desktop::uninstall::Phase::Done);

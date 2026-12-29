@@ -161,7 +161,7 @@ impl Host {
             let ask = async { self.link(text(&m["id"])).await?.call("GET", "/m/v1/remove/plan", &V::Null).await };
             if let Ok(Ok(p)) = tokio::time::timeout(PLAN_WAIT, ask).await {
                 row["reachable"] = json!(true);
-                for k in ["os", "root", "parts", "model_dirs"] {
+                for k in ["os", "root", "parts", "model_dirs", "foreign"] {
                     row[k] = p[k].clone();
                 }
             }
@@ -407,6 +407,29 @@ mod tests {
         let version = semver::Version::parse(text(&hello["version"])).unwrap();
         assert_eq!(version.to_string(), env!("CARGO_PKG_VERSION"));
         assert!(version > semver::Version::new(0, 1, 0), "{version}");
+    }
+
+    #[tokio::test]
+    async fn a_local_manager_that_cannot_start_says_why() {
+        let t = tempfile::tempdir().unwrap();
+        let p = profile(t.path());
+        let (manager, _data) = own_manager(t.path());
+        let port = manager.port;
+        let other = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let (host, _events) = host_with(&p, manager);
+        let error = crate::host::message(&host.local().await.unwrap_err());
+        assert_eq!(
+            error,
+            format!(
+                "The local Manager stopped. 127.0.0.1:{port} is already in use. Stop the service using this port \
+                 before starting Basalt Manager."
+            )
+        );
+        // the reason of an earlier start is gone from the next one
+        drop(other);
+        host.local().await.unwrap();
+        host.stop_children().await;
+        assert!(!fs::read_to_string(p.join("manager.log")).unwrap().contains("already in use"));
     }
 
     #[tokio::test]

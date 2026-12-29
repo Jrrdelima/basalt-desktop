@@ -4,11 +4,10 @@ use chrono::{Local, TimeZone};
 
 mod editor;
 mod numbers;
-pub(super) use editor::highlight;
 pub(super) use numbers::is_number;
 
 const INK: u32 = 0xe9eaec;
-const DIM: u32 = 0x74777e;
+const DIM: u32 = 0x84878e;
 const SELECTED: u32 = 0x1e1f23;
 fn date(v: &V) -> String {
     let Some(d) = v.as_i64().and_then(|t| Local.timestamp_opt(t, 0).single()) else { return "Unknown".into() };
@@ -89,9 +88,12 @@ impl Desktop {
     pub fn settings(&self, width: f32, cx: &Cx) -> Div {
         match self.s.tab() {
             ServerTab::Api => self.share_section(cx),
-            ServerTab::About => {
-                col().gap(px(30.)).child(self.version_card(cx)).child(support(cx)).child(self.uninstall_entry(cx))
-            }
+            ServerTab::About => col()
+                .gap(px(30.))
+                .child(self.version_card(cx))
+                .child(self.zoom_card(cx))
+                .child(support(cx))
+                .child(self.uninstall_entry(cx)),
             _ => self.server_details(width, cx),
         }
     }
@@ -177,6 +179,25 @@ impl Desktop {
                 ))
             })
             .child(self.buddy_setting(cx))
+    }
+    fn zoom_card(&self, cx: &Cx) -> Div {
+        let key = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+        let step = |id: &'static str, title: &'static str, f: fn(&mut State)| {
+            action(cx, id, face(title).w(px(32.)).px(px(0.)).justify_center().measure(id, cx), f)
+        };
+        pages::card().child(
+            row()
+                .gap(px(8.))
+                .px(px(20.))
+                .py(px(12.))
+                .child(pages::line_text(
+                    "Zoom",
+                    format!("{key} with + or - on any page, {key} with 0 for the normal size"),
+                ))
+                .child(step("zoom-out", "-", State::zoom_out))
+                .child(label(format!("{}%", self.s.shown_zoom().0), 14., INK).w(px(48.)).text_center().flex_none())
+                .child(step("zoom-in", "+", State::zoom_in)),
+        )
     }
     pub(super) fn storage_page(&self, cx: &Cx) -> Div {
         let s = &self.s;
@@ -603,7 +624,7 @@ fn support(cx: &Cx) -> Div {
                 icon(symbol)
                     .size(px(18.))
                     .mb(px(8.))
-                    .text_color(rgb(0x5f6268))
+                    .text_color(rgb(0x6c6f76))
                     .group_hover(symbol, |d| d.text_color(rgb(ACCENT))),
             )
             .child(pages::line_name(title))

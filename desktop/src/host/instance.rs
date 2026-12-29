@@ -16,8 +16,9 @@ use std::{
 const LOCK: &str = "instance.lock";
 /// Where the open app says how to reach it. Separate from the lock: Windows refuses reads of a locked file.
 const INFO: &str = "instance.json";
-/// How long a start waits for an app that is closing before it gives up.
-const CLOSING: Duration = Duration::from_secs(30);
+/// How long a start waits for an app that is closing before it gives up: as long as that may take, and a moment more
+/// for handing over an update.
+const CLOSING: Duration = super::process::STOP_LOCAL.saturating_add(Duration::from_secs(5));
 /// How long the open app has to bring its window forward.
 const ANSWER: Duration = Duration::from_secs(2);
 

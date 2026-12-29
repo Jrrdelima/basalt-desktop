@@ -1,10 +1,14 @@
 mod agent_view;
+mod ask_cards;
 mod attachments;
 mod bench_view;
 mod buddy;
 mod caption;
 mod card_view;
+mod cards;
 mod changes_panel;
+mod code;
+mod composer_view;
 mod config_view;
 mod conversation;
 mod dialog;
@@ -15,7 +19,9 @@ mod fit_view;
 #[cfg(any(test, debug_assertions))]
 mod frames;
 mod input;
+mod jobs_view;
 mod kept;
+pub(crate) mod launch;
 #[cfg(target_os = "linux")]
 mod linux_frame;
 mod markdown;
@@ -28,18 +34,25 @@ mod panels;
 mod picker_view;
 #[cfg(target_os = "macos")]
 mod preview;
+mod queue_view;
 mod replies;
 mod rows;
+mod select;
 mod settings_view;
 mod share_view;
 mod shell;
 mod sidebar;
 mod start_view;
+mod step_row;
 mod steps;
 mod streaming;
 mod transcript;
 mod uninstall_view;
 mod welcome;
+mod work_view;
+mod wrapped;
+mod writing_view;
+mod zoom;
 use basalt_desktop::{
     onboarding::{ASK, CODES},
     picker::PickerRow,
@@ -49,7 +62,8 @@ use dialog::*;
 use gpui::{prelude::*, *};
 use input::{Input, InputEvent};
 use serde_json::{Value as V, json};
-use std::{borrow::Cow, collections::HashMap, rc::Rc, sync::Arc, time::Instant};
+use std::{collections::HashMap, rc::Rc, sync::Arc, time::Instant};
+use zoom::{length, px};
 type Cx<'a> = Context<'a, Desktop>;
 pub(crate) struct Desktop {
     #[cfg(target_os = "macos")]
@@ -60,23 +74,33 @@ pub(crate) struct Desktop {
     file_image: file_image::Slot,
     thought_clocks: [replies::ThoughtClock; 2],
     streams: [streaming::Stream; 2],
+    writing: writing_view::Live,
     frame_pending: bool,
     /// Counts the changes of the state, for what is worked out once per change and drawn many times.
     changes: u64,
     tree: kept::Kept<Vec<panels::TreeRow>>,
     log: kept::Kept<engine_view::Log>,
-    diffs: kept::Kept<changes_panel::Diff>,
+    diffs: kept::Kept<code::Diff>,
     model_rows: kept::Kept<Vec<model_list::Place>>,
     picker_rows: kept::Kept<Vec<PickerRow>>,
     model_heights: rows::Heights,
     /// The staged files, the other changed files and the history.
     git_heights: [rows::Heights; 3],
     focus: FocusHandle,
+    /// The question or the plan above the message box.
+    ask_focus: FocusHandle,
     focused_modal: Option<String>,
     /// Where a press on a chat surface landed, by pane; a release that stays
     /// put focuses that pane's composer, one that travelled selects text.
     chat_press: [Option<Point<Pixels>>; 2],
     resize_drag: Option<shell::ResizeDrag>,
+    /// The files an `@` offers.
+    mentions: ScrollHandle,
+    selecting: [select::Selecting; 2],
+    /// A frame is asked for that scrolls while text is selected past the edge.
+    select_scrolls: bool,
+    /// Which conversation the menu of a right click is for, and where it opened.
+    select_menu: Option<(bool, Point<Pixels>)>,
     sidebar_keys: sidebar::Keys,
     pub(crate) transcripts: [ScrollHandle; 2],
     engine_log: ScrollHandle,
@@ -93,6 +117,20 @@ pub(crate) struct Desktop {
     art: Arc<RenderImage>,
     logo: Arc<RenderImage>,
     inputs: HashMap<&'static str, Entity<Input>>,
+}
+/// Whoever closes the window asks this first: commands in the background end with the app.
+struct Closing(WeakEntity<Desktop>);
+impl Global for Closing {}
+fn may_close(window: &mut Window, cx: &mut App) -> bool {
+    let Some(desktop) = cx.try_global::<Closing>().map(|c| c.0.clone()) else { return true };
+    let asked = desktop.update(cx, |ui, cx| {
+        let free = ui.s.may_quit();
+        if !free {
+            ui.sync(window, cx)
+        }
+        free
+    });
+    asked.unwrap_or(true)
 }
 const FIELDS: &[(&str, &str)] = &[
     ("branch-name", "topic"),
@@ -144,6 +182,8 @@ impl Desktop {
                 return ui;
             }
         };
+        cx.set_global(Closing(cx.weak_entity()));
+        window.on_window_should_close(cx, may_close);
         let updates = host.updates.clone();
         let quit = host.quit();
         App::on_app_quit(cx, move |_| {
@@ -224,7 +264,7 @@ impl Desktop {
                     input.align_right();
                 }
                 if key == "settings-draft" {
-                    input.code_editor(settings_view::highlight);
+                    input.code_editor("json");
                     input.set_font_size(13.5);
                     input.set_row_limits(1, 16, 23.);
                 }
@@ -235,6 +275,7 @@ impl Desktop {
                 }
                 if key == "message" {
                     input.set_row_limits(1, 9, 22.5);
+                    input.recalls();
                 }
                 if key == "salty" {
                     input.set_font_size(14.);
@@ -266,6 +307,10 @@ impl Desktop {
                             ui.s.code(i, &value)
                         } else {
                             ui.s.fields.insert(key, value);
+                            if key == "message" {
+                                ui.s.recalled = None;
+                                ui.s.mention_typed(field.read(cx).before_caret().unwrap_or_default());
+                            }
                             if settings_view::is_number(key) {
                                 ui.s.cache.remove(&format!("error-{key}"));
                                 ui.s.cache.insert(format!("typing-{key}"), json!(true));
@@ -285,9 +330,22 @@ impl Desktop {
                                 })
                                 .detach();
                             }
+                            if key == "message" {
+                                let typed = ui.s.draft_typed();
+                                cx.spawn_in(w, async move |this, cx| {
+                                    cx.background_executor().timer(std::time::Duration::from_millis(300)).await;
+                                    let _ = this.update_in(cx, |ui, w, cx| {
+                                        ui.s.keep_draft_if(typed);
+                                        if !ui.s.outbox.is_empty() {
+                                            ui.sync(w, cx)
+                                        }
+                                    });
+                                })
+                                .detach();
+                            }
                             if let Some(buddy) = ui.buddy.as_ref().filter(|_| matches!(key, "message" | "salty")) {
                                 let caret = field.read(cx).caret_x();
-                                buddy.update(cx, |b, cx| b.typed(key == "salty", caret, w.scale_factor(), cx));
+                                buddy.update(cx, |b, cx| b.typed(key == "salty", caret, zoom::density(w), cx));
                             }
                             if key == "filter" {
                                 ui.s.reset_filter_cursor();
@@ -296,6 +354,23 @@ impl Desktop {
                                 ui.s.find_chats()
                             }
                         }
+                    }
+                    InputEvent::Moved => ui.s.mention_typed(field.read(cx).before_caret().unwrap_or_default()),
+                    InputEvent::Pick => return ui.pick_mention(ui.s.mention.pick, w, cx),
+                    InputEvent::Recall { older } => {
+                        if let Some(value) = ui.s.recall(*older) {
+                            ui.s.fields.insert(key, value.clone());
+                            field.update(cx, |input, cx| input.show_recalled(value, cx));
+                        }
+                    }
+                    InputEvent::LongPaste(value) => ui.s.paste_long(value.clone()),
+                    InputEvent::UndoPaste => {
+                        let back = ui.s.unpaste();
+                        field.update(cx, |input, cx| match back {
+                            Some(value) => input.insert(&value, cx),
+                            None => input.history(false, cx),
+                        });
+                        ui.took_text(key, cx);
                     }
                     InputEvent::Submit if settings_view::is_number(key) => ui.s.commit_setting(key),
                     InputEvent::Escape if settings_view::is_number(key) => {
@@ -320,6 +395,7 @@ impl Desktop {
                         "config" => ui.s.check_config(),
                         _ => ui.s.advance(),
                     },
+                    InputEvent::Escape if key == "message" && ui.s.mention_open() => ui.s.close_mention(),
                     InputEvent::Escape if key == "edit-message" || key == "edit-salty" => {
                         ui.s.cancel_edit(key == "edit-salty")
                     }
@@ -327,6 +403,10 @@ impl Desktop {
                         ui.s.stop(key == "salty")
                     }
                     InputEvent::Escape => ui.back(),
+                    InputEvent::Navigate(down) if key == "message" => {
+                        ui.s.mention_step(*down);
+                        ui.mentions.scroll_to_item(ui.s.mention.pick);
+                    }
                     InputEvent::Navigate(down) => {
                         if key == "filter" {
                             ui.s.picker_step(*down);
@@ -340,6 +420,12 @@ impl Desktop {
                             && i > 0
                         {
                             ui.s.focus = Some(CODES[i - 1])
+                        }
+                    }
+                    InputEvent::Tab(true) if key == "message" => ui.s.next_mode(),
+                    InputEvent::Tab(false) if key == "message" => {
+                        if ui.s.asks() {
+                            ui.ask_focus.focus(w, cx);
                         }
                     }
                     InputEvent::Tab(reverse) if key == "rename" => ui.dialog_tab(*reverse, w, cx),
@@ -374,7 +460,12 @@ impl Desktop {
             }
             inputs.insert(key, field);
         }
+        let ask_focus = cx.focus_handle();
+        cx.on_focus(&ask_focus, window, |ui, _, cx| ui.card_focused(true, cx)).detach();
+        cx.on_blur(&ask_focus, window, |ui, _, cx| ui.card_focused(false, cx)).detach();
         let source = cx.new(Input::source);
+        let s = State::default();
+        let selecting = [select::Selecting::new(cx).with_files(&s, cx), select::Selecting::new(cx)];
         let artwork = |format, bytes: &[u8]| {
             Image::from_bytes(format, bytes.to_vec()).to_image_data(cx.svg_renderer()).expect("embedded artwork")
         };
@@ -385,6 +476,7 @@ impl Desktop {
             file_image: Default::default(),
             thought_clocks: Default::default(),
             streams: Default::default(),
+            writing: Default::default(),
             frame_pending: false,
             changes: 0,
             tree: Default::default(),
@@ -395,7 +487,7 @@ impl Desktop {
             model_heights: Default::default(),
             git_heights: Default::default(),
             host: None,
-            s: State::default(),
+            s,
             inputs,
             transcripts: Default::default(),
             engine_log: Default::default(),
@@ -406,9 +498,14 @@ impl Desktop {
             recheck: None,
             settings_clock: None,
             focus,
+            ask_focus,
             focused_modal: None,
             chat_press: [None, None],
             resize_drag: None,
+            mentions: Default::default(),
+            selecting,
+            select_scrolls: false,
+            select_menu: None,
             sidebar_keys: sidebar::Keys::new(cx),
             notifications: Default::default(),
             buddy: None,
@@ -428,13 +525,20 @@ impl Desktop {
         self.frame_pending = false;
         self.changes += 1;
         self.observe_streams(cx);
+        self.begin_work();
         for (index, clock) in self.thought_clocks.iter_mut().enumerate() {
             clock.observe(&mut self.s, index == 1);
         }
-        self.sync_file(w.scale_factor(), w, cx);
+        self.sync_zoom(w);
+        self.sync_file(zoom::density(w), w, cx);
+        self.sync_writing(zoom::density(w), cx);
         self.sync_toast(cx);
         self.inputs["commit"].update(cx, |i, cx| i.placeholder(self.s.commit_hint(), cx));
-        self.inputs["message"].update(cx, |i, cx| i.placeholder(self.s.message_hint(), cx));
+        self.inputs["message"].update(cx, |i, cx| {
+            i.placeholder(self.s.message_hint(), cx);
+            i.set_menu(self.s.mention_open());
+            i.set_long_paste(self.s.long_paste());
+        });
         self.sync_settings_clock(w, cx);
         self.sync_setting_numbers();
         for (&k, e) in &self.inputs {
@@ -459,12 +563,14 @@ impl Desktop {
                             | "bench-confirm"
                             | "bench-failed"
                             | "bench-running"
+                            | "select-menu"
                     )
                 )
             {
                 self.focus.focus(w, cx)
             }
         }
+        self.sync_asking(w, cx);
         if let Some(k) = self.s.focus.take()
             && let Some(e) = self.inputs.get(k)
         {
@@ -517,6 +623,10 @@ impl Desktop {
             cx.quit();
             return;
         }
+        self.send_requests();
+        cx.notify()
+    }
+    fn send_requests(&mut self) {
         if let Some(host) = &self.host {
             for packet in self.s.outbox.drain(..) {
                 if host.requests.try_send(packet).is_err() {
@@ -525,7 +635,6 @@ impl Desktop {
                 }
             }
         }
-        cx.notify()
     }
     fn back(&mut self) {
         use Page::*;
@@ -590,8 +699,23 @@ impl Desktop {
             && !m.alt
             && self.s.page.shell()
             && matches!(self.s.modal.as_deref(), None | Some("chat-options" | "project-options"));
+        // the other key belongs to the system: Windows opens its Magnifier with it
+        let zoom = m.secondary(cx) && m.platform != m.control && !m.alt;
         match e.keystroke.key.as_str() {
-            "q" if e.keystroke.modifiers.platform => cx.quit(),
+            key @ ("=" | "+" | "-" | "_" | "0") if zoom => {
+                match key {
+                    "=" | "+" => self.s.zoom_in(),
+                    "0" => self.s.reset_zoom(),
+                    _ => self.s.zoom_out(),
+                }
+                // macOS sends an unhandled Command-= a second time, as Command-+
+                cx.stop_propagation();
+            }
+            "q" if quits(&m) => {
+                if self.s.may_quit() {
+                    cx.quit()
+                }
+            }
             "k" if shortcut => {
                 self.s.menu = false;
                 self.s.switcher()
@@ -616,11 +740,17 @@ impl Desktop {
             .child(self.inputs[key].clone())
     }
 }
+/// Whether Q with these keys quits: Cmd on a Mac, and Ctrl on Linux, where desktops keep the Super key for themselves.
+fn quits(m: &gpui::Modifiers) -> bool {
+    m.platform || (cfg!(target_os = "linux") && m.control && !m.shift && !m.alt)
+}
 impl Render for Desktop {
     fn render(&mut self, w: &mut Window, cx: &mut Cx) -> impl IntoElement {
         #[cfg(any(test, debug_assertions))]
         let started = Instant::now();
         tally("draws", 1);
+        // a resized window can have room for another zoom
+        self.sync_zoom(w);
         #[cfg(target_os = "macos")]
         self.reconcile_preview();
         if self.s.modal.is_some() && self.s.picks.opening.is_some_and(|t| t.elapsed().as_millis() < 200) {
@@ -648,6 +778,8 @@ impl Render for Desktop {
             // Sidebar drags continue outside their thin handles.
             .on_mouse_move(cx.listener(Self::resize_drag_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::resize_drag_up))
+            .on_action(cx.listener(|ui, _: &input::Copy, _, cx| ui.copy_selected(false, cx)))
+            .on_action(cx.listener(|ui, _: &select::CopyMarkdown, _, cx| ui.copy_selected(true, cx)))
             .child(body)
             .children(linux_edges(w));
         #[cfg(any(test, debug_assertions))]
@@ -730,130 +862,24 @@ fn label(s: impl Into<SharedString>, size: f32, c: u32) -> Div {
 fn card() -> Div {
     row().w_full().justify_between().bg(rgba(0x151a1fd1)).rounded(px(8.)).border_1().border_color(rgb(LINE))
 }
-pub(crate) fn default_window_size() -> Size<Pixels> {
-    size(px(1280.), px(800.))
-}
-fn main_titlebar() -> TitlebarOptions {
-    TitlebarOptions {
-        title: Some("Basalt".into()),
-        // On Windows the transparent title bar also hides the native caption buttons: `caption` draws them.
-        appears_transparent: true,
-        traffic_light_position: Some(point(px(18.), px(20.))),
-    }
-}
-pub(crate) fn run(raises: Option<async_channel::Receiver<basalt_desktop::host::Raise>>) {
-    #[cfg(target_os = "linux")]
-    basalt_desktop::launcher::check_at_startup();
-    launch(default_window_size(), true, move |window, cx| {
-        // a second start of Basalt asks for this window
-        if let Some(raises) = raises {
-            cx.spawn_in(window, async move |_, cx| {
-                while let Ok(raise) = raises.recv().await {
-                    let shown = cx.update(|window, cx| {
-                        cx.activate(true);
-                        window.activate_window();
-                    });
-                    if shown.is_err() {
-                        return;
-                    }
-                    raise.done();
-                }
-            })
-            .detach();
-        }
-        Desktop::new(window, cx)
-    })
-}
-pub(crate) fn launch(
-    dimensions: Size<Pixels>,
-    activate: bool,
-    build: impl FnOnce(&mut Window, &mut Cx) -> Desktop + 'static,
-) {
-    gpui_platform::application().with_assets(Icons).run(move |cx: &mut App| {
-        input::bindings(cx);
-        cx.set_cursor_hide_mode(CursorHideMode::Never);
-        // Colour-fringed (subpixel) text is the default on Windows and Linux; Basalt is drawn in greyscale everywhere.
-        cx.set_text_rendering_mode(TextRenderingMode::Grayscale);
-
-        cx.text_system()
-            .add_fonts(vec![
-                Cow::Borrowed(include_bytes!("../../assets/geist.ttf")),
-                Cow::Borrowed(include_bytes!("../../assets/geist-mono.ttf")),
-                Cow::Borrowed(include_bytes!("../../assets/display.ttf")),
-                Cow::Borrowed(include_bytes!("../../assets/medium.ttf")),
-                Cow::Borrowed(include_bytes!("../../assets/semibold.ttf")),
-            ])
-            .expect("Embedded Geist fonts");
-
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
-                cx.quit()
-            }
-        })
-        .detach();
-        let bounds = Bounds::centered(None, dimensions, cx);
-        let window = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(960.), px(640.))),
-                titlebar: Some(main_titlebar()),
-                // Battery saving modes would otherwise halve the frame rate; the display's own rate is the limit.
-                low_power_frame_interval: None,
-                // Compositors draw the frame where they can; GPUI reports a client frame where they cannot (GNOME).
-                #[cfg(target_os = "linux")]
-                window_decorations: Some(WindowDecorations::Server),
-                // The Wayland app_id and X11 WM_CLASS, which docks match to com.basaltllm.desktop.desktop for the
-                // name and icon. It is the macOS bundle identifier too.
-                #[cfg(target_os = "linux")]
-                app_id: Some("com.basaltllm.desktop".into()),
-                ..Default::default()
-            },
-            |window, cx| {
-                let desktop = cx.new(|cx| build(window, cx));
-                cx.new(|cx| buddy::Root::new(desktop, window, cx))
-            },
-        );
-        cx.spawn(async move |cx| {
-            if let Err(e) = window.await {
-                eprintln!("{}", no_window(&e.to_string()));
-                std::process::exit(1);
-            }
-            if activate {
-                cx.update(|cx| cx.activate(true));
-            }
-        })
-        .detach();
-    });
-}
-/// What the person reads when Basalt cannot open its window, which is nearly always a session without a screen
-/// (SSH without a display, a service, a container). The cause follows in brackets.
-fn no_window(cause: &str) -> String {
-    format!(
-        "Basalt needs a graphical desktop to open its window, and this session has none. Start it from the \
-         desktop of the computer, not from a remote shell or a service. ({cause})"
-    )
-}
-struct Icons;
-impl AssetSource for Icons {
-    fn list(&self, _: &str) -> anyhow::Result<Vec<SharedString>> {
-        Ok(vec![])
-    }
-    fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
-        let data: Option<&'static str> = include!(concat!(env!("OUT_DIR"), "/icons.rs"));
-        Ok(data.map(|s| Cow::Borrowed(s.as_bytes())))
+#[cfg(test)]
+mod quit_tests {
+    #[test]
+    fn ctrl_q_quits_on_linux_and_cmd_q_on_a_mac() {
+        use gpui::Modifiers;
+        let linux = cfg!(target_os = "linux");
+        assert!(super::quits(&Modifiers { platform: true, ..Default::default() }));
+        assert_eq!(super::quits(&Modifiers { control: true, ..Default::default() }), linux);
+        assert!(!super::quits(&Modifiers { control: true, shift: true, ..Default::default() }));
+        assert!(!super::quits(&Modifiers::default()));
     }
 }
 #[cfg(test)]
-mod no_window_tests {
-    #[test]
-    fn a_missing_screen_is_explained_and_keeps_the_cause() {
-        let text = super::no_window("cannot open windows while headless");
-        assert!(text.starts_with("Basalt needs a graphical desktop"), "{text}");
-        assert!(text.ends_with("(cannot open windows while headless)"), "{text}");
-    }
-}
+mod asking_tests;
 #[cfg(test)]
 mod caption_tests;
+#[cfg(test)]
+mod composer_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod linux_frame_tests;
 #[cfg(test)]
@@ -871,3 +897,9 @@ mod sidebar_tests;
 mod stream_tests;
 #[cfg(test)]
 mod window_tests;
+#[cfg(test)]
+mod work_tests;
+#[cfg(test)]
+mod writing_tests;
+#[cfg(test)]
+mod zoom_tests;

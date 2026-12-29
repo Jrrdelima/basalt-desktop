@@ -1,7 +1,10 @@
 use super::{CODES, Desktop, Page, V, input, json};
 use gpui::{Entity, TestAppContext, VisualTestContext};
 pub(super) fn window(cx: &mut TestAppContext, page: Page) -> (Entity<Desktop>, &mut VisualTestContext) {
-    cx.update(input::bindings);
+    cx.update(|cx| {
+        input::bindings(cx);
+        super::select::bindings(cx)
+    });
     let (view, cx) = cx.add_window_view(|w, cx| {
         let mut ui = Desktop::build(w, cx);
         ui.s.go(page);
@@ -68,6 +71,17 @@ fn render_every_route(cx: &mut TestAppContext) {
         });
         cx.run_until_parked();
     }
+}
+#[gpui::test]
+fn a_start_beside_a_basalt_that_does_not_answer_only_closes(cx: &mut TestAppContext) {
+    let (view, cx) = window(cx, Page::StillOpen);
+    cx.simulate_keystrokes("escape enter");
+    cx.update(|_, app| {
+        let s = &view.read(app).s;
+        assert_eq!(s.page, Page::StillOpen);
+        assert!(s.outbox.is_empty());
+    });
+    assert!(cx.debug_bounds("still-open-close").is_some());
 }
 #[gpui::test]
 fn back_from_pairing_keeps_the_address(cx: &mut TestAppContext) {
@@ -238,6 +252,173 @@ fn clicking_a_turn_button_does_not_focus_the_composer(cx: &mut TestAppContext) {
     cx.simulate_mouse_up(position, MouseButton::Left, Default::default());
     cx.run_until_parked();
     cx.update(|w, app| assert!(!view.read(app).inputs["message"].read(app).focus_handle(app).is_focused(w)));
+}
+
+#[gpui::test]
+fn switching_chats_keeps_the_old_chat_until_the_reply_lands(cx: &mut TestAppContext) {
+    let (view, cx) = window(cx, Page::Chat);
+    cx.update(|w, app| {
+        view.update(app, |ui, cx| {
+            ui.s.chat.id = "old".into();
+            ui.s.chat.folder = json!({"id":"f","path":"/work/demo","name":"demo"});
+            ui.s.chat.turns =
+                vec![json!({"role":"user","content":"first"}), json!({"role":"assistant","content":"answer"})];
+            ui.sync(w, cx)
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|w, app| {
+        view.update(app, |ui, cx| {
+            ui.s.open_chat("new".into());
+            ui.sync(w, cx)
+        })
+    });
+    cx.run_until_parked();
+    // The fetch is still in flight: the old chat stays, the empty picker does not flash.
+    cx.update(|_, app| {
+        let s = &view.read(app).s;
+        assert_eq!(s.chat.id, "old");
+        assert_eq!(s.chat.turns.len(), 2);
+        assert!(s.outbox.iter().any(|r| r["args"][1] == "/a/v1/chats/new"));
+    });
+    assert!(cx.debug_bounds("chat-stack").is_some());
+    assert!(cx.debug_bounds("pick-title").is_none());
+    cx.update(|w, app| {
+        view.update(app, |ui, cx| {
+            let req = ui.s.outbox.iter().find(|r| r["args"][1] == "/a/v1/chats/new").cloned().unwrap();
+            ui.s.receive(json!({"id":req["id"],"reply":{"ok":true,"value":{"id":"new","title":"Second","folder":{"id":"f","path":"/work/demo","name":"demo"},"turns":[{"role":"user","content":"next"}]}}}));
+            ui.sync(w, cx)
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let s = &view.read(app).s;
+        assert_eq!(s.chat.id, "new");
+        assert_eq!(s.chat.turns.len(), 1);
+        assert_eq!(s.focus, None);
+    });
+    assert!(cx.debug_bounds("chat-stack").is_some());
+}
+
+#[gpui::test]
+fn switching_from_another_page_stays_until_the_reply_lands(cx: &mut TestAppContext) {
+    // From Models or Engine the page must not flip to Chat (rendering the
+    // stale or empty conversation) before the fetch resolves.
+    let (view, cx) = window(cx, Page::Models);
+    cx.update(|w, app| {
+        view.update(app, |ui, cx| {
+            ui.s.chat.id = "old".into();
+            ui.s.chat.turns = vec![json!({"role":"user","content":"first"})];
+            ui.sync(w, cx)
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|w, app| {
+        view.update(app, |ui, cx| {
+            ui.s.open_chat("new".into());
+            ui.sync(w, cx)
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let s = &view.read(app).s;
+        assert_eq!(s.page, Page::Models);
+        assert_eq!(s.chat.id, "old");
+    });
+    assert!(cx.debug_bounds("chat-stack").is_none());
+    cx.update(|w, app| {
+        view.update(app, |ui, cx| {
+            let req = ui.s.outbox.iter().find(|r| r["args"][1] == "/a/v1/chats/new").cloned().unwrap();
+            ui.s.receive(json!({"id":req["id"],"reply":{"ok":true,"value":{"id":"new","turns":[{"role":"user","content":"next"}]}}}));
+            ui.sync(w, cx)
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let s = &view.read(app).s;
+        assert_eq!(s.page, Page::Chat);
+        assert_eq!(s.chat.id, "new");
+    });
+    assert!(cx.debug_bounds("chat-stack").is_some());
+}
+
+#[gpui::test]
+fn switching_from_a_fresh_chat_keeps_the_picker_until_the_reply_lands(cx: &mut TestAppContext) {
+    // A chat with no turns has nothing to keep on screen; the picker stays
+    // put while the fetch runs instead of collapsing to an empty transcript.
+    let (view, cx) = window(cx, Page::Chat);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("pick-title").is_some());
+    cx.update(|w, app| {
+        view.update(app, |ui, cx| {
+            ui.s.open_chat("new".into());
+            ui.sync(w, cx)
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let s = &view.read(app).s;
+        assert!(s.chat.id.is_empty());
+        assert!(s.chat.turns.is_empty());
+    });
+    assert!(cx.debug_bounds("pick-title").is_some());
+    assert!(cx.debug_bounds("chat-stack").is_none());
+    cx.update(|w, app| {
+        view.update(app, |ui, cx| {
+            let req = ui.s.outbox.iter().find(|r| r["args"][1] == "/a/v1/chats/new").cloned().unwrap();
+            ui.s.receive(json!({"id":req["id"],"reply":{"ok":true,"value":{"id":"new","turns":[{"role":"user","content":"next"}]}}}));
+            ui.sync(w, cx)
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let s = &view.read(app).s;
+        assert_eq!(s.chat.id, "new");
+    });
+    assert!(cx.debug_bounds("chat-stack").is_some());
+    assert!(cx.debug_bounds("pick-title").is_none());
+}
+
+#[gpui::test]
+fn a_stale_chat_reply_does_not_replace_the_newer_switch(cx: &mut TestAppContext) {
+    let (view, cx) = window(cx, Page::Chat);
+    cx.update(|w, app| {
+        view.update(app, |ui, cx| {
+            ui.s.chat.id = "old".into();
+            ui.s.chat.turns = vec![json!({"role":"user","content":"first"})];
+            ui.s.open_chat("first".into());
+            ui.s.open_chat("second".into());
+            ui.sync(w, cx)
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|w, app| {
+        view.update(app, |ui, cx| {
+            // The reply for the first switch arrives after the second was made.
+            let req = ui.s.outbox.iter().find(|r| r["args"][1] == "/a/v1/chats/first").cloned().unwrap();
+            ui.s.receive(json!({"id":req["id"],"reply":{"ok":true,"value":{"id":"first","turns":[{"role":"user","content":"stale"}]}}}));
+            ui.sync(w, cx)
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let s = &view.read(app).s;
+        assert_eq!(s.chat.id, "old");
+        assert_eq!(s.chat.turns.len(), 1);
+    });
+    cx.update(|w, app| {
+        view.update(app, |ui, cx| {
+            let req = ui.s.outbox.iter().find(|r| r["args"][1] == "/a/v1/chats/second").cloned().unwrap();
+            ui.s.receive(json!({"id":req["id"],"reply":{"ok":true,"value":{"id":"second","turns":[{"role":"user","content":"fresh"}]}}}));
+            ui.sync(w, cx)
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let s = &view.read(app).s;
+        assert_eq!(s.chat.id, "second");
+        assert_eq!(s.chat.turns[0]["content"], "fresh");
+    });
 }
 
 #[gpui::test]
@@ -454,10 +635,13 @@ fn spinner_is_centered_in_its_row(cx: &mut TestAppContext) {
         })
     });
     cx.run_until_parked();
-    // Collapsed: only the header spinner is drawn, centered in its row.
-    let spinner = cx.debug_bounds("spinner").unwrap();
-    let header = cx.debug_bounds("activity-header").unwrap();
-    assert!((spinner.center().y - header.center().y).abs() < px(0.5), "{spinner:?} vs {header:?}");
+    // Only the line that tells what it does has a spinner, closed and open.
+    let centered = |cx: &mut gpui::VisualTestContext| {
+        let spinner = cx.debug_bounds("spinner").unwrap();
+        let line = cx.debug_bounds("work-status").unwrap();
+        assert!((spinner.center().y - line.center().y).abs() < px(0.5), "{spinner:?} vs {line:?}");
+    };
+    centered(cx);
     cx.update(|w, app| {
         view.update(app, |ui, cx| {
             ui.s.cache.insert("work/false/c/1".into(), json!(true));
@@ -465,10 +649,7 @@ fn spinner_is_centered_in_its_row(cx: &mut TestAppContext) {
         })
     });
     cx.run_until_parked();
-    // Open: the tool row's spinner is drawn last and must center in its row.
-    let spinner = cx.debug_bounds("spinner").unwrap();
-    let step = cx.debug_bounds("activity-step").unwrap();
-    assert!((spinner.center().y - step.center().y).abs() < px(0.5), "{spinner:?} vs {step:?}");
+    centered(cx);
 }
 
 #[gpui::test]
@@ -859,7 +1040,7 @@ fn open_model_menu(view: &Entity<Desktop>, cx: &mut VisualTestContext, models: s
             ui.s.server = json!({"state":"running"});
             ui.s.frame = json!({ "models": models });
             ui.s.pick_model(pick);
-            ui.s.modal = Some("plus".into());
+            ui.s.modal = Some("model".into());
             ui.sync(w, cx)
         })
     });
@@ -874,17 +1055,13 @@ fn model_menu_icons_and_names_share_one_centre_line(cx: &mut TestAppContext) {
         {"id":"gemma","status":{"value":"unloaded"}}
     ]);
     open_model_menu(&view, cx, models, "Qwen4-35B-A3B");
-    let rows = [
-        ("pick-model-0-icon", "pick-model-0-name"),
-        ("pick-model-1-icon", "pick-model-1-name"),
-        ("attach-icon", "attach-name"),
-        ("agent-settings-icon", "agent-settings-name"),
-    ]
-    .map(|(icon, name)| (cx.debug_bounds(icon).unwrap(), cx.debug_bounds(name).unwrap()));
+    // The model rows now live in the model dropdown, not the + menu.
+    let rows = [("pick-model-0-icon", "pick-model-0-name"), ("pick-model-1-icon", "pick-model-1-name")]
+        .map(|(icon, name)| (cx.debug_bounds(icon).unwrap(), cx.debug_bounds(name).unwrap()));
     let (first_icon, first_name) = rows[0];
     for (icon, name) in rows {
         assert_eq!(icon.size, gpui::size(gpui::px(17.), gpui::px(17.)), "one icon box");
-        assert_eq!(icon.center().x, first_icon.center().x, "check, cube, clip and sliders share one column");
+        assert_eq!(icon.center().x, first_icon.center().x, "check, cube share one column");
         assert!((icon.center().y - name.center().y).abs() <= gpui::px(0.5), "icon {icon:?} and text {name:?}");
         assert_eq!(name.left(), first_name.left(), "names start in one column");
     }
@@ -898,6 +1075,121 @@ fn model_menu_icons_and_names_share_one_centre_line(cx: &mut TestAppContext) {
     let menu = cx.debug_bounds("composer-menu").unwrap();
     assert_eq!(menu.right() - state.right(), first_icon.left() - menu.left());
     assert_eq!(menu.size.width, gpui::px(270.), "short names keep the narrow menu");
+}
+
+#[gpui::test]
+fn model_button_stands_beside_send_and_names_the_current_model(cx: &mut TestAppContext) {
+    let (view, cx) = window(cx, Page::Chat);
+    let models = json!([
+        {"id":"Qwen4-35B-A3B","status":{"value":"loaded"}},
+        {"id":"gemma","status":{"value":"unloaded"}}
+    ]);
+    cx.update(|w, app| {
+        view.update(app, |ui, cx| {
+            ui.s.server = json!({"state":"running"});
+            ui.s.frame = json!({ "models": models });
+            ui.s.pick_model("Qwen4-35B-A3B");
+            ui.sync(w, cx)
+        })
+    });
+    cx.run_until_parked();
+    let plus = cx.debug_bounds("menu-plus").unwrap();
+    let model = cx.debug_bounds("menu-model").unwrap();
+    let send = cx.debug_bounds("send").unwrap();
+    assert_eq!(model.right() + gpui::px(10.), send.left(), "the model stands beside the send button");
+    assert_eq!(model.size.height, plus.size.height, "one row tall, like the others");
+    // The trigger names the current model: it is wider than for a short-named model.
+    cx.update(|w, app| {
+        view.update(app, |ui, cx| {
+            ui.s.pick_model("gemma");
+            ui.sync(w, cx)
+        })
+    });
+    cx.run_until_parked();
+    let short = cx.debug_bounds("menu-model").unwrap().size.width;
+    assert!(model.size.width > short, "the trigger names the current model");
+    cx.update(|w, app| {
+        view.update(app, |ui, cx| {
+            ui.s.pick_model("Qwen4-35B-A3B");
+            ui.sync(w, cx)
+        })
+    });
+    cx.run_until_parked();
+    // Clicking the trigger opens the model list, not the + menu.
+    cx.simulate_click(model.center(), Default::default());
+    cx.run_until_parked();
+    cx.update(|_, app| assert_eq!(view.read(app).s.modal.as_deref(), Some("model")));
+    assert!(cx.debug_bounds("pick-model-0-name").is_some());
+    let menu = cx.debug_bounds("composer-menu").unwrap();
+    assert_eq!(menu.right(), model.right(), "the menu ends where its button ends");
+    assert!(menu.bottom() <= model.top());
+    // The + menu no longer carries the models.
+    cx.update(|w, app| {
+        view.update(app, |ui, cx| {
+            ui.s.modal = Some("plus".into());
+            ui.sync(w, cx)
+        })
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("pick-model-0-name").is_none());
+    assert!(cx.debug_bounds("attach-name").is_some());
+    // With one model there is nothing to choose.
+    cx.update(|w, app| {
+        view.update(app, |ui, cx| {
+            ui.s.modal = None;
+            ui.s.frame = json!({"models":[{"id":"gemma","status":{"value":"loaded"}}]});
+            ui.sync(w, cx)
+        })
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("menu-model").is_none());
+}
+
+#[gpui::test]
+fn beside_the_model_the_row_never_wraps_or_overlaps(cx: &mut TestAppContext) {
+    use super::Panel;
+    let (view, cx) = window(cx, Page::Chat);
+    let reasoning = json!({"default_effort":"xhigh","supported_efforts":["xhigh","none"]});
+    let long = "A-very-long-model-name-with-its-size-and-its-format-NVFP4";
+    for (width, panel) in [(1280., Panel::Closed), (1280., Panel::Files), (1101., Panel::Files), (960., Panel::Files)] {
+        for (id, empty) in [("qwen4", true), ("qwen4", false), (long, true), (long, false)] {
+            cx.update(|w, app| {
+                view.update(app, |ui, cx| {
+                    let s = &mut ui.s;
+                    s.panel = panel;
+                    s.server = json!({"state":"running"});
+                    s.frame = json!({"engine":{"max_context":32768},"models":[
+                        {"id":id,"status":{"value":"loaded"},"reasoning":reasoning},{"id":"gemma","status":{"value":"unloaded"}}]});
+                    s.cache.insert("/a/v1/hello".into(), json!({"summarize_at":0.7}));
+                    s.chat.folder = json!({"id":"f","path":"/work/demo","name":"a-project-with-a-long-name"});
+                    s.chat.turns = if empty { vec![] } else {
+                        vec![json!({"role":"user","content":"q"}),
+                            json!({"role":"assistant","content":"a","usage":{"prompt":6202,"completion":20}})]
+                    };
+                    s.pick_model(id);
+                    ui.sync(w, cx)
+                })
+            });
+            cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(640.)));
+            cx.run_until_parked();
+            let at = format!("window {width}, {id}, empty {empty}");
+            let field = cx.debug_bounds("chat-composer").unwrap();
+            let mut row = ["menu-plus", "menu-project-menu", "menu-mode", "menu-think", "menu-model", "send"]
+                .into_iter()
+                .filter_map(|name| cx.debug_bounds(name))
+                .collect::<Vec<_>>();
+            assert_eq!(row.len(), if empty { 6 } else { 5 }, "{at}");
+            assert!(row[row.len() - 2].size.width >= gpui::px(50.), "{at}: the model's name has no room: {row:?}");
+            row.windows(2).for_each(|pair| {
+                assert!(pair[0].right() <= pair[1].left(), "{at}: {row:?}");
+                assert_eq!(pair[0].center().y, pair[1].center().y, "{at}: {row:?}");
+            });
+            assert!(
+                row.remove(0).left() >= field.left() && row.last().unwrap().right() <= field.right(),
+                "{at}: {row:?}"
+            );
+        }
+    }
 }
 
 #[gpui::test]
@@ -1354,7 +1646,7 @@ fn dragging_the_sidebars_resizes_and_keeps_the_composer_inside_its_box(cx: &mut 
     let send = cx.debug_bounds("send").unwrap();
     assert!(send.left() >= composer.left() && send.right() <= composer.right(), "send {send:?} outside {composer:?}");
     assert!(send.top() >= composer.top() && send.bottom() <= composer.bottom());
-    let minimum = cx.update(|_, app| view.update(app, |ui, cx| super::conversation::composer_min_width(&ui.s, cx)));
+    let minimum = cx.update(|_, app| view.update(app, |ui, cx| super::composer_view::composer_min_width(&ui.s, cx)));
     // The measured box is the inner one, inside the composer's 28px insets.
     assert!(
         composer.size.width >= px(minimum - 2. * 28.),
@@ -1395,10 +1687,10 @@ fn replay_salty(cx: &mut TestAppContext) {
                             }
                             "#drawer [data-ask]" => {
                                 assert_eq!(
-                                    ui.s.salty.queued.as_ref().unwrap()["text"],
+                                    ui.s.sending[&(true, ui.s.salty.generation)][0]["text"],
                                     fixture["exchange"][0]["content"]
                                 );
-                                ui.s.salty.queued = None;
+                                ui.s.sending.clear();
                                 ui.s.salty.id = "salty".into();
                             }
                             "#drawer textarea" => assert!(ui.inputs["salty"].read(cx).focus_handle(cx).is_focused(w)),
@@ -1728,4 +2020,31 @@ fn a_blocked_local_pc_can_still_pair_by_address_code_and_ssh() {
     assert_eq!(s.outbox.last().unwrap()["channel"], "machines:select");
     answer(&mut s, V::Null);
     assert_eq!(s.machine["id"], "ssh");
+}
+
+/// What is typed is given to the Agent once the typing pauses, not at every key.
+#[gpui::test]
+fn a_pause_in_the_typing_keeps_the_draft(cx: &mut TestAppContext) {
+    let (view, cx) = window(cx, Page::Chat);
+    cx.update(|w, app| {
+        view.update(app, |ui, cx| {
+            ui.s.chat.id = "c".into();
+            ui.s.chat.folder = json!({"id":"f"});
+            ui.s.focus = Some("message");
+            ui.sync(w, cx);
+        })
+    });
+    cx.run_until_parked();
+    let asked = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| {
+            let sent = view.read(app).s.outbox.iter().filter(|r| r["args"][0] == "PUT");
+            sent.map(|r| r["args"][2]["text"].clone()).collect::<Vec<_>>()
+        })
+    };
+    cx.simulate_keystrokes("h a l");
+    assert!(asked(cx).is_empty());
+    cx.simulate_keystrokes("f");
+    cx.executor().advance_clock(std::time::Duration::from_millis(400));
+    cx.run_until_parked();
+    assert_eq!(asked(cx), [json!("half")]);
 }

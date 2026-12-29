@@ -1,6 +1,6 @@
 //! Shared value menus for settings fields and compact inline preferences.
 use super::{shell::*, *};
-pub(super) const DIM: u32 = 0x74777e;
+pub(super) const DIM: u32 = 0x84878e;
 pub(super) const FIELD: u32 = 0x1e1f23;
 pub(super) fn word(value: impl Into<SharedString>, size: f32, color: u32) -> Div {
     label(value, size, color).line_height(px(size * 1.55))

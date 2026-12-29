@@ -2,7 +2,7 @@
 //! one button that downloads the selected version or makes it the model's. The approved design is
 //! ~/agent/brand/prototypes/proto-quantpicker.
 use super::{
-    model_list::{READS_SSD, SPILL, experts_line, fit_description},
+    model_list::{GPU_IN_USE, READS_SSD, SPILL, experts_line, fit_description},
     panels::file_size,
     settings_view::model_disk,
     shell::*,
@@ -14,8 +14,8 @@ use basalt_desktop::{
 };
 
 const INK: u32 = 0xe9eaec;
-const DIM: u32 = 0x74777e;
-const ICON: u32 = 0x5f6268;
+const DIM: u32 = 0x84878e;
+const ICON: u32 = 0x6c6f76;
 const CARD2: u32 = 0x1e1f23;
 
 /// A plan in the Models list's words, and where its experts past the cards are.
@@ -24,6 +24,7 @@ fn fit_words(plan: &V) -> (String, u32, Option<String>) {
     let word = match color {
         GREEN if title.starts_with("Fits across ") => "Across GPUs".to_owned(),
         GREEN => "Fits on GPU".to_owned(),
+        WARN if word == GPU_IN_USE => word,
         WARN if restart_warning(plan).is_none() => "Experts in RAM".to_owned(),
         SPILL => READS_SSD.to_owned(),
         RED => "Too large".to_owned(),

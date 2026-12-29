@@ -18,6 +18,9 @@ pub fn command(path: impl AsRef<std::ffi::OsStr>) -> Command {
 pub fn service(path: impl AsRef<std::ffi::OsStr>, profile: &Path) -> Command {
     let mut c = command(path);
     c.current_dir(profile);
+    // a Manager asks GitHub for the engine versions as it starts, and GitHub counts requests per network
+    #[cfg(test)]
+    c.env("HTTPS_PROXY", "http://127.0.0.1:9").env("NO_PROXY", "127.0.0.1,localhost");
     c
 }
 /// Tie `child` to this app's lifetime: the OS ends it when the app exits, also when the app is killed or crashes.
@@ -78,6 +81,12 @@ pub async fn asset(profile: &Path, kind: &str, target: &str) -> Result<PathBuf> 
     let dir = profile.to_owned();
     tokio::task::spawn_blocking(move || bin.extract(&dir)).await?
 }
+/// How long closing waits for the Agent to end, for the local Manager to stop its engine, and for that Manager to end.
+const AGENT_END: Duration = Duration::from_secs(8);
+const ENGINE_STOP: Duration = Duration::from_secs(40);
+const MANAGER_END: Duration = Duration::from_secs(10);
+/// The longest [`Host::stop_local`] waits for them.
+pub(super) const STOP_LOCAL: Duration = AGENT_END.saturating_add(ENGINE_STOP).saturating_add(MANAGER_END);
 /// This computer's Manager as the app starts it: the port it answers on and the options before its command.
 pub struct LocalManager {
     pub port: u16,
@@ -87,6 +96,12 @@ impl Default for LocalManager {
     fn default() -> Self {
         Self { port: 7443, options: Vec::new() }
     }
+}
+/// Why the Manager ended, if its log says so.
+fn last_error(log: &Path) -> Option<String> {
+    let text = std::fs::read(log).ok()?;
+    let text = String::from_utf8_lossy(&text);
+    text.lines().rev().find_map(|l| l.strip_prefix("basalt-manager: error: ")).map(str::to_owned)
 }
 pub struct Agent {
     pub(super) child: Child,
@@ -129,7 +144,9 @@ impl Host {
                 })
                 .await
                 .context("Agent startup timed out.")??;
-                let token = tokio::fs::read_to_string(text(&hello["token_file"])).await?.trim().to_owned();
+                let file = text(&hello["token_file"]);
+                let token = tokio::fs::read_to_string(file).await.with_context(|| format!("Could not read {file}."))?;
+                let token = token.trim().to_owned();
                 ensure!(!token.is_empty(), "The Agent did not supply a token.");
                 *slot =
                     Some(Agent { child, port: port(&hello["agent_port"])?, token, client: transport::http().build()? });
@@ -176,6 +193,7 @@ impl Host {
         let mut slot = self.local.lock().await;
         let bin = asset(&self.profile, "manager", LOCAL).await?;
         let port = self.local_manager.port;
+        let log = self.profile.join("manager.log");
         let probe = Remote::new(json!({"host":"127.0.0.1","port":port}))?;
         let running = || async {
             matches!(
@@ -190,13 +208,21 @@ impl Host {
                 *slot = None;
             }
             if slot.is_none() {
-                let child = service(&bin, &self.profile).args(&self.local_manager.options).arg("serve").spawn()?;
+                let mut manager = service(&bin, &self.profile);
+                // A file, not a pipe: the Manager may outlive this app, and writing to a closed pipe would end it.
+                if let Ok(file) = std::fs::File::create(&log) {
+                    manager.stderr(file);
+                }
+                let child = manager.args(&self.local_manager.options).arg("serve").spawn()?;
                 bind(&child);
                 *slot = Some(child);
             }
             for _ in 0..100 {
                 if let Some(status) = slot.as_mut().unwrap().try_wait()? {
                     *slot = None;
+                    if let Some(why) = last_error(&log) {
+                        bail!("The local Manager stopped. {why}")
+                    }
                     bail!("The local Manager stopped ({status}).")
                 }
                 if running().await {
@@ -213,7 +239,7 @@ impl Host {
     pub async fn stop_agent(&self) {
         if let Some(mut a) = self.agent.lock().await.take() {
             drop(a.child.stdin.take());
-            if tokio::time::timeout(Duration::from_secs(8), a.child.wait()).await.is_err() {
+            if tokio::time::timeout(AGENT_END, a.child.wait()).await.is_err() {
                 let _ = a.child.kill().await;
             }
         }
@@ -259,7 +285,7 @@ impl Host {
         for (_, ep) in &ids {
             let asked = async {
                 let remote = Remote::new(ep.clone())?;
-                tokio::time::timeout(Duration::from_secs(40), remote.call("POST", "/m/v1/shutdown", &V::Null))
+                tokio::time::timeout(ENGINE_STOP, remote.call("POST", "/m/v1/shutdown", &V::Null))
                     .await
                     .context("The local Manager did not stop its engine in time.")?
             };
@@ -269,7 +295,7 @@ impl Host {
         }
         let child = self.local.lock().await.take();
         if let Some(mut c) = child {
-            if tokio::time::timeout(Duration::from_secs(10), c.wait()).await.is_err() {
+            if tokio::time::timeout(MANAGER_END, c.wait()).await.is_err() {
                 let _ = c.kill().await;
             }
         } else if let Some((_, ep)) = ids.first() {

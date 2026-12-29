@@ -15,28 +15,35 @@ pub(super) struct Stream {
     turn: Option<usize>,
     hold: Option<Task<()>>,
     epoch: u64,
-    layout: Cell<(Size<Pixels>, bool, usize)>,
+    layout: Cell<((f32, f32), bool, usize)>,
+    /// The scroll position in which the reader was last at the end of the chat, as long as he has not left it.
+    end: Cell<Option<Pixels>>,
     len: usize,
     pub(super) replies: RefCell<HashMap<usize, markdown::Parsed>>,
     pub(super) read: kept::Kept<conversation::Read>,
     pub(super) outline: RefCell<transcript::Outline>,
+    /// The changes that are shown in the turns.
+    pub(super) diffs: kept::Kept<code::Diff>,
     /// Where the boxes inside the turns are scrolled to: a turn off screen is not drawn, and would lose it.
     boxes: RefCell<HashMap<String, ScrollHandle>>,
 }
 
 impl Stream {
-    fn observe(&mut self, chat: &Conversation, pane: usize, cx: &mut Cx) {
+    fn observe(&mut self, chat: &Conversation, pane: usize, selecting: &select::Selecting, cx: &mut Cx) {
         if self.chat != chat.id || self.generation != chat.generation {
             self.chat.clone_from(&chat.id);
             self.generation = chat.generation;
             self.turn = None;
             self.hold = None;
+            self.end.set(None);
             self.replies.get_mut().clear();
             self.boxes.get_mut().clear();
+            selecting.clear();
         }
         let len = chat.turns.len();
         if len < self.len {
             self.replies.get_mut().retain(|i, _| *i < len);
+            selecting.keep_turns(len);
         }
         self.len = len;
         let candidate = chat
@@ -74,13 +81,16 @@ impl Stream {
         });
     }
 
-    pub(super) fn follow(&self, handle: &ScrollHandle, viewport: Size<Pixels>, live: bool) {
+    /// Keep a chat that is read to its end there. `viewport` is in the app's units, so a new zoom changes it too.
+    pub(super) fn follow(&self, handle: &ScrollHandle, viewport: (f32, f32), live: bool) {
         let (old, was_live, turns) = self.layout.replace((viewport, live, self.len));
         // Respect the reader's scroll position. A composer edit by itself should
-        // leave a finished conversation in place.
-        if (old != viewport || turns != self.len || live || was_live)
-            && handle.max_offset().y + handle.offset().y <= px(1.)
-        {
+        // leave a finished conversation in place. It can move the end away, as a card
+        // over the composer does: who has not scrolled since is still at the end.
+        let top = handle.offset().y;
+        let at_end = handle.max_offset().y + top <= px(1.) || self.end.get() == Some(top);
+        self.end.set(at_end.then_some(top));
+        if (old != viewport || turns != self.len || live || was_live) && at_end {
             handle.scroll_to_bottom();
         }
     }
@@ -101,15 +111,18 @@ impl Stream {
 impl Desktop {
     pub(super) fn observe_streams(&mut self, cx: &mut Cx) {
         for (pane, stream) in self.streams.iter_mut().enumerate() {
-            stream.observe(self.s.conv(pane == 1), pane, cx);
+            let shown = if pane == 1 { self.s.panel == Panel::Salty } else { self.s.page == Page::Chat };
+            if !shown {
+                self.selecting[pane].clear();
+            }
+            stream.observe(self.s.conv(pane == 1), pane, &self.selecting[pane], cx);
         }
     }
 
     pub(super) fn receive_packet(&mut self, packet: V, w: &mut Window, cx: &mut Cx) {
         let event = &packet["data"];
-        let patch = packet["event"] == "agent:event"
-            && event["type"] == "turns"
-            && (event["chat"] == self.s.chat.id || event["chat"] == self.s.salty.id);
+        let grows = packet["event"] == "agent:event" && (event["type"] == "turns" || event["type"] == "writing");
+        let patch = grows && (event["chat"] == self.s.chat.id || event["chat"] == self.s.salty.id);
         if event["type"] == "log"
             && self.s.data("log-paused").is_null()
             && self.engine_log.max_offset().y + self.engine_log.offset().y < px(30.)
@@ -122,7 +135,7 @@ impl Desktop {
         let shown = if sample { model_list::live_view(&self.s) } else { None };
         // text of a chat that is not open shows nowhere: only what its row says can change
         let chat = text(&event["chat"]).to_owned();
-        let unseen = self.s.page.shell() && packet["event"] == "agent:event" && event["type"] == "turns" && !patch;
+        let unseen = self.s.page.shell() && grows && !patch;
         let mark = self.s.chat_mark(&chat);
         self.s.receive(packet);
         if unseen && self.s.outbox.is_empty() && mark == self.s.chat_mark(&chat) {

@@ -201,6 +201,21 @@ impl Desktop {
                     .when(!done, |d| d.child(link(cx, "Back", |s| s.go(Machines))));
                 header.child(steps::checklist(&t.steps)).child(actions.debug_selector(|| "install-actions".into()))
             }
+            StillOpen => l
+                .intro(
+                    "Basalt is still open.",
+                    "It has not closed yet and does not answer. Wait a minute, then start Basalt again.",
+                )
+                .child(
+                    l.actions().child(
+                        primary_face("Close")
+                            .id("still-open-close")
+                            .debug_selector(|| "still-open-close".into())
+                            .cursor_pointer()
+                            .hover(|d| d.bg(rgb(0xff8a52)))
+                            .on_click(|_, _, cx| cx.quit()),
+                    ),
+                ),
             Repair => {
                 let m = s.machine.clone();
                 let id = text(&m["id"]).to_owned();
@@ -221,7 +236,7 @@ impl Desktop {
             }
             Checking if keyring(s) => {
                 let title = if cfg!(target_os = "macos") {
-                    "Unlock your login keychain."
+                    "Basalt can't access your keychain."
                 } else if cfg!(windows) {
                     "Credential Manager can't be read."
                 } else {
@@ -234,6 +249,8 @@ impl Desktop {
                 } else {
                     format!("Basalt keeps the pairing key for {} in {}.", machine_name(&s.machine), keychain())
                 };
+                let lead =
+                    if cfg!(target_os = "macos") { format!("{lead} Click Try again and allow access.") } else { lead };
                 l.intro(title, lead).child(
                     l.actions()
                         .child(primary(cx, "Try again", State::retry_keyring))
@@ -330,7 +347,7 @@ impl Desktop {
         if cfg!(windows) || linux_csd(window) {
             size.height -= px(caption::STRIP_HEIGHT);
         }
-        let l = Layout { w: size.width.into(), h: size.height.into() };
+        let l = Layout { w: length(size.width), h: length(size.height) };
         let cover = (l.w / 1600.).max(l.h / 900.);
         let wide = self.s.page == Choose && list(&self.s.setup.choices["setups"]).len() > 4;
         let fade = |left: f32, width: f32, alpha: u32, beta: u32| {
@@ -452,8 +469,8 @@ impl Desktop {
         .child(cards.child(l.option(
             cx,
             0,
-            "A computer without Basalt yet",
-            "Set it up over SSH with your keys",
+            "Connect over SSH",
+            "With your keys. Basalt is installed there if it is missing",
             false,
             |s| s.go(Ssh),
         )))
@@ -533,6 +550,23 @@ impl Desktop {
             };
         }
         let multiple = list(&t.machine["gpus"]).len() > 1;
+        let in_use = t.in_use_gib().map(|held| {
+            (
+                format!("Your {} is in use.", t.card()),
+                format!("Other programs hold {held} GB of its memory. Close them, then check again."),
+            )
+        });
+        if s.page == Welcome
+            && let Some((title, lead)) = in_use
+        {
+            return l.intro(title, lead).child(
+                l.actions()
+                    .child(primary(cx, "Check again", State::inspect_machine))
+                    .child(link(cx, "See the models", |s| s.go(Choose)))
+                    .child(other)
+                    .child(link(cx, "Connect to another computer", |s| s.go(Machines))),
+            );
+        }
         if choices.is_empty() || (s.page == Welcome && t.choice()["fit"] == "no") {
             return l
                 .intro(
@@ -574,7 +608,9 @@ impl Desktop {
                     .gap(px(8.))
                     .children(pair.iter().map(|&(i, v)| {
                         let mut detail = vec![];
-                        if v["fit"] == "no" {
+                        if let Some(held) = v["in_use_gib"].as_u64() {
+                            detail.push(format!("No room now. Other programs hold {held} GB of the GPU."))
+                        } else if v["fit"] == "no" {
                             let scope = if multiple { "Too large for one GPU" } else { "Does not fit" };
                             detail.push(format!("{scope}. {}", text(&v["fit_note"])))
                         } else {

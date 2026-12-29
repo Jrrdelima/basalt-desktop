@@ -13,8 +13,12 @@ enum Mark {
 }
 
 pub(crate) fn stroke(window: &mut Window, points: &[Point<Pixels>], width: f32, color: Rgba, closed: bool) {
-    let style =
-        StrokeOptions { line_width: width, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() };
+    let style = StrokeOptions {
+        line_width: f32::from(px(width)),
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Default::default()
+    };
     let mut path = PathBuilder::default().with_style(PathStyle::Stroke(style));
     path.move_to(points[0]);
     for &p in &points[1..] {
@@ -173,7 +177,7 @@ pub fn loading() -> impl IntoElement {
 }
 
 pub fn outline_hexagon(width: f32, height: f32) -> impl IntoElement {
-    draw_hexagon(width, height, true, Some(0x5f6268))
+    draw_hexagon(width, height, true, Some(0x6c6f76))
 }
 /// The status mark: a filled pointy-top hex at the one standard size, never a dot.
 pub fn status_hexagon(color: u32) -> impl IntoElement {

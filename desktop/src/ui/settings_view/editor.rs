@@ -1,53 +1,5 @@
 use super::*;
 
-// Keep runs in UTF-8 byte offsets so shaping, selection and IME use the same indices.
-pub(crate) fn highlight(value: &str, base: TextRun) -> Vec<TextRun> {
-    tally("highlights", 1);
-    let mut runs = Vec::new();
-    let mut i = 0;
-    let b = value.as_bytes();
-    while i < b.len() {
-        let start = i;
-        let color = if b[i] == b'"' {
-            i += 1;
-            while i < b.len() {
-                let ch = b[i];
-                i += 1;
-                if ch == b'"' || ch == b'\n' {
-                    break;
-                }
-                if ch == b'\\' && i < b.len() {
-                    i += 1;
-                }
-            }
-            if value[i..].trim_start().starts_with(':') { INK } else { 0xd8b99a }
-        } else if b[i..].starts_with(b"//") {
-            i += value[i..].find('\n').unwrap_or(b.len() - i);
-            DIM
-        } else {
-            let numeric = b[i].is_ascii_digit() || b[i] == b'-';
-            i += 1;
-            if numeric {
-                while i < b.len() && (b[i].is_ascii_digit() || matches!(b[i], b'.' | b'-' | b'+' | b'e' | b'E')) {
-                    i += 1;
-                }
-                0x94beeb
-            } else {
-                while i < b.len()
-                    && !b[i].is_ascii_digit()
-                    && b[i] != b'-'
-                    && b[i] != b'"'
-                    && !b[i..].starts_with(b"//")
-                {
-                    i += 1;
-                }
-                SOFT
-            }
-        };
-        runs.push(TextRun { len: i - start, color: rgb(color).into(), ..base.clone() });
-    }
-    runs
-}
 fn ask(s: &mut State, reason: &str) {
     let draft = s.field("settings-draft").to_owned();
     s.fields.insert("config", draft.clone());
@@ -183,7 +135,7 @@ impl Desktop {
         let input = self.inputs["settings-draft"].clone();
         let count = self.s.field("settings-draft").split('\n').count();
         let width = 24. + count.to_string().len() as f32 * 7.5;
-        let cap = (f32::from(window.viewport_size().height) * 0.5).clamp(51., 396.);
+        let cap = (length(window.viewport_size().height) * 0.5).clamp(51., 396.);
         let height = (28. + count as f32 * 23.).min(cap);
         let error = self.s.data("settings-check")["line"].as_u64().unwrap_or_default() as usize;
         let gutter = canvas(
@@ -294,7 +246,7 @@ impl Desktop {
         if viewing {
             let save = s.data("saved");
             let diff = text(&save["diff"]);
-            let height = (f32::from(window.viewport_size().height) - 300.).max(184.);
+            let height = (length(window.viewport_size().height) - 300.).max(184.);
             content = content
                 .child(
                     scroll("settings-diff")
@@ -307,7 +259,10 @@ impl Desktop {
                         .rounded(px(10.))
                         .py(px(14.))
                         .when(diff.is_empty(), |d| d.child(label("Same as the running file", 13., SOFT)))
-                        .children(diff_rows(diff).map(|l| diff_line(l).font_family("Geist Mono"))),
+                        .child({
+                            let lines = code::Diff::new(diff, "config.json");
+                            col().children((0..lines.len()).map(|i| lines.line(i)))
+                        }),
                 )
                 .child(
                     row()

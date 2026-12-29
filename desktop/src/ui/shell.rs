@@ -147,50 +147,6 @@ pub fn head(s: impl Into<SharedString>) -> Div {
 pub fn scroll(id: &'static str) -> Stateful<Div> {
     col().flex_1().min_h_0().min_w_0().id(id).overflow_y_scroll()
 }
-pub(super) fn diff_rows(source: &str) -> impl Iterator<Item = &str> {
-    source.split_terminator('\n').filter(|line| {
-        !["---", "+++", "\\", "diff --git", "index ", "new file mode"].iter().any(|prefix| line.starts_with(prefix))
-    })
-}
-pub(super) fn diff_line(line: &str) -> Div {
-    let (color, tint) = if line.starts_with('+') {
-        (GREEN, 0x7fbf8e14)
-    } else if line.starts_with('-') {
-        (RED, 0xe0786c14)
-    } else if line.starts_with("@@") {
-        (0x74777e, 0)
-    } else {
-        (SOFT, 0)
-    };
-    label(if line.is_empty() { " " } else { line }.to_owned(), 12.5, color)
-        .line_height(px(21.25))
-        .flex_none()
-        .px(px(16.))
-        .bg(rgba(tint))
-}
-
-/// A diff or a command, as one text: lines of a diff have their color.
-pub fn code_block(body: &str) -> Div {
-    let mut text = String::with_capacity(body.len());
-    let mut colors = vec![];
-    for (i, line) in body.lines().enumerate() {
-        if i > 0 {
-            text.push('\n');
-        }
-        let start = text.len();
-        text.push_str(line);
-        if let Some(color) = [('+', GREEN), ('-', RED)].iter().find(|(c, _)| line.starts_with(*c)).map(|(_, c)| *c) {
-            colors.push((start..text.len(), HighlightStyle { color: Some(rgb(color).into()), ..Default::default() }));
-        }
-    }
-    div().w_full().bg(rgb(0x121315)).rounded_md().p(px(10.)).when(!text.is_empty(), |d| {
-        d.font_family("Geist Mono")
-            .text_size(px(13.))
-            .line_height(px(19.5))
-            .text_color(rgb(FG))
-            .child(StyledText::new(text).with_highlights(colors))
-    })
-}
 #[cfg(not(target_os = "linux"))]
 pub(super) fn drag() -> Div {
     row().h(px(52.)).flex_none().on_mouse_down(MouseButton::Left, |_, w, _| w.start_window_move())
@@ -240,7 +196,7 @@ impl Desktop {
             })
             .when(!folder.is_empty(), |d| {
                 d.child(
-                    label(folder.to_owned(), 15., 0x74777e).line_height(px(19.5)).measure("chat-folder", cx).truncate(),
+                    label(folder.to_owned(), 15., 0x84878e).line_height(px(19.5)).measure("chat-folder", cx).truncate(),
                 )
             });
         let bar = drag()
@@ -251,8 +207,8 @@ impl Desktop {
             .pr(px(if cfg!(windows) || linux_csd(window) { 0. } else { 12. }))
             .gap(px(12.))
             .when(s.side_off, |d| {
-                d.pl(px(if cfg!(target_os = "macos") && !window.is_fullscreen() { 92. } else { 12. }))
-                    .child(self.side_toggle(true, cx))
+                let buttons = cfg!(target_os = "macos") && !window.is_fullscreen();
+                d.pl(if buttons { zoom::beside_buttons(92.) } else { px(12.) }).child(self.side_toggle(true, cx))
             })
             // Full bar height: an empty heading (pages without a title) would otherwise collapse to nothing.
             .child(heading.when(cfg!(windows), |d| d.h_full().occlude().window_control_area(WindowControlArea::Drag)))
@@ -303,12 +259,18 @@ impl Desktop {
         if s.modal.as_deref() == Some("salty-menu") {
             root = root.children(self.buddy_menu(window, cx));
         }
+        if s.modal.as_deref() == Some("select-menu") {
+            root = root.children(self.select_menu_view(cx));
+        }
         if let Some(mode) = s.modal.as_deref() {
             if is_menu(mode) {
                 return root;
             }
             if matches!(mode, "rename-chat" | "delete-chat") {
                 return root.child(self.history_dialog(mode, cx));
+            }
+            if mode == basalt_desktop::jobs::QUIT {
+                return root.child(self.quit_dialog(cx));
             }
             if mode == "remove-project" {
                 return root.child(self.remove_project_dialog(cx));
@@ -320,7 +282,7 @@ impl Desktop {
                 let view = window.viewport_size();
                 let mut cover = row().absolute().inset_0().occlude().bg(rgb(0x070708)).justify_center();
                 if let Some(Ok(image)) = &self.file_image.result {
-                    let fitted = image.fitted(f32::from(view.width) * 0.9, f32::from(view.height) * 0.86, 1.);
+                    let fitted = image.fitted(length(view.width) * 0.9, length(view.height) * 0.86, 1.);
                     cover =
                         cover.child(image.display(fitted).rounded(px(10.)).overflow_hidden().measure("zoom-image", cx));
                 }
@@ -369,6 +331,7 @@ pub(super) fn is_menu(mode: &str) -> bool {
     matches!(
         mode,
         "mode"
+            | "model"
             | "think"
             | "plus"
             | "branches"
@@ -378,6 +341,7 @@ pub(super) fn is_menu(mode: &str) -> bool {
             | "project-menu"
             | "engine-model-menu"
             | "salty-menu"
+            | "select-menu"
     )
 }
 
@@ -447,7 +411,7 @@ impl Render for Tip {
         // width before GPUI decides which side of the pointer it will fit on.
         let view = window.viewport_size();
         let limit = (view.width - px(24.)).clamp(px(24.), px(380.));
-        let lines = ((f32::from(view.height) - 34.) / 19.5).floor().max(1.) as usize;
+        let lines = ((length(view.height) - 34.) / 19.5).floor().max(1.) as usize;
         label(self.0.clone(), 13., FG)
             .font_family("Geist")
             .max_w(limit)
@@ -498,12 +462,12 @@ pub(super) fn resolve_width(requested: f32, minimum: f32, maximum: f32) -> f32 {
 /// The centre column the chat composer needs to keep its controls inside its
 /// box; zero off the chat page, where the composer is not shown.
 pub(super) fn composer_reserve(s: &State, cx: &Cx) -> f32 {
-    if s.page == Page::Chat { super::conversation::composer_min_width(s, cx) } else { 0. }
+    if s.page == Page::Chat { super::composer_view::composer_min_width(s, cx) } else { 0. }
 }
 pub(super) fn workspace_width(s: &State, window: &Window, cx: &Cx) -> f32 {
     let side = if s.side_off { 0. } else { sidebar::sidebar_width_for(s, window, cx, s.sidebar_width) };
     let panel = if s.panel == Panel::Closed { 0. } else { panels::panel_width_for(s, window, cx, s.panel_width) };
-    f32::from(window.viewport_size().width) - side - panel
+    length(window.viewport_size().width) - side - panel
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ResizeSide {
@@ -526,7 +490,7 @@ impl Desktop {
         if e.pressed_button != Some(MouseButton::Left) {
             return;
         }
-        let delta = f32::from(e.position.x - drag.start_x);
+        let delta = length(e.position.x - drag.start_x);
         match drag.side {
             ResizeSide::Left => {
                 self.s.sidebar_width = Some(sidebar::sidebar_width_for(&self.s, w, cx, Some(drag.start_width + delta)))
@@ -589,12 +553,12 @@ fn counted_panel_tool(
         .child(
             icon(symbol)
                 .size(px(20.))
-                .text_color(rgb(if active { 0xe9eaec } else { 0x5f6268 }))
+                .text_color(rgb(if active { 0xe9eaec } else { 0x6c6f76 }))
                 .group_hover("panel-button", |d| d.text_color(rgb(0xe9eaec))),
         );
     let body = body.when(count > 0, |d| {
         d.child(
-            label(count.to_string(), 13., if active { 0xe9eaec } else { 0x5f6268 })
+            label(count.to_string(), 13., if active { 0xe9eaec } else { 0x6c6f76 })
                 .group_hover("panel-button", |d| d.text_color(rgb(0xe9eaec))),
         )
     });
@@ -641,5 +605,31 @@ mod one_line_tests {
             "cargo build \\ --release cargo test"
         );
         assert_eq!(super::one_line("plain"), "plain");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{fields_view::DIM, sidebar::ICON};
+    /// The contrast of two colours as WCAG counts it, from 1 to 21.
+    fn contrast(a: u32, b: u32) -> f64 {
+        let light = |c: u32| {
+            [(16, 0.2126), (8, 0.7152), (0, 0.0722)]
+                .iter()
+                .map(|(shift, weight)| {
+                    let v = f64::from(c >> shift & 0xff) / 255.;
+                    weight * if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+                })
+                .sum::<f64>()
+        };
+        let (a, b) = (light(a), light(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+    #[test]
+    fn quiet_text_and_icons_can_be_read_on_every_surface() {
+        for surface in [0x0f1011, 0x141517, 0x18191c, 0x1e1f23] {
+            assert!(contrast(DIM, surface) >= 4.5, "text on {surface:06x}: {}", contrast(DIM, surface));
+            assert!(contrast(ICON, surface) >= 3., "icons on {surface:06x}: {}", contrast(ICON, surface));
+        }
     }
 }
