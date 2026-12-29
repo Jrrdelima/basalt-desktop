@@ -116,6 +116,7 @@ impl Desktop {
             .flex_none()
             .w_full()
             .max_w(px(760.))
+            .when(!salty, |d| d.min_w(px(composer_min_width(s, cx))))
             .px(px(if salty { 12. } else { 28. }))
             .pb(px(if salty { 12. } else { 22. }))
             .gap(px(8.))
@@ -233,6 +234,7 @@ impl Desktop {
                             col()
                                 .px(px(2.))
                                 .py(px(2.))
+                                .min_w_0()
                                 .min_h(px(46.))
                                 .max_h(px(206.5))
                                 .measure("chat-input", cx)
@@ -411,10 +413,41 @@ fn plus_row(cx: &Cx, key: &str, mark: Svg, name: impl IntoElement) -> Div {
 const MODEL_MENU: (f32, f32) = (270., 340.);
 /// Everything in the model menu's width but a name: popover and row insets, icon, gaps, the state's column.
 const MODEL_ROW_CHROME: f32 = 6. * 2. + 9. * 2. + 17. + 9. + 9. + 17.;
-fn text_width(cx: &Cx, value: &str, size: f32) -> f32 {
+pub(super) fn text_width(cx: &Cx, value: &str, size: f32) -> f32 {
     let system = cx.text_system();
     let id = system.resolve_font(&font("Geist"));
     value.chars().filter_map(|c| system.advance(id, px(size), c).ok()).map(|a| length(a.width)).sum()
+}
+/// A composer trigger as drawn by `composer_trigger`: icon-only triggers pad
+/// 8 on each side, labelled ones pad 10, then icon, gap, label, and any
+/// trailing control such as the thinking toggle.
+fn trigger_width(cx: &Cx, label: Option<&str>, extra: f32) -> f32 {
+    let width = match label {
+        None => 2. * 8. + 16.,
+        Some(label) => 2. * 10. + 16. + 6. + text_width(cx, label, 13.).min(WORD),
+    };
+    (width + extra).max(32.)
+}
+/// The smallest outer width at which the chat composer's bottom row — plus,
+/// mode, thinking, context ring, send — still fits inside the box. Derived
+/// from the live labels, so it grows when a model names a longer effort.
+/// The sidebars reserve this before they are allowed to grow.
+pub(super) fn composer_min_width(s: &State, cx: &Cx) -> f32 {
+    let mut controls = trigger_width(cx, None, 0.);
+    let (_, mode, _) = mode_copy(s.chat.mode);
+    controls += 2. + trigger_width(cx, Some(mode), 0.);
+    match s.thinking() {
+        basalt_desktop::composer::Thinking::Hidden => {}
+        basalt_desktop::composer::Thinking::Switch { .. } => {
+            controls += 2. + trigger_width(cx, Some("Thinking"), 6. + 34.);
+        }
+        basalt_desktop::composer::Thinking::Efforts { selected, .. } => {
+            controls += 2. + trigger_width(cx, Some(&effort_copy(selected).0), 0.);
+        }
+    }
+    let context = 8. + 16. + 4. + text_width(cx, "100%", 12.);
+    // Outer row gaps (controls/context/send), box padding, outer inset.
+    2. * 28. + 16. + 10. + controls + 2. * 8. + context + 36.
 }
 pub(super) struct MenuModel {
     pub(super) id: String,

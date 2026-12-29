@@ -77,6 +77,9 @@ pub struct State {
     pub parked: Panel,
     pub buddy: crate::buddy::Setup,
     pub side_off: bool,
+    /// User-dragged widths; None until the first drag, then clamped on every render.
+    pub sidebar_width: Option<f32>,
+    pub panel_width: Option<f32>,
     pub zoom: crate::zoom::Zoom,
     /// The largest zoom in percent that fits the window.
     pub zoom_room: Option<u32>,

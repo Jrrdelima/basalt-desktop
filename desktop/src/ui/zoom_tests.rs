@@ -10,6 +10,35 @@ thread_local! {
     static SEEN: RefCell<Boxes> = RefCell::default();
 }
 
+#[gpui::test]
+fn a_sidebar_drag_follows_the_pointer_and_saves_unscaled_width(cx: &mut TestAppContext) {
+    use gpui::{MouseButton, point};
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("composer.json");
+    let (view, win) = window(cx, Page::Chat);
+    win.simulate_resize(size(px(1600.), px(1000.)));
+    win.update(|w, app| {
+        view.update(app, |ui, cx| {
+            ui.s.load_composer(file.clone());
+            ui.s.zoom = Zoom(125);
+            ui.sync(w, cx);
+        })
+    });
+    win.run_until_parked();
+    let before = win.debug_bounds("sidebar").unwrap().size.width;
+    let start = win.debug_bounds("sidebar-resize").unwrap().center();
+    let end = start + point(px(100.), px(0.));
+    win.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+    win.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+    win.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+    win.run_until_parked();
+    let after = win.debug_bounds("sidebar").unwrap().size.width;
+    assert_eq!(after - before, px(100.));
+    let mut reopened = basalt_desktop::state::State::default();
+    reopened.load_composer(file);
+    assert_eq!(reopened.sidebar_width, Some(f32::from(after) / 1.25));
+}
+
 fn short_chat(ui: &mut Desktop) {
     ui.s.chat.folder = json!({"id":"f1","name":"project","path":"/work/project"});
     ui.s.chat.turns = parity_scenes::long_chat();

@@ -93,6 +93,7 @@ pub(crate) struct Desktop {
     /// Where a press on a chat surface landed, by pane; a release that stays
     /// put focuses that pane's composer, one that travelled selects text.
     chat_press: [Option<Point<Pixels>>; 2],
+    resize_drag: Option<shell::ResizeDrag>,
     /// The files an `@` offers.
     mentions: ScrollHandle,
     selecting: [select::Selecting; 2],
@@ -500,6 +501,7 @@ impl Desktop {
             ask_focus,
             focused_modal: None,
             chat_press: [None, None],
+            resize_drag: None,
             mentions: Default::default(),
             selecting,
             select_scrolls: false,
@@ -528,7 +530,7 @@ impl Desktop {
             clock.observe(&mut self.s, index == 1);
         }
         self.sync_zoom(w);
-        self.sync_file(zoom::density(w), cx);
+        self.sync_file(zoom::density(w), w, cx);
         self.sync_writing(zoom::density(w), cx);
         self.sync_toast(cx);
         self.inputs["commit"].update(cx, |i, cx| i.placeholder(self.s.commit_hint(), cx));
@@ -773,6 +775,9 @@ impl Render for Desktop {
             .capture_key_up(cx.listener(Self::sidebar_key_up))
             .capture_key_down(cx.listener(Self::type_ahead))
             .on_key_down(cx.listener(Self::keyboard))
+            // Sidebar drags continue outside their thin handles.
+            .on_mouse_move(cx.listener(Self::resize_drag_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::resize_drag_up))
             .on_action(cx.listener(|ui, _: &input::Copy, _, cx| ui.copy_selected(false, cx)))
             .on_action(cx.listener(|ui, _: &select::CopyMarkdown, _, cx| ui.copy_selected(true, cx)))
             .child(body)

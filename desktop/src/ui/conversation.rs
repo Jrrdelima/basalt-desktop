@@ -145,7 +145,7 @@ impl Desktop {
         let pending = if read.waits { held(&c.turns) } else { vec![] };
         let empty = c.turns.is_empty();
         let handle = &self.transcripts[usize::from(salty)];
-        let width = if salty { panels::panel_width(compact_panel(s, window)) } else { workspace_width(s, window) };
+        let width = if salty { panels::panel_width(s, window, cx) } else { workspace_width(s, window, cx) };
         let selecting = &self.selecting[usize::from(salty)];
         selecting.begin();
         // the text stays under the pointer that selects in it
