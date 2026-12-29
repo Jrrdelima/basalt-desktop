@@ -42,6 +42,7 @@ impl State {
             }
         };
         self.side_off = v["side_off"] == true;
+        self.zoom = crate::zoom::Zoom::saved(&v["zoom"]);
         self.load_folds(&v["folded"]);
         self.load_buddy(&v);
         self.composer.file = Some(file);

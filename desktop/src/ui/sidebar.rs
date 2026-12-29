@@ -174,7 +174,7 @@ impl Desktop {
         let header = drag()
             // Windows moves and maximizes the window itself, where this says so; the button occludes it
             .when(cfg!(windows), |d| d.window_control_area(WindowControlArea::Drag))
-            .pl(px(if show_logo { 6. } else { 88. }))
+            .pl(if show_logo { px(6.) } else { zoom::beside_buttons(88.) })
             .gap(px(10.))
             .when(show_logo, |d| d.child(img(self.logo.clone()).size(px(20.))))
             .child(
@@ -215,7 +215,7 @@ impl Desktop {
             );
         let rows = s.sidebar_rows();
         let marks = s.project_marks();
-        let width = f32::from(sidebar_width(s, window)) - 2. * SIDEBAR_INSET;
+        let width = length(sidebar_width(s, window)) - 2. * SIDEBAR_INSET;
         // rows of one height share a key: folding a project moves the others and measures none of them again
         let keys = rows.iter().map(|row| (ROW_HEIGHT + room_below(row)) as u64).collect::<Vec<_>>();
         let build = cx.processor(move |ui: &mut Desktop, i: usize, _, cx| {

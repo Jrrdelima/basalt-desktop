@@ -134,7 +134,7 @@ impl Desktop {
             .when(t["stopped"] == true, |d| d.child(label("Stopped", 13., SOFT)))
     }
     pub fn conversation(&self, salty: bool, window: &Window, cx: &Cx) -> Div {
-        let height = f32::from(window.viewport_size().height);
+        let height = length(window.viewport_size().height);
         let inset = if salty { 20. } else { 28. };
         let s = &self.s;
         let c = s.conv(salty);
@@ -150,7 +150,7 @@ impl Desktop {
         selecting.begin();
         // the text stays under the pointer that selects in it
         if !selecting.dragging() {
-            self.streams[usize::from(salty)].follow(handle, size(px(width), px(height)), c.streaming);
+            self.streams[usize::from(salty)].follow(handle, (width, height), c.streaming);
         }
         // Clicking the chat surface puts the cursor in the composer, unless the
         // press lands on a button, a link or a drag that selects text. Buttons

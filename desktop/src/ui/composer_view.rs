@@ -414,7 +414,7 @@ const MODEL_ROW_CHROME: f32 = 6. * 2. + 9. * 2. + 17. + 9. + 9. + 17.;
 fn text_width(cx: &Cx, value: &str, size: f32) -> f32 {
     let system = cx.text_system();
     let id = system.resolve_font(&font("Geist"));
-    value.chars().filter_map(|c| system.advance(id, px(size), c).ok()).map(|a| f32::from(a.width)).sum()
+    value.chars().filter_map(|c| system.advance(id, px(size), c).ok()).map(|a| length(a.width)).sum()
 }
 pub(super) struct MenuModel {
     pub(super) id: String,

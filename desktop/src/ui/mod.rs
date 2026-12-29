@@ -52,6 +52,7 @@ mod welcome;
 mod work_view;
 mod wrapped;
 mod writing_view;
+mod zoom;
 use basalt_desktop::{
     onboarding::{ASK, CODES},
     picker::PickerRow,
@@ -62,6 +63,7 @@ use gpui::{prelude::*, *};
 use input::{Input, InputEvent};
 use serde_json::{Value as V, json};
 use std::{collections::HashMap, rc::Rc, sync::Arc, time::Instant};
+use zoom::{length, px};
 type Cx<'a> = Context<'a, Desktop>;
 pub(crate) struct Desktop {
     #[cfg(target_os = "macos")]
@@ -342,7 +344,7 @@ impl Desktop {
                             }
                             if let Some(buddy) = ui.buddy.as_ref().filter(|_| matches!(key, "message" | "salty")) {
                                 let caret = field.read(cx).caret_x();
-                                buddy.update(cx, |b, cx| b.typed(key == "salty", caret, w.scale_factor(), cx));
+                                buddy.update(cx, |b, cx| b.typed(key == "salty", caret, zoom::density(w), cx));
                             }
                             if key == "filter" {
                                 ui.s.reset_filter_cursor();
@@ -525,8 +527,9 @@ impl Desktop {
         for (index, clock) in self.thought_clocks.iter_mut().enumerate() {
             clock.observe(&mut self.s, index == 1);
         }
-        self.sync_file(w.scale_factor(), cx);
-        self.sync_writing(w.scale_factor(), cx);
+        self.sync_zoom(w);
+        self.sync_file(zoom::density(w), cx);
+        self.sync_writing(zoom::density(w), cx);
         self.sync_toast(cx);
         self.inputs["commit"].update(cx, |i, cx| i.placeholder(self.s.commit_hint(), cx));
         self.inputs["message"].update(cx, |i, cx| {
@@ -694,7 +697,18 @@ impl Desktop {
             && !m.alt
             && self.s.page.shell()
             && matches!(self.s.modal.as_deref(), None | Some("chat-options" | "project-options"));
+        // the other key belongs to the system: Windows opens its Magnifier with it
+        let zoom = m.secondary(cx) && m.platform != m.control && !m.alt;
         match e.keystroke.key.as_str() {
+            key @ ("=" | "+" | "-" | "_" | "0") if zoom => {
+                match key {
+                    "=" | "+" => self.s.zoom_in(),
+                    "0" => self.s.reset_zoom(),
+                    _ => self.s.zoom_out(),
+                }
+                // macOS sends an unhandled Command-= a second time, as Command-+
+                cx.stop_propagation();
+            }
             "q" if quits(&m) => {
                 if self.s.may_quit() {
                     cx.quit()
@@ -733,6 +747,8 @@ impl Render for Desktop {
         #[cfg(any(test, debug_assertions))]
         let started = Instant::now();
         tally("draws", 1);
+        // a resized window can have room for another zoom
+        self.sync_zoom(w);
         #[cfg(target_os = "macos")]
         self.reconcile_preview();
         if self.s.modal.is_some() && self.s.picks.opening.is_some_and(|t| t.elapsed().as_millis() < 200) {
@@ -880,3 +896,5 @@ mod window_tests;
 mod work_tests;
 #[cfg(test)]
 mod writing_tests;
+#[cfg(test)]
+mod zoom_tests;
