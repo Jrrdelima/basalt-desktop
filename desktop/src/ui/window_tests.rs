@@ -635,10 +635,13 @@ fn spinner_is_centered_in_its_row(cx: &mut TestAppContext) {
         })
     });
     cx.run_until_parked();
-    // Collapsed: only the header spinner is drawn, centered in its row.
-    let spinner = cx.debug_bounds("spinner").unwrap();
-    let header = cx.debug_bounds("activity-header").unwrap();
-    assert!((spinner.center().y - header.center().y).abs() < px(0.5), "{spinner:?} vs {header:?}");
+    // Only the line that tells what it does has a spinner, closed and open.
+    let centered = |cx: &mut gpui::VisualTestContext| {
+        let spinner = cx.debug_bounds("spinner").unwrap();
+        let line = cx.debug_bounds("work-status").unwrap();
+        assert!((spinner.center().y - line.center().y).abs() < px(0.5), "{spinner:?} vs {line:?}");
+    };
+    centered(cx);
     cx.update(|w, app| {
         view.update(app, |ui, cx| {
             ui.s.cache.insert("work/false/c/1".into(), json!(true));
@@ -646,10 +649,7 @@ fn spinner_is_centered_in_its_row(cx: &mut TestAppContext) {
         })
     });
     cx.run_until_parked();
-    // Open: the tool row's spinner is drawn last and must center in its row.
-    let spinner = cx.debug_bounds("spinner").unwrap();
-    let step = cx.debug_bounds("activity-step").unwrap();
-    assert!((spinner.center().y - step.center().y).abs() < px(0.5), "{spinner:?} vs {step:?}");
+    centered(cx);
 }
 
 #[gpui::test]
