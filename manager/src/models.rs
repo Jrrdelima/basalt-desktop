@@ -208,15 +208,28 @@ pub fn versions(model: &Value, files: &[RemoteFile]) -> Vec<RemoteFile> {
     packs::versions(model, files, |f| &f.file).into_iter().cloned().collect()
 }
 
+/// Why Hugging Face does not show a repository. It answers 401 for one that does not exist as for a private one.
+fn refused(repo: &str, status: u16) -> Option<String> {
+    matches!(status, 401 | 403 | 404).then(|| format!("Hugging Face has no public model {repo}. Check the link."))
+}
+
 pub async fn remote_files(http: &reqwest::Client, repo: &str) -> Result<Vec<RemoteFile>, String> {
     // One answer names main's commit and that commit's files: the hashes of the listing and the bytes of the download
     // must be of the same commit, even if the repo is pushed to while the file comes in.
     let url = format!("https://huggingface.co/api/models/{repo}/revision/main?blobs=true");
     let resp = fetch::get(http, &url, None).await?;
+    if let Some(reason) = refused(repo, resp.status().as_u16()) {
+        return Err(reason);
+    }
     if !resp.status().is_success() {
         return Err(format!("{url}: HTTP {}", resp.status()));
     }
     let info: Value = resp.json().await.map_err(|e| format!("{url}: {e}"))?;
+    if info["gated"].as_str().is_some() {
+        return Err(format!(
+            "{repo} asks for a Hugging Face account that accepted its terms, so it can't be downloaded here."
+        ));
+    }
     let revision = info["sha"]
         .as_str()
         .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -395,6 +408,14 @@ pub fn delete(dirs: &[ModelDir], file: &str, ledger: &Path) -> Result<(), String
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_repository_hugging_face_does_not_show_is_a_plain_sentence() {
+        for status in [401, 403, 404] {
+            let shown = refused("o/r", status).unwrap();
+            assert!(shown.contains("o/r") && !shown.contains("http") && !shown.contains("40"), "{shown}");
+        }
+        assert!([200, 429, 500].iter().all(|s| refused("o/r", *s).is_none()));
+    }
     #[test]
     fn an_older_catalog_gives_a_model_the_pack_picked_by_its_id() {
         let f = |n: &str| RemoteFile { file: n.into(), size: 1, sha256: String::new(), revision: String::new() };
