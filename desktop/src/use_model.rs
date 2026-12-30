@@ -289,26 +289,6 @@ mod tests {
     }
 
     #[test]
-    fn loading_a_shared_pack_requires_a_current_alias() {
-        let mut s = state(json!([
-            {"id":"qwen4","status":{"value":"unloaded"}},
-            {"id":"qwen3","status":{"value":"unloaded"}}]));
-        let original = s.config.clone();
-        s.config["text"] = json!(text(&s.config["text"]).replace("Qwen4.basalt", "Qwen3.basalt"));
-        let pack = json!({"path":"/m/Qwen3.basalt"});
-        s.use_pack(&pack);
-        assert!(s.outbox.is_empty());
-        assert_eq!(s.modal.as_deref(), Some("pack-alias"));
-        s.pick_pack_alias("qwen3");
-        assert_eq!(posts(&s), [json!(["POST","/v1/load",{"model":"qwen3"}])]);
-        s.outbox.clear();
-        s.use_pack(&pack);
-        s.config = original;
-        s.pick_pack_alias("qwen4");
-        assert!(s.outbox.is_empty() && s.error.contains("alias"));
-    }
-
-    #[test]
     fn a_pack_in_the_config_is_loaded_into_the_running_engine_and_opens_a_chat() {
         let mut s = state(json!([
             {"id":"qwen4","status":{"value":"loaded"}},
@@ -333,6 +313,26 @@ mod tests {
         assert_eq!(s.chosen_model(), Some("qwen3"));
         assert!(s.data("want-model").is_null());
     }
+    #[test]
+    fn loading_a_shared_pack_requires_a_current_alias() {
+        let mut s = state(json!([
+            {"id":"qwen4","status":{"value":"unloaded"}},
+            {"id":"qwen3","status":{"value":"unloaded"}}]));
+        let original = s.config.clone();
+        s.config["text"] = json!(text(&s.config["text"]).replace("Qwen4.basalt", "Qwen3.basalt"));
+        let pack = json!({"path":"/m/Qwen3.basalt"});
+        s.use_pack(&pack);
+        assert!(s.outbox.is_empty());
+        assert_eq!(s.modal.as_deref(), Some("pack-alias"));
+        s.pick_pack_alias("qwen3");
+        assert_eq!(posts(&s), [json!(["POST","/v1/load",{"model":"qwen3"}])]);
+        s.outbox.clear();
+        s.use_pack(&pack);
+        s.config = original;
+        s.pick_pack_alias("qwen4");
+        assert!(s.outbox.is_empty() && s.error.contains("alias"));
+    }
+
     #[test]
     fn a_stopped_engine_starts_and_then_loads_the_chosen_model_not_the_first_entry() {
         let mut s = state(json!([]));
