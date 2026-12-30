@@ -121,7 +121,7 @@ pub struct Browser {
     page: Value,
     world: Option<u64>,
     child: Child,
-    _profile: tempfile::TempDir,
+    profile: tempfile::TempDir,
 }
 
 impl Browser {
@@ -164,7 +164,7 @@ impl Browser {
             }
             sleep(Duration::from_millis(40)).await;
         };
-        let mut b = Self { socket, serial: 0, session: None, page: Value::Null, world: None, child, _profile: profile };
+        let mut b = Self { socket, serial: 0, session: None, page: Value::Null, world: None, child, profile };
         b.call("Browser.setDownloadBehavior", json!({"behavior":"deny"})).await?;
         let targets = b.call("Target.getTargets", json!({})).await?;
         let tab = targets["targetInfos"]
@@ -383,22 +383,40 @@ impl Session {
         Ok(reply)
     }
 
+    /// Chrome flushes its network state at exit. Dropping the directory before the
+    /// browser finishes can leave a recreated profile behind.
+    pub async fn shutdown(&mut self) {
+        let Some(mut tab) = self.tab.take() else { return };
+        tab.session = None;
+        let graceful = async {
+            let _ = tab.call("Browser.close", json!({})).await;
+            tab.child.wait().await
+        };
+        if !matches!(tokio::time::timeout(Duration::from_secs(2), graceful).await, Ok(Ok(_))) {
+            let _ = tab.child.kill().await;
+            sleep(Duration::from_millis(200)).await;
+        }
+        if let Err(e) = tab.profile.close() {
+            eprintln!("basalt-agent: could not remove temporary browser profile: {e}");
+        }
+    }
+
     pub async fn run(&mut self, action: &Action, max: usize) -> Result<String> {
         if self.manual {
             return Err("The user controls this page.".into());
         }
         if matches!(action, Action::Close) {
-            self.tab = None;
+            self.shutdown().await;
             return Ok("Browser closed.".into());
         }
-        let mut tab = match self.tab.take() {
-            Some(tab) => tab,
-            None if matches!(action, Action::Open { .. }) => Browser::launch().await?,
-            None => return Err("Open a page first.".into()),
-        };
+        if self.tab.is_none() && matches!(action, Action::Open { .. }) {
+            self.tab = Some(Browser::launch().await?);
+        }
+        // Keep ownership in the session if an action is cancelled.
+        let tab = self.tab.as_mut().ok_or("Open a page first.")?;
         let result = tab.perform(action, max).await;
-        if tab.child.try_wait().is_ok_and(|status| status.is_none()) {
-            self.tab = Some(tab)
+        if !tab.child.try_wait().is_ok_and(|status| status.is_none()) {
+            self.shutdown().await;
         }
         result
     }

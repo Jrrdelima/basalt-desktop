@@ -209,6 +209,7 @@ async fn browser(ctx: &Arc<Ctx>, args: &Value, turns: &Arc<Turns>, t: usize, max
     session.target = None;
     let d = decision?;
     if std::mem::take(&mut session.interrupted) {
+        turns.edit(t, |x| x["decided"] = json!("taken_over"));
         return Ok("The user took control. The requested action was discarded. Request read to see the current page before proceeding.".into());
     }
     if !d.yes || ctx.mode() == Mode::Plan || ctx.cancel.is_cancelled() {

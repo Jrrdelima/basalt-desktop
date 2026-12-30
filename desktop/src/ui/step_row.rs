@@ -75,6 +75,9 @@ pub(super) fn description(call: &V, result: &V, live: bool, salty: bool, folder:
     } else if text(&result["content"]).starts_with("Error") {
         let why = text(&result["note"]);
         (ask.into(), if why.is_empty() { "error" } else { why }.into())
+    } else if name == "browser" && result["decided"] == "taken_over" {
+        target.clear();
+        ("You took control".into(), "Pending action discarded".into())
     } else if result["decided"] == "denied" {
         (format!("Denied: {}", ask.to_lowercase()), String::new())
     } else if running {
@@ -354,6 +357,14 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::{description, json};
+    #[test]
+    fn browser_takeover_is_distinct_from_denial() {
+        let call = json!({"function":{"name":"browser","arguments":r#"{"action":"click"}"#}});
+        let result = json!({"content":"The user took control.","decided":"taken_over"});
+        let step = description(&call, &result, false, false, "");
+        assert_eq!(step.verb, "You took control");
+        assert!(step.target.is_empty());
+    }
     #[test]
     fn salty_steps_keep_the_icon_verb_and_target_separate() {
         let result = json!({"content":"Done"});

@@ -607,6 +607,7 @@ fn reply(
             // a message came at the last moment: it goes on
             keeper = Keeper::start(&a, &s2);
         }
+        ctx.browser.lock().await.shutdown().await;
         if answered {
             tokio::spawn(async move { name_chat(&a, &s2, &ep, &b.model).await });
         }

@@ -40,9 +40,9 @@ impl State {
                 }
             } else if let Some(p) = held(&self.chat.turns).first().filter(|p| p["kind"] == "browser") {
                 let id = text(&p["browser"]);
-                if !id.is_empty() && self.chat.browser.id != id {
+                if p["preview"] == true && !id.is_empty() && self.chat.browser.id != id {
                     self.chat.browser = BrowserView { id: id.into(), ..Default::default() };
-                    if p["preview"] == true && self.panel != Panel::Browser {
+                    if self.panel != Panel::Browser {
                         self.show_panel(Panel::Browser);
                     }
                 }
@@ -163,6 +163,9 @@ impl State {
             if self.chat.browser.manual {
                 return;
             }
+            if approve && self.chat.browser.id.is_empty() {
+                self.chat.browser.id = text(&held(&self.chat.turns)[0]["browser"]).into();
+            }
             if approve && self.panel != crate::state::Panel::Browser {
                 self.show_panel(crate::state::Panel::Browser);
             }
@@ -184,6 +187,20 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_browser_does_not_poll_before_open_is_approved() {
+        let mut s = State::default();
+        s.chat.id = "chat".into();
+        s.chat.streaming = true;
+        s.panel = crate::state::Panel::Browser;
+        s.chat.turns =
+            vec![json!({"role":"tool","pending":{"id":"p","kind":"browser","browser":"tab","preview":false}})];
+        s.sync_approval(false);
+        s.browser_frame();
+        assert!(s.outbox.is_empty());
+        s.decide(false, "p".into(), true, None);
+        assert_eq!(s.chat.browser.id, "tab");
+    }
     #[test]
     fn only_the_open_browser_panel_enables_the_tool() {
         let mut s = State::default();

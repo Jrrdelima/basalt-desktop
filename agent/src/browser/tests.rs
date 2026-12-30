@@ -97,9 +97,13 @@ async fn fixture() {
     browser_control(&rig.ctx, "fixture", Input::Resume).await.unwrap();
     task.await.unwrap();
     assert!(rig.turns.snapshot()[2]["content"].as_str().unwrap().contains("discarded"));
+    assert_eq!(rig.turns.snapshot()[2]["decided"], "taken_over");
     let mut s = rig.ctx.browser.lock().await;
     assert!(s.tab.is_some());
+    let profile = s.tab.as_ref().unwrap().profile.path().to_owned();
     s.run(&Action::Close, 8000).await.unwrap();
     assert!(s.tab.is_none());
+    sleep(Duration::from_millis(400)).await;
+    assert!(!profile.exists(), "browser recreated the temporary profile");
     server.abort();
 }

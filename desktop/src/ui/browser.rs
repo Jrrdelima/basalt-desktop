@@ -119,7 +119,15 @@ impl Desktop {
                 .gap(px(12.))
                 .child(icon("browser").size(px(30.)).text_color(rgb(ACCENT)))
                 .child(label("Browse with the model", 16., FG))
-                .child(label("Keep this panel open when you send your request.", 14., SOFT))
+                .child(label(
+                    if self.s.chat.approval.id.is_empty() {
+                        "Keep this panel open when you send your request."
+                    } else {
+                        "Waiting for approval to open the page."
+                    },
+                    14.,
+                    SOFT,
+                ))
                 .child(label("Review each step, or click the page to take control.", 14., SOFT))
                 .child(label("Chrome, Chromium or Edge opens a temporary profile.", 13., SOFT));
             return (header, body);
