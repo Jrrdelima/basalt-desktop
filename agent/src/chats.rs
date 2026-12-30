@@ -75,8 +75,8 @@ fn delete(f: &std::path::Path) -> Result<(), String> {
 }
 
 pub struct ChatStore {
-    dir: PathBuf,
     draft_io: Mutex<()>,
+    dir: PathBuf,
     cache: Mutex<HashMap<String, Cached>>,
 }
 
