@@ -17,6 +17,8 @@ computer or on a GPU box elsewhere.
 - **Chat** streams as it is written, with the model's thought folded and a short title per chat. You can edit and
   resend, regenerate, branch from any reply, drop files and images in, and type ahead while a reply streams or the model
   loads. Ctrl+K searches every chat. Ctrl with +, - and 0 zooms the window (Cmd on a Mac). Enter and Escape answer an approval, and Escape stops a reply.
+- **Model settings** can save a second configuration for the same file. Enter a new alias in the duplicate field to
+  keep the original unchanged. When a file has several aliases, choose which one to load or edit.
 - **Engine versions** sit side by side. The Engine page lists every release, and one click plus a confirm switches to
   one. A switch checks the config first, and rolls back by itself if the new version does not report healthy. The
   previous version stays one click away.
