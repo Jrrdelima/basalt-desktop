@@ -434,6 +434,7 @@ impl Browser {
         let metrics = self.call("Page.getLayoutMetrics", json!({})).await?;
         let viewport = &metrics["cssVisualViewport"];
         Ok(json!({"url":url.origin().ascii_serialization(),"loader":frame["loaderId"],
+            "bookmarked":self.bookmarks.iter().any(|saved|saved==url.as_str()),
             "width":viewport["clientWidth"],"height":viewport["clientHeight"],
             "left":viewport["pageX"],"top":viewport["pageY"]}))
     }

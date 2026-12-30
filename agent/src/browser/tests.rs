@@ -88,6 +88,7 @@ async fn fixture() {
     let duplicate = s.control(Input::Frame { since: 0 }).await.unwrap();
     assert_eq!(duplicate["tabs"].as_array().unwrap().len(), 2);
     assert_ne!(duplicate["active"], old);
+    assert_eq!(duplicate["frame"]["bookmarked"], true);
     assert_eq!(duplicate["bookmarks"].as_array().unwrap().len(), 1);
     assert!(s.control(Input::Switch { id: "bogus".into() }).await.is_err());
     s.control(Input::Switch { id: old.clone() }).await.unwrap();

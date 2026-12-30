@@ -39,6 +39,26 @@ fn browser_panel_expands_takes_control_and_requests_handback(cx: &mut TestAppCon
         })
     });
     win.run_until_parked();
+    for (icon, command) in [
+        ("browser-back", "back"),
+        ("browser-forward", "forward"),
+        ("browser-reload", "reload"),
+        ("browser-bookmark", "bookmark"),
+        ("browser-duplicate", "new"),
+        ("browser-keep", "keep"),
+    ] {
+        click(win, icon);
+        win.update(|w, app| {
+            view.update(app, |ui, cx| {
+                let req = ui.s.outbox.last().unwrap();
+                assert_eq!(req["args"][2]["action"], command);
+                let id = req["id"].clone();
+                ui.s.receive(json!({"id":id,"reply":{"ok":true,"value":{"manual":true}}}));
+                ui.sync(w, cx);
+            })
+        });
+        win.run_until_parked();
+    }
     click(win, "browser-resume");
     win.update(|_, app| assert_eq!(view.read(app).s.outbox.last().unwrap()["args"][2]["action"], "resume"));
 }

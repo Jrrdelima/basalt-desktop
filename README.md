@@ -24,14 +24,15 @@ computer or on a GPU box elsewhere.
   approval. Desktop uses an installed Chrome, Chromium or Edge in a temporary profile private to the chat.
   Page text and model tool arguments can appear in chat history and go to the selected model.
   Keep credentials out of the chat. Only visit sites you trust.
-  Use **Expand** for a larger view or **Restore** for the split layout. The first click on the page takes control
-  without clicking a link. Then click, type, scroll, navigate history, duplicate or switch tabs, and toggle
-  temporary bookmarks. **Return control to model** discards any pending browser
-  action. The model can request a fresh read. Hiding the panel keeps manual control. Reopen it from the chat
-  toolbar or stop the reply to end the session. **Keep for 5 min** lets the next browser-enabled request in
-  this chat reuse tabs, bookmarks and site logins for five minutes after a successful reply. While kept, sites
-  can continue running. Select **Forget after reply** to restore automatic cleanup. Some sites require
-  verification or decline automated browsers.
+  Hover over an icon for its label. Use the corner arrows to expand or restore the panel. The first click
+  on the page takes control without activating a link. Then click, type, scroll, navigate history, duplicate
+  or switch tabs, and toggle temporary bookmarks. **Resume model** discards the pending browser action
+  so the model can request a fresh read. Hiding the panel keeps manual control. Reopen it from the chat
+  toolbar or stop the reply to end the session.
+  Select the clock icon to keep tabs, bookmarks and site logins for five minutes after a successful reply.
+  Reopen Browser in the same chat before sending the next request to reuse the session. Sites can continue
+  running during that time. Select the highlighted clock again to restore automatic cleanup.
+  Some sites require verification or decline automated browsers.
 - **Engine versions** sit side by side. The Engine page lists every release, and one click plus a confirm switches to
   one. A switch checks the config first, and rolls back by itself if the new version does not report healthy. The
   previous version stays one click away.

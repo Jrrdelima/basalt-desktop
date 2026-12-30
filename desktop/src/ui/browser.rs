@@ -39,6 +39,37 @@ fn pointer(bounds: Bounds<Pixels>, frame: &V, cursor: &V, w: &mut Window) {
     }
 }
 
+fn tool_icon(
+    cx: &Cx,
+    id: &'static str,
+    symbol: &'static str,
+    tip: &'static str,
+    active: bool,
+    click: impl Fn(&mut State) + 'static,
+) -> Stateful<Div> {
+    action(
+        cx,
+        id,
+        row()
+            .size(px(30.))
+            .flex_none()
+            .justify_center()
+            .rounded(px(8.))
+            .group("browser-tool")
+            .when(active, |d| d.bg(rgb(0x39291f)))
+            .hover(|d| d.bg(rgb(HOVER)))
+            .child(
+                icon(symbol)
+                    .size(px(18.))
+                    .text_color(rgb(if active { ACCENT } else { 0xb4b8c0 }))
+                    .group_hover("browser-tool", |d| d.text_color(rgb(FG))),
+            ),
+        click,
+    )
+    .debug_selector(move || id.into())
+    .tooltip(move |_, cx| cx.new(|_| Tip(tip.into())).into())
+}
+
 impl Desktop {
     pub(super) fn sync_browser(&mut self, w: &mut Window, cx: &mut Cx) {
         let b = &self.s.chat.browser;
@@ -122,20 +153,133 @@ impl Desktop {
         true
     }
 
+    fn browser_navigation(&self, cx: &Cx) -> Div {
+        let b = &self.s.chat.browser;
+        let bookmarked = b.page["frame"]["bookmarked"] == true;
+        let address = row()
+            .flex_1()
+            .min_w_0()
+            .h(px(32.))
+            .gap(px(7.))
+            .pl(px(10.))
+            .pr(px(2.))
+            .rounded(px(10.))
+            .bg(rgb(0x202125))
+            .child(icon("browser").size(px(14.)).text_color(rgb(SOFT)))
+            .child(label(text(&b.page["frame"]["url"]).to_owned(), 13., FG).truncate().flex_1().min_w_0())
+            .when(b.manual, |d| {
+                d.child(tool_icon(
+                    cx,
+                    "browser-bookmark",
+                    "star",
+                    if bookmarked { "Remove bookmark" } else { "Bookmark this page" },
+                    bookmarked,
+                    |s| s.browser_input(json!({"action":"bookmark"})),
+                ))
+            });
+        let mut navigation = row().gap(px(2.)).flex_none();
+        if b.manual {
+            for (id, symbol, title, kind) in [
+                ("browser-back", "back", "Back", "back"),
+                ("browser-forward", "chev", "Forward", "forward"),
+                ("browser-reload", "redo", "Reload", "reload"),
+            ] {
+                navigation = navigation
+                    .child(tool_icon(cx, id, symbol, title, false, move |s| s.browser_input(json!({"action":kind}))));
+            }
+        }
+        navigation.child(address)
+    }
+
+    fn browser_tabs(&self, cx: &Cx) -> Div {
+        let b = &self.s.chat.browser;
+        let tabs = list(&b.page["tabs"]);
+        let saved = list(&b.page["bookmarks"]);
+        let mut strip = row().flex_wrap().gap(px(4.));
+        for (i, t) in tabs.iter().enumerate() {
+            let id = text(&t["id"]).to_owned();
+            let active = t["id"] == b.page["active"];
+            let name = text(&t["title"]);
+            let title = if name.is_empty() { format!("Tab {}", i + 1) } else { name.to_owned() };
+            let tab = row()
+                .gap(px(6.))
+                .px(px(9.))
+                .h(px(30.))
+                .max_w(px(180.))
+                .child(icon("browser").size(px(14.)).text_color(rgb(if active { ACCENT } else { SOFT })))
+                .child(label(title.clone(), 13., if active { FG } else { SOFT }).truncate());
+            strip = strip.child(
+                row()
+                    .rounded(px(8.))
+                    .when(active, |d| d.bg(rgb(HOVER)))
+                    .hover(|d| d.bg(rgb(HOVER)))
+                    .child(
+                        action(cx, ("browser-tab", i), tab, move |s| {
+                            s.browser_input(json!({"action":"switch","id":id}))
+                        })
+                        .tooltip(move |_, cx| cx.new(|_| Tip(title.clone().into())).into()),
+                    )
+                    .when(active && tabs.len() > 1, |d| {
+                        d.child(tool_icon(cx, "browser-close-tab", "x", "Close tab", false, |s| {
+                            s.browser_input(json!({"action":"remove"}))
+                        }))
+                    }),
+            );
+        }
+        strip = strip.child(tool_icon(cx, "browser-duplicate", "copy", "Duplicate tab", false, |s| {
+            s.browser_input(json!({"action":"new"}))
+        }));
+        if !saved.is_empty() {
+            strip = strip.child(div().w(px(1.)).h(px(16.)).mx(px(5.)).bg(rgb(0x393b40)));
+        }
+        for (i, url) in saved.iter().enumerate() {
+            let name = text(url).split(['?', '#']).next().unwrap_or_default().trim_end_matches('/');
+            let name = name.split_once("://").map_or(name, |(_, v)| v).to_owned();
+            let item = row()
+                .max_w(px(180.))
+                .h(px(28.))
+                .px(px(7.))
+                .gap(px(5.))
+                .rounded(px(7.))
+                .hover(|d| d.bg(rgb(HOVER)))
+                .child(icon("star").size(px(14.)).text_color(rgb(WARN)))
+                .child(label(name.clone(), 12., SOFT).truncate());
+            strip = strip.child(
+                action(cx, ("bookmark", i), item, move |s| s.browser_input(json!({"action":"visit","index":i})))
+                    .tooltip(move |_, cx| cx.new(|_| Tip(name.clone().into())).into()),
+            );
+        }
+
+        strip
+    }
+
     pub(super) fn browser_panel(&self, header: Div, cx: &Cx) -> (Div, Div) {
         let b = &self.s.chat.browser;
+        let keep = b.page["keep"] == true;
         let header = header
-            .child(label("Browser", 14., FG))
+            .gap(px(4.))
+            .child(icon("browser").text_color(rgb(ACCENT)))
+            .child(label("Browser", 14., FG).ml(px(4.)))
             .child(div().flex_1())
             .when(!b.id.is_empty(), |d| {
-                d.child(
-                    button(cx, if b.expanded { "Restore" } else { "Expand" }, |s| {
-                        s.chat.browser.expanded = !s.chat.browser.expanded
-                    })
-                    .debug_selector(|| "browser-size".into()),
-                )
+                d.child(tool_icon(
+                    cx,
+                    "browser-keep",
+                    "clock",
+                    if keep { "Forget after reply" } else { "Keep session for 5 minutes" },
+                    keep,
+                    move |s| s.browser_input(json!({"action":"keep","enabled":!keep})),
+                ))
+                .child(tool_icon(
+                    cx,
+                    "browser-size",
+                    if b.expanded { "restore" } else { "expand" },
+                    if b.expanded { "Restore split view" } else { "Expand browser" },
+                    false,
+                    |s| s.chat.browser.expanded = !s.chat.browser.expanded,
+                ))
             })
-            .child(button(cx, "Hide", |s| s.show_panel(Panel::Browser)));
+            .child(tool_icon(cx, "browser-hide", "x", "Hide browser", false, |s| s.show_panel(Panel::Browser)));
         if b.id.is_empty() {
             let body = col()
                 .p(px(18.))
@@ -166,7 +310,9 @@ impl Desktop {
             .flex_1()
             .min_h_0()
             .w_full()
-            .bg(rgb(0x101113))
+            .bg(rgb(0x0c0d0f))
+            .rounded(px(10.))
+            .overflow_hidden()
             .debug_selector(|| "browser-viewport".into())
             .track_focus(&self.browser_focus)
             .when_some((*current).clone(), |d, image| {
@@ -212,55 +358,49 @@ impl Desktop {
             }));
         let pending = basalt_desktop::chat::held(&self.s.chat.turns);
         let browser_pending = pending.first().is_some_and(|p| p["kind"] == "browser");
-        let mut bar = row().gap(px(4.)).flex_wrap();
-        if b.manual {
-            for (name, kind) in [
-                ("Back", "back"),
-                ("Forward", "forward"),
-                ("Reload", "reload"),
-                ("Duplicate tab", "new"),
-                ("Close tab", "remove"),
-                ("Toggle bookmark", "bookmark"),
-            ] {
-                bar = bar.child(button(cx, name, move |s| s.browser_input(json!({"action":kind}))));
-            }
-            for (i, t) in list(&b.page["tabs"]).iter().enumerate() {
-                let id = text(&t["id"]).to_owned();
-                let name = format!("{} {}", if t["id"] == b.page["active"] { "●" } else { "○" }, text(&t["title"]));
-                bar = bar.child(action(cx, ("tab", i), control("", name), move |s| {
-                    s.browser_input(json!({"action":"switch","id":id}))
-                }));
-            }
-            for (i, url) in list(&b.page["bookmarks"]).iter().enumerate() {
-                let name = text(url).split(['?', '#']).next().unwrap_or_default().chars().take(32).collect::<String>();
-                bar = bar.child(action(cx, ("bookmark", i), control("", format!("★ {name}")), move |s| {
-                    s.browser_input(json!({"action":"visit","index":i}))
-                }));
-            }
-        }
-        let keep = b.page["keep"] == true;
         let body = col()
             .flex_1()
             .min_h_0()
             .p(px(8.))
             .gap(px(8.))
-            .child(label(text(&b.page["frame"]["url"]).to_owned(), 13., SOFT).truncate())
-            .when(b.manual, |d| d.child(div().id("tab-bar").max_h(px(110.)).overflow_y_scroll().child(bar)))
+            .when(b.manual, |d| {
+                d.child(div().id("tab-bar").max_h(px(92.)).overflow_y_scroll().child(self.browser_tabs(cx)))
+            })
+            .child(self.browser_navigation(cx))
             .child(view)
             .when(!b.frame_error.is_empty(), |d| d.child(label(b.frame_error.clone(), 13., SOFT)))
             .when(!b.status.is_empty(), |d| d.child(label(b.status.clone(), 13., SOFT)))
             .child(
                 row()
                     .flex_wrap()
-                    .gap(px(6.))
-                    .child(label(if b.manual { "You have control" } else { "Click the page to take control" }, 13., FG))
-                    .child(button(cx, if keep { "Forget after reply" } else { "Keep for 5 min" }, move |s| {
-                        s.browser_input(json!({"action":"keep","enabled":!keep}))
-                    }))
+                    .gap(px(7.))
+                    .px(px(4.))
+                    .min_h(px(32.))
+                    .child(icon("pointer").size(px(16.)).text_color(rgb(if b.manual { ACCENT } else { 0x68caff })))
+                    .child(label(
+                        if b.manual { "You have control" } else { "Click the page to take control" },
+                        13.,
+                        if b.manual { FG } else { SOFT },
+                    ))
+                    .child(div().flex_1())
                     .when(b.manual, |d| {
                         d.child(
-                            button(cx, "Return control to model", |s| s.browser_input(json!({"action":"resume"})))
-                                .debug_selector(|| "browser-resume".into()),
+                            action(
+                                cx,
+                                "browser-resume",
+                                row()
+                                    .gap(px(5.))
+                                    .h(px(32.))
+                                    .px(px(12.))
+                                    .rounded(px(16.))
+                                    .bg(rgb(ACCENT))
+                                    .hover(|d| d.bg(rgb(0xff955f)))
+                                    .child(icon("play").size(px(16.)).text_color(rgb(BG)))
+                                    .child(label("Resume model", 13., BG)),
+                                |s| s.browser_input(json!({"action":"resume"})),
+                            )
+                            .debug_selector(|| "browser-resume".into())
+                            .tooltip(|_, cx| cx.new(|_| Tip("Return control to the model".into())).into()),
                         )
                     })
                     .when(!b.manual && b.expanded && !browser_pending && !self.s.chat.approval.id.is_empty(), |d| {
