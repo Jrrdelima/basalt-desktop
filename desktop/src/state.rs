@@ -146,6 +146,7 @@ pub struct State {
     pub(crate) jobs: crate::jobs::Jobs,
     pub(crate) drafts: HashMap<String, crate::drafts::Kept>,
     pub(crate) draft_typed: u64,
+    pub(crate) closing_drafts: Option<bool>,
     /// The chat being read from the Agent.
     pub(crate) opening: Option<crate::chat::Opening>,
     pub(crate) opened: u64,

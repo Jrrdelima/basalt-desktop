@@ -174,7 +174,7 @@ impl State {
     /// Whether the app may end now. With commands in the background it asks first, once.
     pub fn may_quit(&mut self) -> bool {
         if self.jobs.chats.is_empty() {
-            return true;
+            return self.flush_drafts(false);
         }
         if !self.page.shell() {
             self.go(Page::Chat);
@@ -186,6 +186,9 @@ impl State {
 
     /// The same question before the restart that installs an update. True when there is nothing to ask.
     pub(crate) fn may_restart(&mut self) -> bool {
+        if self.jobs.chats.is_empty() {
+            return self.flush_drafts(true);
+        }
         let free = self.may_quit();
         self.jobs.restart = !free;
         free
@@ -201,7 +204,7 @@ impl State {
         self.jobs.chats.clear();
         if std::mem::take(&mut self.jobs.restart) {
             self.restart_updated();
-        } else {
+        } else if self.flush_drafts(false) {
             self.quit = true;
         }
     }
