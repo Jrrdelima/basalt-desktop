@@ -20,6 +20,7 @@ pub mod git_actions;
 pub mod groups;
 pub mod highlight;
 pub mod html;
+pub mod hub;
 pub mod jobs;
 #[cfg(target_os = "linux")]
 pub mod launcher;

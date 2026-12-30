@@ -154,9 +154,17 @@ fn header(s: &State, width: f32, cx: &Cx) -> Div {
             (
                 "Models".into(),
                 meta,
-                row().child(action(cx, "add-file", tool("Add file", Some("plus")).measure("add-file", cx), |s| {
-                    s.picker("server-pack")
-                })),
+                row()
+                    .gap(px(8.))
+                    .child(action(
+                        cx,
+                        "add-link",
+                        tool("Hugging Face", Some("down")).measure("add-link", cx),
+                        State::open_hub,
+                    ))
+                    .child(action(cx, "add-file", tool("Add file", Some("plus")).measure("add-file", cx), |s| {
+                        s.picker("server-pack")
+                    })),
             )
         }
         _ => {

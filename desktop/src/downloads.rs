@@ -213,6 +213,9 @@ impl State {
                 if v["state"] == "failed" {
                     self.error = text(&v["error"]).into();
                 }
+                if v["state"] == "done" && self.pack_model(id).is_none() {
+                    self.add_downloaded(id);
+                }
                 if cancel && v["state"] == "paused" && v["file"] == id {
                     self.remove_partial(id);
                 } else if self.page == Page::Models {

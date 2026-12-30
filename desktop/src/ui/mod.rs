@@ -18,6 +18,7 @@ mod file_image;
 mod fit_view;
 #[cfg(any(test, debug_assertions))]
 mod frames;
+mod hub_view;
 mod input;
 mod jobs_view;
 mod kept;
@@ -164,6 +165,7 @@ const FIELDS: &[(&str, &str)] = &[
     ("commit", "Commit message"),
     ("path", "Path"),
     ("search", "Search models"),
+    ("hub-link", "https://huggingface.co/owner/model"),
     ("query", "Search chats"),
     ("filter", "Filter"),
     ("rename", ""),
@@ -392,6 +394,7 @@ impl Desktop {
                         "cache-limit" => ui.s.review_limit(),
                         "engine-keep" => ui.s.save_keep(),
                         "model-context" => ui.s.save_model(),
+                        "hub-link" => hub_view::submit(&mut ui.s),
                         "config" => ui.s.check_config(),
                         _ => ui.s.advance(),
                     },

@@ -124,6 +124,7 @@ pub struct State {
     pub plans: crate::fit::Plans,
     pub transfers: crate::downloads::Transfers,
     pub versions: crate::versions::Versions,
+    pub hub: crate::hub::Hub,
     pub setup: Setup,
     pub bench: crate::benchmark::Benchmark,
     pub composer: crate::composer::Composer,
@@ -492,6 +493,7 @@ impl State {
         self.fields.remove("log-search");
         self.logs.clear();
         self.transfers = Default::default();
+        self.stop_hub();
         self.plans = Default::default();
         self.editor = Default::default();
         self.removal = None;
