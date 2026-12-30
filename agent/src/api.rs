@@ -98,6 +98,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/a/v1/chats/{id}/output/{name}", get(output))
         .route("/a/v1/chats/{id}/answer_now", post(answer_now))
         .route("/a/v1/chats/{id}/decide", post(decide))
+        .route("/a/v1/chats/{id}/browser/{browser}", post(browser_preview))
         .route("/a/v1/chats/{id}/title", post(title))
         .route("/a/v1/settings", get(settings).patch(change_settings))
         .merge(crate::folders::routes())
@@ -271,6 +272,13 @@ async fn create(State(app): S, Json(mut b): Json<New>) -> R {
 async fn open(State(app): S, Path(id): Path<String>) -> R {
     let s = session(&app, &id)?;
     let mut v = view(&app, &s);
+    let running = s.running.lock().unwrap().clone();
+    if let Some(ctx) = running {
+        let browser = ctx.browser.lock().await;
+        if browser.tab.is_some() {
+            v["browser"] = json!({"id":browser.id,"manual":browser.manual});
+        }
+    }
     if !s.ephemeral {
         v["draft"] = app.chats.draft(&id)?;
     }
@@ -362,6 +370,8 @@ struct Send {
     /// The model's row lists image input: the coding agent gets view_image.
     #[serde(default)]
     vision: bool,
+    #[serde(default)]
+    browser: bool,
     #[serde(default)]
     tz_min: i32,
     /// What runs without asking.
@@ -527,7 +537,10 @@ fn reply(
     let folder = if b.agent == "work" { projects::work_folder(app, &saved)? } else { None };
     let agent: Option<Agent> = match (b.agent.as_str(), folder) {
         ("salty", _) => Some(agents::salty()),
-        ("work", Some(f)) => Some(agents::work(&f, &app.name, b.vision, &settings)),
+        ("work", Some(f)) => {
+            let agent = agents::work(&f, &app.name, b.vision, &settings);
+            Some(if b.browser { agents::with_browser(agent) } else { agent })
+        }
         _ => None,
     };
     if let Some(n) = b.from {
@@ -719,6 +732,33 @@ struct Decide {
     prefix: Option<String>,
     #[serde(default)]
     reason: String,
+}
+
+async fn browser_preview(
+    State(app): S,
+    Path((id, browser)): Path<(String, String)>,
+    Json(input): Json<crate::browser::Input>,
+) -> R {
+    let s = session(&app, &id)?;
+    let ctx = s.running.lock().unwrap().clone().ok_or("No running browser.".to_string())?;
+    Ok(Json(browser_control(&ctx, &browser, input).await?))
+}
+
+pub(crate) async fn browser_control(ctx: &Ctx, browser: &str, input: crate::browser::Input) -> Result<Value, String> {
+    let mut session = ctx.browser.lock().await;
+    if session.id != browser || ctx.cancel.is_cancelled() {
+        return Err("This browser session has ended.".into());
+    }
+    let was_manual = session.manual;
+    let result = tokio::time::timeout(std::time::Duration::from_secs(3), session.control(input))
+        .await
+        .map_err(|_| "Browser timed out.".to_string())??;
+    if was_manual && !session.manual {
+        // Never replay an approval after manual interaction.
+        ctx.decide(&session.pending, Decision::no());
+        ctx.resumed.notify_waiters();
+    }
+    Ok(result)
 }
 
 async fn decide(State(app): S, Path(id): Path<String>, Json(b): Json<Decide>) -> R {
