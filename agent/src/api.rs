@@ -199,6 +199,7 @@ fn register(app: &App, id: String, rec: Record, ephemeral: bool) -> Arc<Sess> {
         named: rec.named.into(),
         ephemeral,
         running: None.into(),
+        parked: Default::default(),
         mode: Mode::of(&rec.mode).into(),
     });
     if !rec.queue.is_empty() {
@@ -566,6 +567,11 @@ fn reply(
         tz_min: b.tz_min,
     };
     let ctx = Ctx::new(app.clone(), model, settings);
+    if b.browser && b.agent == "work" && agent.is_some() {
+        if let Some(parked) = s.parked.lock().unwrap().take() {
+            *ctx.browser.try_lock().expect("new run") = parked;
+        }
+    }
     s.turns.status(true, false, || *s.running.lock().unwrap() = Some(ctx.clone()));
     if !salty {
         app.set_mode(s, mode);
@@ -601,7 +607,13 @@ fn reply(
                 failed: matches!(out, Outcome::Stopped | Outcome::Capped),
                 stopped,
             };
-            if s2.turns.finish(end, more, || *s2.running.lock().unwrap() = None) {
+            let mut browser = ctx.browser.lock().await;
+            if s2.turns.finish(end, more, || {
+                if out == Outcome::Done && !ctx.cancel.is_cancelled() {
+                    browser.park(&s2);
+                }
+                *s2.running.lock().unwrap() = None;
+            }) {
                 break;
             }
             // a message came at the last moment: it goes on
@@ -739,10 +751,23 @@ async fn browser_preview(
     State(app): S,
     Path((id, browser)): Path<(String, String)>,
     Json(input): Json<crate::browser::Input>,
-) -> R {
+) -> Result<Response, Bad> {
     let s = session(&app, &id)?;
     let ctx = s.running.lock().unwrap().clone().ok_or("No running browser.".to_string())?;
-    Ok(Json(browser_control(&ctx, &browser, input).await?))
+    let frame = matches!(input, crate::browser::Input::Frame { .. });
+    let mut result = browser_control(&ctx, &browser, input).await?;
+    if !frame {
+        return Ok(Json(result).into_response());
+    }
+    // One line of metadata followed by optional binary JPEG. Never send pixels through chat events.
+    use base64::Engine;
+    let image = result["image"].take();
+    let mut bytes = serde_json::to_vec(&result).map_err(|e| e.to_string())?;
+    bytes.push(b'\n');
+    if let Some(data) = image.as_str() {
+        base64::engine::general_purpose::STANDARD.decode_vec(data, &mut bytes).map_err(|e| e.to_string())?;
+    }
+    Ok(([("cache-control", "no-store")], bytes).into_response())
 }
 
 pub(crate) async fn browser_control(ctx: &Ctx, browser: &str, input: crate::browser::Input) -> Result<Value, String> {

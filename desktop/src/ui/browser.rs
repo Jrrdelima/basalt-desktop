@@ -41,21 +41,44 @@ fn pointer(bounds: Bounds<Pixels>, frame: &V, cursor: &V, w: &mut Window) {
 
 impl Desktop {
     pub(super) fn sync_browser(&mut self, w: &mut Window, cx: &mut Cx) {
-        if self.s.panel != Panel::Browser
-            || self.s.page != Page::Chat
-            || !self.s.chat.streaming
-            || self.s.chat.browser.id.is_empty()
-        {
+        let b = &self.s.chat.browser;
+        let key = (self.s.chat.id.clone(), b.id.clone(), b.expanded);
+        if self.s.panel != Panel::Browser || self.s.page != Page::Chat || !self.s.chat.streaming || b.id.is_empty() {
             self.browser_clock = None;
-            self.browser_image = Default::default();
-        } else if self.browser_clock.is_none() {
+            self.browser_source = None;
+            self.browser_image = None;
+        } else if self.browser_source.as_ref() != Some(&key)
+            && let Some(host) = &self.host
+        {
+            let rx = host.browser_frames(&key.0, &key.1, key.2);
+            self.browser_source = Some(key.clone());
+            self.browser_image = None;
             self.browser_clock = Some(cx.spawn_in(w, async move |this, cx| {
-                loop {
-                    cx.background_executor().timer(std::time::Duration::from_millis(200)).await;
+                while let Ok(result) = rx.recv().await {
                     if this
-                        .update_in(cx, |ui, w, cx| {
-                            ui.s.browser_frame();
-                            ui.sync(w, cx);
+                        .update_in(cx, |ui, _, cx| {
+                            if ui.browser_source.as_ref() != Some(&key) {
+                                return;
+                            }
+                            let b = &mut ui.s.chat.browser;
+                            match result {
+                                Ok(f) => {
+                                    if b.page == f.metadata && f.pixels.is_none() && b.frame_error.is_empty() {
+                                        return;
+                                    }
+                                    b.frame_error.clear();
+                                    b.page = f.metadata;
+                                    if let Some(pixels) = f.pixels {
+                                        ui.browser_image =
+                                            Some(Arc::new(RenderImage::new([::image::Frame::new(pixels)])));
+                                    }
+                                }
+                                Err(e) => {
+                                    b.frame_error = e.to_string();
+                                    ui.browser_image = None;
+                                }
+                            }
+                            cx.notify();
                         })
                         .is_err()
                     {
@@ -137,9 +160,7 @@ impl Desktop {
         let measured = bounds.clone();
         let viewport = frame.clone();
         let cursor = if b.manual { V::Null } else { b.page["pointer"].clone() };
-        let image = &b.page["image"];
-        let current =
-            self.browser_image.get("frame", kept::fingerprint(image), || attachments::image_data(text(image)));
+        let current = &self.browser_image;
         let view = div()
             .relative()
             .flex_1()
@@ -191,19 +212,51 @@ impl Desktop {
             }));
         let pending = basalt_desktop::chat::held(&self.s.chat.turns);
         let browser_pending = pending.first().is_some_and(|p| p["kind"] == "browser");
+        let mut bar = row().gap(px(4.)).flex_wrap();
+        if b.manual {
+            for (name, kind) in [
+                ("Back", "back"),
+                ("Forward", "forward"),
+                ("Reload", "reload"),
+                ("Duplicate tab", "new"),
+                ("Close tab", "remove"),
+                ("Toggle bookmark", "bookmark"),
+            ] {
+                bar = bar.child(button(cx, name, move |s| s.browser_input(json!({"action":kind}))));
+            }
+            for (i, t) in list(&b.page["tabs"]).iter().enumerate() {
+                let id = text(&t["id"]).to_owned();
+                let name = format!("{} {}", if t["id"] == b.page["active"] { "●" } else { "○" }, text(&t["title"]));
+                bar = bar.child(action(cx, ("tab", i), control("", name), move |s| {
+                    s.browser_input(json!({"action":"switch","id":id}))
+                }));
+            }
+            for (i, url) in list(&b.page["bookmarks"]).iter().enumerate() {
+                let name = text(url).split(['?', '#']).next().unwrap_or_default().chars().take(32).collect::<String>();
+                bar = bar.child(action(cx, ("bookmark", i), control("", format!("★ {name}")), move |s| {
+                    s.browser_input(json!({"action":"visit","index":i}))
+                }));
+            }
+        }
+        let keep = b.page["keep"] == true;
         let body = col()
             .flex_1()
             .min_h_0()
             .p(px(8.))
             .gap(px(8.))
             .child(label(text(&b.page["frame"]["url"]).to_owned(), 13., SOFT).truncate())
+            .when(b.manual, |d| d.child(div().id("tab-bar").max_h(px(110.)).overflow_y_scroll().child(bar)))
             .child(view)
+            .when(!b.frame_error.is_empty(), |d| d.child(label(b.frame_error.clone(), 13., SOFT)))
             .when(!b.status.is_empty(), |d| d.child(label(b.status.clone(), 13., SOFT)))
             .child(
                 row()
                     .flex_wrap()
                     .gap(px(6.))
                     .child(label(if b.manual { "You have control" } else { "Click the page to take control" }, 13., FG))
+                    .child(button(cx, if keep { "Forget after reply" } else { "Keep for 5 min" }, move |s| {
+                        s.browser_input(json!({"action":"keep","enabled":!keep}))
+                    }))
                     .when(b.manual, |d| {
                         d.child(
                             button(cx, "Return control to model", |s| s.browser_input(json!({"action":"resume"})))

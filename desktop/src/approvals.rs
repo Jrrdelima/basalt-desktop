@@ -25,6 +25,7 @@ pub struct BrowserView {
     pub manual: bool,
     pub expanded: bool,
     pub status: String,
+    pub frame_error: String,
     busy: bool,
     queue: std::collections::VecDeque<serde_json::Value>,
 }
@@ -59,13 +60,6 @@ impl State {
         self.fields.remove(reason_key(salty));
         self.fields.insert(prefix_key(salty), prefix);
     }
-    pub fn browser_frame(&mut self) {
-        let b = &self.chat.browser;
-        if !b.busy && b.queue.is_empty() {
-            self.browser_input(json!({"action":"frame"}));
-        }
-    }
-
     pub fn browser_input(&mut self, input: serde_json::Value) {
         let b = &mut self.chat.browser;
         if b.id.is_empty() || !self.chat.streaming {
@@ -90,7 +84,7 @@ impl State {
         }
         let Some(input) = b.queue.pop_front() else { return };
         b.busy = true;
-        let frame = input["action"] == "frame";
+
         let chat = self.chat.id.clone();
         let id = b.id.clone();
         let path = format!("/a/v1/chats/{}/browser/{}", encode(&chat), encode(&id));
@@ -104,17 +98,10 @@ impl State {
                 Ok(v) => {
                     b.status.clear();
                     b.manual = v["manual"] == true || b.queue.iter().any(|i| i["action"] == "take");
-                    if frame {
-                        b.page = v
-                    }
                 }
                 Err(e) => {
                     b.status = e;
-                    if frame {
-                        b.page = serde_json::Value::Null
-                    } else {
-                        b.queue.clear();
-                    }
+                    b.queue.clear();
                 }
             }
             s.send_browser_input();
@@ -196,7 +183,7 @@ mod tests {
         s.chat.turns =
             vec![json!({"role":"tool","pending":{"id":"p","kind":"browser","browser":"tab","preview":false}})];
         s.sync_approval(false);
-        s.browser_frame();
+        assert!(s.chat.browser.id.is_empty());
         assert!(s.outbox.is_empty());
         s.decide(false, "p".into(), true, None);
         assert_eq!(s.chat.browser.id, "tab");
@@ -223,11 +210,10 @@ mod tests {
             vec![json!({"role":"tool","pending":{"id":"a","kind":"browser","browser":"one","preview":true}})];
         s.sync_approval(false);
         assert_eq!(s.panel, crate::state::Panel::Browser);
-        s.browser_frame();
         s.browser_input(json!({"action":"take"}));
         s.decide(false, "a".into(), true, None);
         assert_eq!(s.outbox.len(), 1);
-        assert_eq!(s.outbox[0]["args"][2]["action"], "frame");
+        assert_eq!(s.outbox[0]["args"][2]["action"], "take");
         s.chat.streaming = false;
         s.sync_approval(false);
         s.receive(json!({"id":1,"reply":{"ok":true,"value":{"image":"old"}}}));

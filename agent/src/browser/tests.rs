@@ -12,6 +12,8 @@ fn browser_actions_are_bounded() {
         json!({"action":"fill","target":1,"text":"a".repeat(1025)}),
         json!({"action":"open","url":"https://example.org","script":"unsafe"}),
         json!({"action":"eval"}),
+        json!({"action":"batch","steps":["read","click"]}),
+        json!({"action":"batch","steps":["up","up","up","up","up"]}),
     ] {
         assert!(Action::parse(&args).is_err());
     }
@@ -40,19 +42,25 @@ async fn fixture() {
     let now = std::time::Instant::now();
     let first = s.run(&Action::Open { url }, 8000).await.unwrap();
     eprintln!("Open including startup {:?}", now.elapsed());
+    assert!(first.contains("searchbox Query"), "{first}");
     assert!(first.contains("Ready") && first.contains("Show") && !first.contains("private"), "{first}");
     let tab = s.tab.as_mut().unwrap();
-    assert!(tab.preview().await.unwrap()["image"].as_str().unwrap().starts_with("data:image/jpeg;base64,/9j"));
+    assert!(tab.preview(0).await.unwrap()["image"].as_str().unwrap().starts_with("/9j"));
     assert_eq!(tab.page["controls"].as_array().unwrap().len(), 3);
+    let seq = tab.sequence;
+    let idle = tab.preview(seq).await.unwrap();
+    if idle["sequence"] == seq {
+        assert!(idle["image"].is_null());
+    }
     s.target = Some(1);
-    let preview = s.control(Input::Frame).await.unwrap();
+    let preview = s.control(Input::Frame { since: 0 }).await.unwrap();
     assert!(preview["pointer"]["x"].as_f64().unwrap() > 0.);
     let frame = preview["frame"].clone();
     let x = 20. / frame["width"].as_f64().unwrap();
     let y = 15. / frame["height"].as_f64().unwrap();
     assert!(s.control(Input::Click { x, y, frame: frame.clone() }).await.is_err());
     assert_eq!(s.control(Input::Take).await.unwrap()["manual"], true);
-    assert!(s.control(Input::Frame).await.unwrap()["pointer"].is_null());
+    assert!(s.control(Input::Frame { since: 0 }).await.unwrap()["pointer"].is_null());
     assert!(s.run(&Action::Click { target: 1 }, 8000).await.is_err());
     assert!(s.control(Input::Click { x, y, frame: Value::Null }).await.is_err());
     s.control(Input::Click { x, y, frame }).await.unwrap();
@@ -73,6 +81,25 @@ async fn fixture() {
     assert!(s.run(&Action::Scroll { direction: Direction::Down }, 8000).await.unwrap().contains("Bottom"));
     s.run(&Action::Scroll { direction: Direction::Up }, 8000).await.unwrap();
     assert!(s.run(&Action::Click { target: 2 }, 8000).await.unwrap().contains("Second page"));
+    s.control(Input::Take).await.unwrap();
+    s.control(Input::Bookmark).await.unwrap();
+    let old = s.tab.as_ref().unwrap().active.clone();
+    s.control(Input::New).await.unwrap();
+    let duplicate = s.control(Input::Frame { since: 0 }).await.unwrap();
+    assert_eq!(duplicate["tabs"].as_array().unwrap().len(), 2);
+    assert_ne!(duplicate["active"], old);
+    assert_eq!(duplicate["bookmarks"].as_array().unwrap().len(), 1);
+    assert!(s.control(Input::Switch { id: "bogus".into() }).await.is_err());
+    s.control(Input::Switch { id: old.clone() }).await.unwrap();
+    s.control(Input::Back).await.unwrap();
+    s.control(Input::Frame { since: 0 }).await.unwrap();
+    s.control(Input::Forward).await.unwrap();
+    s.control(Input::Visit { index: 0 }).await.unwrap();
+    s.control(Input::Reload).await.unwrap();
+    s.control(Input::Remove).await.unwrap();
+    assert_ne!(s.tab.as_ref().unwrap().active, old);
+    s.control(Input::Keep { enabled: true }).await.unwrap();
+    s.control(Input::Resume).await.unwrap();
     // A pending model action must be discarded even if the user returns to the same page.
     use crate::{
         api::browser_control,
@@ -100,6 +127,28 @@ async fn fixture() {
     assert_eq!(rig.turns.snapshot()[2]["decided"], "taken_over");
     let mut s = rig.ctx.browser.lock().await;
     assert!(s.tab.is_some());
+    let chat = std::sync::Arc::new(crate::app::Sess {
+        id: "test".into(),
+        turns: rig.turns.clone(),
+        folder: Default::default(),
+        title: Default::default(),
+        named: Default::default(),
+        ephemeral: false,
+        running: Default::default(),
+        parked: Default::default(),
+        saved: Default::default(),
+        mode: Default::default(),
+    });
+    let pid = s.tab.as_ref().unwrap().child.id();
+    s.park(&chat);
+    assert!(s.tab.is_none());
+    let mut s = chat.parked.lock().unwrap().take().unwrap();
+    assert_ne!(s.id, "fixture");
+    assert_eq!(s.tab.as_ref().unwrap().child.id(), pid);
+    assert!(s.tab.as_ref().unwrap().world.is_none());
+    s.run(&Action::Read, 8000).await.unwrap();
+    let batch = s.run(&Action::Batch { steps: vec![Step::Down, Step::Up] }, 8000).await.unwrap();
+    assert_eq!(batch.matches("Second page").count(), 2);
     let profile = s.tab.as_ref().unwrap().profile.path().to_owned();
     s.run(&Action::Close, 8000).await.unwrap();
     assert!(s.tab.is_none());
