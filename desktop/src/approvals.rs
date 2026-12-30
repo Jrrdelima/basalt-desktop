@@ -17,8 +17,37 @@ pub fn prefix_key(salty: bool) -> &'static str {
     if salty { "salty-prefix" } else { "prefix" }
 }
 
+/// Only the current frame is kept. Input is sent in order, separately from the transcript.
+#[derive(Default)]
+pub struct BrowserView {
+    pub id: String,
+    pub page: serde_json::Value,
+    pub manual: bool,
+    pub expanded: bool,
+    pub status: String,
+    busy: bool,
+    queue: std::collections::VecDeque<serde_json::Value>,
+}
+
 impl State {
     pub(crate) fn sync_approval(&mut self, salty: bool) {
+        use crate::state::Panel;
+        if !salty {
+            if !self.chat.streaming {
+                self.chat.browser = BrowserView::default();
+                if self.panel == Panel::Browser {
+                    self.panel = Panel::Closed;
+                }
+            } else if let Some(p) = held(&self.chat.turns).first().filter(|p| p["kind"] == "browser") {
+                let id = text(&p["browser"]);
+                if !id.is_empty() && self.chat.browser.id != id {
+                    self.chat.browser = BrowserView { id: id.into(), ..Default::default() };
+                    if p["preview"] == true && self.panel != Panel::Browser {
+                        self.show_panel(Panel::Browser);
+                    }
+                }
+            }
+        }
         let c = self.conv(salty);
         let pending = held(&c.turns);
         let id = pending.first().map_or("", |p| text(&p["id"]));
@@ -30,6 +59,68 @@ impl State {
         self.fields.remove(reason_key(salty));
         self.fields.insert(prefix_key(salty), prefix);
     }
+    pub fn browser_frame(&mut self) {
+        let b = &self.chat.browser;
+        if !b.busy && b.queue.is_empty() {
+            self.browser_input(json!({"action":"frame"}));
+        }
+    }
+
+    pub fn browser_input(&mut self, input: serde_json::Value) {
+        let b = &mut self.chat.browser;
+        if b.id.is_empty() || !self.chat.streaming {
+            return;
+        }
+        if input["action"] == "take" {
+            b.manual = true;
+        }
+        if b.queue.len() >= 100 {
+            self.error = "Browser input is busy. Wait for the page to catch up.".into();
+            return;
+        }
+        b.queue.push_back(input);
+        self.send_browser_input();
+    }
+
+    fn send_browser_input(&mut self) {
+        use crate::state::encode;
+        let b = &mut self.chat.browser;
+        if b.busy {
+            return;
+        }
+        let Some(input) = b.queue.pop_front() else { return };
+        b.busy = true;
+        let frame = input["action"] == "frame";
+        let chat = self.chat.id.clone();
+        let id = b.id.clone();
+        let path = format!("/a/v1/chats/{}/browser/{}", encode(&chat), encode(&id));
+        self.request("agent:request", json!(["POST", path, input]), move |s, r| {
+            let b = &mut s.chat.browser;
+            if s.chat.id != chat || b.id != id {
+                return;
+            }
+            b.busy = false;
+            match r {
+                Ok(v) => {
+                    b.status.clear();
+                    b.manual = v["manual"] == true || b.queue.iter().any(|i| i["action"] == "take");
+                    if frame {
+                        b.page = v
+                    }
+                }
+                Err(e) => {
+                    b.status = e;
+                    if frame {
+                        b.page = serde_json::Value::Null
+                    } else {
+                        b.queue.clear();
+                    }
+                }
+            }
+            s.send_browser_input();
+        });
+    }
+
     pub fn begin_denial(&mut self, salty: bool, id: &str) {
         let a = &mut self.conv_mut(salty).approval;
         if !a.sending && a.id == id && !id.is_empty() {
@@ -68,6 +159,14 @@ impl State {
             }
             body["prefix"] = json!(prefix)
         }
+        if !salty && held(&self.chat.turns)[0]["kind"] == "browser" {
+            if self.chat.browser.manual {
+                return;
+            }
+            if approve && self.panel != crate::state::Panel::Browser {
+                self.show_panel(crate::state::Panel::Browser);
+            }
+        }
         self.conv_mut(salty).approval.sending = true;
         self.error.clear();
         self.request("agent:request", json!(["POST", format!("/a/v1/chats/{chat}/decide"), body]), move |s, r| {
@@ -85,6 +184,40 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_the_open_browser_panel_enables_the_tool() {
+        let mut s = State::default();
+        let request = |s: &State, salty| {
+            let mut body = json!({});
+            s.ask_of(salty, "test".into(), &mut body);
+            body["browser"] == true
+        };
+        assert!(!request(&s, false));
+        s.show_panel(crate::state::Panel::Browser);
+        assert!(request(&s, false));
+        assert!(!request(&s, true));
+    }
+    #[test]
+    fn browser_takeover_blocks_approval_and_old_frames_are_ignored() {
+        let mut s = State::default();
+        s.chat.id = "test".into();
+        s.chat.streaming = true;
+        s.chat.turns =
+            vec![json!({"role":"tool","pending":{"id":"a","kind":"browser","browser":"one","preview":true}})];
+        s.sync_approval(false);
+        assert_eq!(s.panel, crate::state::Panel::Browser);
+        s.browser_frame();
+        s.browser_input(json!({"action":"take"}));
+        s.decide(false, "a".into(), true, None);
+        assert_eq!(s.outbox.len(), 1);
+        assert_eq!(s.outbox[0]["args"][2]["action"], "frame");
+        s.chat.streaming = false;
+        s.sync_approval(false);
+        s.receive(json!({"id":1,"reply":{"ok":true,"value":{"image":"old"}}}));
+        assert!(s.chat.browser.page.is_null());
+        assert_eq!(s.panel, crate::state::Panel::Closed);
+        assert_eq!(s.outbox.len(), 1);
+    }
     #[test]
     fn denial_keeps_a_failed_reason_and_never_applies_to_the_next_request() {
         let mut s = State::default();

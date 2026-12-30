@@ -41,6 +41,7 @@ pub(super) fn description(call: &V, result: &V, live: bool, salty: bool, folder:
         "view_image" => ("Viewed", "Viewing", "Viewed", "path", "image"),
         "edit" if !text(&args["old"]).is_empty() => ("Edited", "Editing", "Edit", "path", "edit"),
         "write" | "edit" => ("Wrote", "Writing", "Write", "path", "edit"),
+        "browser" => ("Browser", "Browsing", "Browser", "action", "browser"),
         "run" => ("Ran", "Running", "Run", "command", "run"),
         "ask" => ("Asked", "Asking", "Asks", "question", "ask"),
         "task" => ("Asked a subagent", "Asking a subagent", "Asked a subagent", "task", "search"),
